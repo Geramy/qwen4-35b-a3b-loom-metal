@@ -261,7 +261,12 @@ BUILTIN_DIMENSIONS = ("x", "y", "z")
 # min/max are signed for integers and IEEE minNum/maxNum for floats; umin/umax
 # are the unsigned integer forms.
 SIMDGROUP_REDUCTIONS = ("sum", "product", "min", "max", "umin", "umax", "and", "or", "xor")
-SIMDGROUP_SCANS = ("prefix_exclusive_sum", "prefix_inclusive_sum")
+SIMDGROUP_SCANS = (
+    "prefix_exclusive_sum",
+    "prefix_inclusive_sum",
+    "prefix_exclusive_product",
+    "prefix_inclusive_product",
+)
 SIMDGROUP_SHUFFLES = ("shuffle", "shuffle_xor", "shuffle_up", "shuffle_down")
 
 ATOMIC_OPERATIONS = ("add", "sub", "min", "max", "umin", "umax", "and", "or", "xor", "xchg")

@@ -460,11 +460,13 @@ _VECTOR_INTEGER_BINARY = (
     ("shrui", "lshr", False),
 )
 
-_SCALAR_INTEGER_UNARY = (
-    (scalar_bitwise.scalar_ctpopi, "popcount"),
-    (scalar_bitwise.scalar_ctlzi, "clz"),
-    (scalar_bitwise.scalar_cttzi, "ctz"),
-    (scalar_arithmetic.scalar_absi, "abs"),
+# Operation, AIR function and the widest vector it takes. Apple's compiler
+# service crashes on air.clz and air.ctz of more than four lanes.
+_INTEGER_UNARY = (
+    ("ctpopi", "popcount", _MAXIMUM_VECTOR_LANES),
+    ("ctlzi", "clz", 4),
+    ("cttzi", "ctz", 4),
+    ("absi", "abs", _MAXIMUM_VECTOR_LANES),
 )
 
 _FLOAT_BINARY = (
@@ -529,8 +531,10 @@ def _arithmetic_rules() -> tuple[DescriptorRule, ...]:
                     _LOGIC_VECTOR if logic else _INTEGER_VECTOR,
                 )
             )
-    for source_op, operation in _SCALAR_INTEGER_UNARY:
-        rules.append(_unary(source_op, f"metal.{operation}", _INTEGER))
+    for name, operation, maximum_lanes in _INTEGER_UNARY:
+        lanes = Vector(_INTEGER_ELEMENTS, minimum_lanes=2, maximum_lanes=maximum_lanes)
+        rules.append(_unary(_scalar_op(name), f"metal.{operation}", _INTEGER))
+        rules.append(_unary(_vector_op(name), f"metal.{operation}", lanes))
     for name, operation in _FLOAT_BINARY:
         rules.append(_binary(_scalar_op(name), f"metal.{operation}", _FLOAT))
         source_op = _vector_op(name)
@@ -2461,29 +2465,34 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                     ),
                 )
             )
-    for kind, elements in (
-        ("addi", _SIMD_INTEGER_ELEMENTS),
-        ("addf", _SIMD_FLOAT_ELEMENTS),
+    for kind, operation, elements in (
+        ("addi", "sum", _SIMD_INTEGER_ELEMENTS),
+        ("addf", "sum", _SIMD_FLOAT_ELEMENTS),
+        ("muli", "product", _SIMD_INTEGER_ELEMENTS),
+        ("mulf", "product", _SIMD_FLOAT_ELEMENTS),
     ):
-        for mode, operation in (
-            ("exclusive", "prefix_exclusive_sum"),
-            ("inclusive", "prefix_inclusive_sum"),
-        ):
-            rules.append(
-                _direct(
-                    kernel.kernel_subgroup_scan,
-                    f"metal.simd.{operation}",
-                    {"value": Scalar(elements), "result": Scalar(elements)},
-                    operands={"value": "value"},
-                    guards=(
-                        Guard.enum_attr_equals("kind", kind),
-                        Guard.enum_attr_equals("mode", mode),
-                        Guard.enum_attr_equals("direction", "forward"),
-                        Guard.target_whole_subgroup("cluster_size", "cluster_stride"),
-                        *_collective_math_guards(kind),
-                    ),
+        for mode in ("exclusive", "inclusive"):
+            for value_type in (
+                Scalar(elements),
+                Vector(elements, minimum_lanes=1, maximum_lanes=4),
+            ):
+                rules.append(
+                    _direct(
+                        kernel.kernel_subgroup_scan,
+                        f"metal.simd.prefix_{mode}_{operation}",
+                        {"value": value_type, "result": value_type},
+                        operands={"value": "value"},
+                        guards=(
+                            Guard.enum_attr_equals("kind", kind),
+                            Guard.enum_attr_equals("mode", mode),
+                            Guard.enum_attr_equals("direction", "forward"),
+                            Guard.target_whole_subgroup(
+                                "cluster_size", "cluster_stride"
+                            ),
+                            *_collective_math_guards(kind),
+                        ),
+                    )
                 )
-            )
     for source_op, key in (
         (kernel.kernel_subgroup_vote_any, "metal.simd.any"),
         (kernel.kernel_subgroup_vote_all, "metal.simd.all"),

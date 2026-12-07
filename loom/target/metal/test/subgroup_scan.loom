@@ -1,0 +1,170 @@
+// Running sums and products over a SIMD-group, whole and with inactive lanes,
+// against a serial fold. Float factors are powers of two, so every product is
+// exact in both types and in any order.
+func.def inline @scan_factor(%word: i32, %lane: i32) -> (f32) {
+  %c1 = scalar.constant 1 : i32
+  %half = scalar.constant 0.5 : f32
+  %two = scalar.constant 2.0 : f32
+  %lane_bit = scalar.andi %lane, %c1 : i32
+  %odd = scalar.cmpi eq, %lane_bit, %c1 : i32
+  %magnitude = scf.select %odd, %half, %two : f32
+  %sign_bit = scalar.andi %word, %c1 : i32
+  %negative = scalar.cmpi eq, %sign_bit, %c1 : i32
+  %zero = scalar.constant 0.0 : f32
+  %flipped = scalar.subf %zero, %magnitude : f32
+  %factor = scf.select %negative, %flipped, %magnitude : f32
+  func.return %factor : f32
+}
+
+kernel.def @scans() {
+  %unit = index.constant 1 : index
+  %groups = index.constant 4 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %group_base = index.mul %group, %c64 : index
+  %wave_base = index.madd %wave, %c32, %group_base : index
+  %thread0 = index.add %wave_base, %lane : index
+  %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<256xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<14x256xi32>
+  %word = view.load %in[%thread] : view<256xi32> -> i32
+  %lane_i32 = index.cast %lane : index to i32
+  %c1 = scalar.constant 1 : i32
+
+  %mul_through = kernel.subgroup.scan<muli> %word {direction = forward, mode = inclusive} : i32
+  view.store %mul_through, %out[0, %thread] : i32, view<14x256xi32>
+  %mul_before = kernel.subgroup.scan<muli> %word {direction = forward, mode = exclusive} : i32
+  view.store %mul_before, %out[1, %thread] : i32, view<14x256xi32>
+
+  %byte = scalar.trunci %word : i32 to i8
+  %byte_through = kernel.subgroup.scan<muli> %byte {direction = forward, mode = inclusive} : i8
+  %byte_word = scalar.extsi %byte_through : i8 to i32
+  view.store %byte_word, %out[2, %thread] : i32, view<14x256xi32>
+  %short = scalar.trunci %word : i32 to i16
+  %short_before = kernel.subgroup.scan<muli> %short {direction = forward, mode = exclusive} : i16
+  %short_word = scalar.extsi %short_before : i16 to i32
+  view.store %short_word, %out[3, %thread] : i32, view<14x256xi32>
+
+  %factor = func.call @scan_factor(%word, %lane_i32) : (i32, i32) -> (f32)
+  %factor_through = kernel.subgroup.scan<mulf> %factor {direction = forward, mode = inclusive} : f32
+  %factor_through_word = scalar.bitcast %factor_through : f32 to i32
+  view.store %factor_through_word, %out[4, %thread] : i32, view<14x256xi32>
+  %factor_before = kernel.subgroup.scan<mulf> %factor {direction = forward, mode = exclusive} : f32
+  %factor_before_word = scalar.bitcast %factor_before : f32 to i32
+  view.store %factor_before_word, %out[5, %thread] : i32, view<14x256xi32>
+  %half = scalar.fptrunc %factor : f32 to f16
+  %half_through = kernel.subgroup.scan<mulf> %half {direction = forward, mode = inclusive} : f16
+  %half_through_wide = scalar.extf %half_through : f16 to f32
+  %half_through_word = scalar.bitcast %half_through_wide : f32 to i32
+  view.store %half_through_word, %out[6, %thread] : i32, view<14x256xi32>
+  %half_before = kernel.subgroup.scan<mulf> %half {direction = forward, mode = exclusive} : f16
+  %half_before_wide = scalar.extf %half_before : f16 to f32
+  %half_before_word = scalar.bitcast %half_before_wide : f32 to i32
+  view.store %half_before_word, %out[7, %thread] : i32, view<14x256xi32>
+
+  // Each lane of a vector scans on its own.
+  %words = vector.from_elements %word, %lane_i32, %c1, %word : vector<4xi32>
+  %sums = kernel.subgroup.scan<addi> %words {direction = forward, mode = inclusive} : vector<4xi32>
+  %sums_last = vector.extract %sums[3] : vector<4xi32> -> i32
+  view.store %sums_last, %out[8, %thread] : i32, view<14x256xi32>
+  %sums_count = vector.extract %sums[2] : vector<4xi32> -> i32
+  view.store %sums_count, %out[9, %thread] : i32, view<14x256xi32>
+  %halves = vector.from_elements %half, %half : vector<2xf16>
+  %products = kernel.subgroup.scan<mulf> %halves {direction = forward, mode = exclusive} : vector<2xf16>
+  %product = vector.extract %products[1] : vector<2xf16> -> f16
+  %product_wide = scalar.extf %product : f16 to f32
+  %product_word = scalar.bitcast %product_wide : f32 to i32
+  view.store %product_word, %out[10, %thread] : i32, view<14x256xi32>
+  %one = vector.from_elements %word : vector<1xi32>
+  %one_products = kernel.subgroup.scan<muli> %one {direction = forward, mode = inclusive} : vector<1xi32>
+  %one_product = vector.extract %one_products[0] : vector<1xi32> -> i32
+  view.store %one_product, %out[11, %thread] : i32, view<14x256xi32>
+
+  // Lanes outside the branch contribute nothing.
+  %bit = scalar.andi %word, %c1 : i32
+  %active = scalar.cmpi eq, %bit, %c1 : i32
+  %none = scalar.constant -1 : i32
+  %partial_through, %partial_before = scf.if %active -> (i32, i32) {
+    %through = kernel.subgroup.scan<muli> %word {direction = forward, mode = inclusive} : i32
+    %before = kernel.subgroup.scan<muli> %word {direction = forward, mode = exclusive} : i32
+    scf.yield %through, %before : i32, i32
+  } else {
+    scf.yield %none, %none : i32, i32
+  }
+  view.store %partial_through, %out[12, %thread] : i32, view<14x256xi32>
+  view.store %partial_before, %out[13, %thread] : i32, view<14x256xi32>
+  kernel.return
+}
+
+func.def @scans_oracle(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %in = buffer.view %input[%origin] : buffer -> view<256xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<14x256xi32>
+  %i0 = scalar.constant 0 : i32
+  %i1 = scalar.constant 1 : i32
+  %none = scalar.constant -1 : i32
+  %f1 = scalar.constant 1.0 : f32
+  scf.for %wave = [%c0 to %c8 step %c1] {
+    %product_end, %sum_end, %count_end, %factor_end, %partial_end = scf.for %lane = [%c0 to %c32 step %c1](%product = %i1 : i32, %sum = %i0 : i32, %count = %i0 : i32, %factor = %f1 : f32, %partial = %i1 : i32) -> (i32, i32, i32, f32, i32) {
+      %thread = index.madd %wave, %c32, %lane : index
+      %lane_i32 = index.cast %lane : index to i32
+      %word = view.load %in[%thread] : view<256xi32> -> i32
+      %next_product = scalar.muli %product, %word : i32
+      %next_sum = scalar.addi %sum, %word : i32
+      %next_count = scalar.addi %count, %i1 : i32
+      %value = func.call @scan_factor(%word, %lane_i32) : (i32, i32) -> (f32)
+      %next_factor = scalar.mulf %factor, %value : f32
+      view.store %next_product, %out[0, %thread] : i32, view<14x256xi32>
+      view.store %product, %out[1, %thread] : i32, view<14x256xi32>
+      %byte = scalar.trunci %next_product : i32 to i8
+      %byte_word = scalar.extsi %byte : i8 to i32
+      view.store %byte_word, %out[2, %thread] : i32, view<14x256xi32>
+      %short = scalar.trunci %product : i32 to i16
+      %short_word = scalar.extsi %short : i16 to i32
+      view.store %short_word, %out[3, %thread] : i32, view<14x256xi32>
+      %through = scalar.bitcast %next_factor : f32 to i32
+      %before = scalar.bitcast %factor : f32 to i32
+      view.store %through, %out[4, %thread] : i32, view<14x256xi32>
+      view.store %before, %out[5, %thread] : i32, view<14x256xi32>
+      view.store %through, %out[6, %thread] : i32, view<14x256xi32>
+      view.store %before, %out[7, %thread] : i32, view<14x256xi32>
+      view.store %next_sum, %out[8, %thread] : i32, view<14x256xi32>
+      view.store %next_count, %out[9, %thread] : i32, view<14x256xi32>
+      view.store %before, %out[10, %thread] : i32, view<14x256xi32>
+      view.store %next_product, %out[11, %thread] : i32, view<14x256xi32>
+      %bit = scalar.andi %word, %i1 : i32
+      %active = scalar.cmpi eq, %bit, %i1 : i32
+      %taken = scalar.muli %partial, %word : i32
+      %next_partial = scf.select %active, %taken, %partial : i32
+      %partial_through = scf.select %active, %taken, %none : i32
+      %partial_before = scf.select %active, %partial, %none : i32
+      view.store %partial_through, %out[12, %thread] : i32, view<14x256xi32>
+      view.store %partial_before, %out[13, %thread] : i32, view<14x256xi32>
+      scf.yield %next_product, %next_sum, %next_count, %next_factor, %next_partial : i32, i32, i32, f32, i32
+    }
+  }
+  func.return
+}
+
+check.scenario @scan_values {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-9 to 9) : tensor<256xi32>
+    %output = check.generate.fill value(-559038737) : tensor<14x256xi32>
+    check.compare<@scans, @scans_oracle>(%input, %output) : (tensor<256xi32>, tensor<14x256xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<14x256xi32>
+    }
+  }
+  check.return
+}

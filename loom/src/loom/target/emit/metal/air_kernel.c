@@ -4232,6 +4232,12 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_PREFIX_INCLUSIVE_SUM:
       return loom_metal_air_emit_simd(state, packet, "prefix_inclusive_sum",
                                       true);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_PREFIX_EXCLUSIVE_PRODUCT:
+      return loom_metal_air_emit_simd(state, packet, "prefix_exclusive_product",
+                                      true);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_PREFIX_INCLUSIVE_PRODUCT:
+      return loom_metal_air_emit_simd(state, packet, "prefix_inclusive_product",
+                                      true);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE:
       return loom_metal_air_emit_simd_lane(state, packet, "shuffle");
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE_XOR:

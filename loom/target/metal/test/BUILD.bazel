@@ -87,8 +87,22 @@ loom_test(
 )
 
 loom_test(
+    name = "subgroup_scan_tests",
+    srcs = ["subgroup_scan.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "subnormal_float_tests",
     srcs = ["subnormal_float.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
+    name = "vector_bits_tests",
+    srcs = ["vector_bits.loom"],
     benchmark_smoke = False,
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )

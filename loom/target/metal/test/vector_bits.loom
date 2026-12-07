@@ -1,0 +1,268 @@
+// Bit counts and absolute values of integer vectors against the VM's scalar
+// operations. Every shape reads the same bytes. Zero counts of more than four
+// lanes have no AIR form and expand per element.
+kernel.def @vector_bits() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %out0: buffer, %out1: buffer, %out2: buffer, %out3: buffer, %out4: buffer, %out5: buffer) {
+  %origin = index.constant 0 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+
+  %in_i8x16 = buffer.view %input[%origin] : buffer -> view<4096xi8>
+  %out_i8x16 = buffer.view %out0[%origin] : buffer -> view<4x4096xi8>
+  %n_i8x16 = index.constant 16 : index
+  %at_i8x16 = index.mul %item, %n_i8x16 : index
+  %x_i8x16 = vector.load %in_i8x16[%at_i8x16] : view<4096xi8> -> vector<16xi8>
+  %ctpopi_i8x16 = vector.ctpopi %x_i8x16 : vector<16xi8>
+  vector.store %ctpopi_i8x16, %out_i8x16[0, %at_i8x16] : vector<16xi8>, view<4x4096xi8>
+  %ctlzi_i8x16 = vector.ctlzi %x_i8x16 : vector<16xi8>
+  vector.store %ctlzi_i8x16, %out_i8x16[1, %at_i8x16] : vector<16xi8>, view<4x4096xi8>
+  %cttzi_i8x16 = vector.cttzi %x_i8x16 : vector<16xi8>
+  vector.store %cttzi_i8x16, %out_i8x16[2, %at_i8x16] : vector<16xi8>, view<4x4096xi8>
+  %absi_i8x16 = vector.absi %x_i8x16 : vector<16xi8>
+  vector.store %absi_i8x16, %out_i8x16[3, %at_i8x16] : vector<16xi8>, view<4x4096xi8>
+
+  %in_i16x8 = buffer.view %input[%origin] : buffer -> view<2048xi16>
+  %out_i16x8 = buffer.view %out1[%origin] : buffer -> view<4x2048xi16>
+  %n_i16x8 = index.constant 8 : index
+  %at_i16x8 = index.mul %item, %n_i16x8 : index
+  %x_i16x8 = vector.load %in_i16x8[%at_i16x8] : view<2048xi16> -> vector<8xi16>
+  %ctpopi_i16x8 = vector.ctpopi %x_i16x8 : vector<8xi16>
+  vector.store %ctpopi_i16x8, %out_i16x8[0, %at_i16x8] : vector<8xi16>, view<4x2048xi16>
+  %ctlzi_i16x8 = vector.ctlzi %x_i16x8 : vector<8xi16>
+  vector.store %ctlzi_i16x8, %out_i16x8[1, %at_i16x8] : vector<8xi16>, view<4x2048xi16>
+  %cttzi_i16x8 = vector.cttzi %x_i16x8 : vector<8xi16>
+  vector.store %cttzi_i16x8, %out_i16x8[2, %at_i16x8] : vector<8xi16>, view<4x2048xi16>
+  %absi_i16x8 = vector.absi %x_i16x8 : vector<8xi16>
+  vector.store %absi_i16x8, %out_i16x8[3, %at_i16x8] : vector<8xi16>, view<4x2048xi16>
+
+  %in_i32x4 = buffer.view %input[%origin] : buffer -> view<1024xi32>
+  %out_i32x4 = buffer.view %out2[%origin] : buffer -> view<4x1024xi32>
+  %n_i32x4 = index.constant 4 : index
+  %at_i32x4 = index.mul %item, %n_i32x4 : index
+  %x_i32x4 = vector.load %in_i32x4[%at_i32x4] : view<1024xi32> -> vector<4xi32>
+  %ctpopi_i32x4 = vector.ctpopi %x_i32x4 : vector<4xi32>
+  vector.store %ctpopi_i32x4, %out_i32x4[0, %at_i32x4] : vector<4xi32>, view<4x1024xi32>
+  %ctlzi_i32x4 = vector.ctlzi %x_i32x4 : vector<4xi32>
+  vector.store %ctlzi_i32x4, %out_i32x4[1, %at_i32x4] : vector<4xi32>, view<4x1024xi32>
+  %cttzi_i32x4 = vector.cttzi %x_i32x4 : vector<4xi32>
+  vector.store %cttzi_i32x4, %out_i32x4[2, %at_i32x4] : vector<4xi32>, view<4x1024xi32>
+  %absi_i32x4 = vector.absi %x_i32x4 : vector<4xi32>
+  vector.store %absi_i32x4, %out_i32x4[3, %at_i32x4] : vector<4xi32>, view<4x1024xi32>
+
+  %in_i32x16 = buffer.view %input[%origin] : buffer -> view<1024xi32>
+  %out_i32x16 = buffer.view %out3[%origin] : buffer -> view<4x1024xi32>
+  %n_i32x16 = index.constant 16 : index
+  %at_i32x16 = index.mul %item, %n_i32x16 : index
+  %x_i32x16 = vector.load %in_i32x16[%at_i32x16] : view<1024xi32> -> vector<16xi32>
+  %ctpopi_i32x16 = vector.ctpopi %x_i32x16 : vector<16xi32>
+  vector.store %ctpopi_i32x16, %out_i32x16[0, %at_i32x16] : vector<16xi32>, view<4x1024xi32>
+  %ctlzi_i32x16 = vector.ctlzi %x_i32x16 : vector<16xi32>
+  vector.store %ctlzi_i32x16, %out_i32x16[1, %at_i32x16] : vector<16xi32>, view<4x1024xi32>
+  %cttzi_i32x16 = vector.cttzi %x_i32x16 : vector<16xi32>
+  vector.store %cttzi_i32x16, %out_i32x16[2, %at_i32x16] : vector<16xi32>, view<4x1024xi32>
+  %absi_i32x16 = vector.absi %x_i32x16 : vector<16xi32>
+  vector.store %absi_i32x16, %out_i32x16[3, %at_i32x16] : vector<16xi32>, view<4x1024xi32>
+
+  %in_i64x2 = buffer.view %input[%origin] : buffer -> view<512xi64>
+  %out_i64x2 = buffer.view %out4[%origin] : buffer -> view<4x512xi64>
+  %n_i64x2 = index.constant 2 : index
+  %at_i64x2 = index.mul %item, %n_i64x2 : index
+  %x_i64x2 = vector.load %in_i64x2[%at_i64x2] : view<512xi64> -> vector<2xi64>
+  %ctpopi_i64x2 = vector.ctpopi %x_i64x2 : vector<2xi64>
+  vector.store %ctpopi_i64x2, %out_i64x2[0, %at_i64x2] : vector<2xi64>, view<4x512xi64>
+  %ctlzi_i64x2 = vector.ctlzi %x_i64x2 : vector<2xi64>
+  vector.store %ctlzi_i64x2, %out_i64x2[1, %at_i64x2] : vector<2xi64>, view<4x512xi64>
+  %cttzi_i64x2 = vector.cttzi %x_i64x2 : vector<2xi64>
+  vector.store %cttzi_i64x2, %out_i64x2[2, %at_i64x2] : vector<2xi64>, view<4x512xi64>
+  %absi_i64x2 = vector.absi %x_i64x2 : vector<2xi64>
+  vector.store %absi_i64x2, %out_i64x2[3, %at_i64x2] : vector<2xi64>, view<4x512xi64>
+
+  %in_i64x4 = buffer.view %input[%origin] : buffer -> view<512xi64>
+  %out_i64x4 = buffer.view %out5[%origin] : buffer -> view<4x512xi64>
+  %n_i64x4 = index.constant 4 : index
+  %at_i64x4 = index.mul %item, %n_i64x4 : index
+  %x_i64x4 = vector.load %in_i64x4[%at_i64x4] : view<512xi64> -> vector<4xi64>
+  %ctpopi_i64x4 = vector.ctpopi %x_i64x4 : vector<4xi64>
+  vector.store %ctpopi_i64x4, %out_i64x4[0, %at_i64x4] : vector<4xi64>, view<4x512xi64>
+  %ctlzi_i64x4 = vector.ctlzi %x_i64x4 : vector<4xi64>
+  vector.store %ctlzi_i64x4, %out_i64x4[1, %at_i64x4] : vector<4xi64>, view<4x512xi64>
+  %cttzi_i64x4 = vector.cttzi %x_i64x4 : vector<4xi64>
+  vector.store %cttzi_i64x4, %out_i64x4[2, %at_i64x4] : vector<4xi64>, view<4x512xi64>
+  %absi_i64x4 = vector.absi %x_i64x4 : vector<4xi64>
+  vector.store %absi_i64x4, %out_i64x4[3, %at_i64x4] : vector<4xi64>, view<4x512xi64>
+  kernel.return
+}
+
+func.def @vector_bits_oracle(%input: buffer, %out0: buffer, %out1: buffer, %out2: buffer, %out3: buffer, %out4: buffer, %out5: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+
+  %in_i8x16 = buffer.view %input[%origin] : buffer -> view<4096xi8>
+  %out_i8x16 = buffer.view %out0[%origin] : buffer -> view<4x4096xi8>
+  %n_i8x16 = index.constant 1024 : index
+  scf.for %i = [%c0 to %n_i8x16 step %c1] {
+    %x = view.load %in_i8x16[%i] : view<4096xi8> -> i8
+    %ctpopi = scalar.ctpopi %x : i8
+    view.store %ctpopi, %out_i8x16[0, %i] : i8, view<4x4096xi8>
+    %ctlzi = scalar.ctlzi %x : i8
+    view.store %ctlzi, %out_i8x16[1, %i] : i8, view<4x4096xi8>
+    %cttzi = scalar.cttzi %x : i8
+    view.store %cttzi, %out_i8x16[2, %i] : i8, view<4x4096xi8>
+    %absi = scalar.absi %x : i8
+    view.store %absi, %out_i8x16[3, %i] : i8, view<4x4096xi8>
+  }
+
+  %in_i16x8 = buffer.view %input[%origin] : buffer -> view<2048xi16>
+  %out_i16x8 = buffer.view %out1[%origin] : buffer -> view<4x2048xi16>
+  %n_i16x8 = index.constant 512 : index
+  scf.for %i = [%c0 to %n_i16x8 step %c1] {
+    %x = view.load %in_i16x8[%i] : view<2048xi16> -> i16
+    %ctpopi = scalar.ctpopi %x : i16
+    view.store %ctpopi, %out_i16x8[0, %i] : i16, view<4x2048xi16>
+    %ctlzi = scalar.ctlzi %x : i16
+    view.store %ctlzi, %out_i16x8[1, %i] : i16, view<4x2048xi16>
+    %cttzi = scalar.cttzi %x : i16
+    view.store %cttzi, %out_i16x8[2, %i] : i16, view<4x2048xi16>
+    %absi = scalar.absi %x : i16
+    view.store %absi, %out_i16x8[3, %i] : i16, view<4x2048xi16>
+  }
+
+  %in_i32x4 = buffer.view %input[%origin] : buffer -> view<1024xi32>
+  %out_i32x4 = buffer.view %out2[%origin] : buffer -> view<4x1024xi32>
+  %n_i32x4 = index.constant 256 : index
+  scf.for %i = [%c0 to %n_i32x4 step %c1] {
+    %x = view.load %in_i32x4[%i] : view<1024xi32> -> i32
+    %ctpopi = scalar.ctpopi %x : i32
+    view.store %ctpopi, %out_i32x4[0, %i] : i32, view<4x1024xi32>
+    %ctlzi = scalar.ctlzi %x : i32
+    view.store %ctlzi, %out_i32x4[1, %i] : i32, view<4x1024xi32>
+    %cttzi = scalar.cttzi %x : i32
+    view.store %cttzi, %out_i32x4[2, %i] : i32, view<4x1024xi32>
+    %absi = scalar.absi %x : i32
+    view.store %absi, %out_i32x4[3, %i] : i32, view<4x1024xi32>
+  }
+
+  %in_i32x16 = buffer.view %input[%origin] : buffer -> view<1024xi32>
+  %out_i32x16 = buffer.view %out3[%origin] : buffer -> view<4x1024xi32>
+  %n_i32x16 = index.constant 1024 : index
+  scf.for %i = [%c0 to %n_i32x16 step %c1] {
+    %x = view.load %in_i32x16[%i] : view<1024xi32> -> i32
+    %ctpopi = scalar.ctpopi %x : i32
+    view.store %ctpopi, %out_i32x16[0, %i] : i32, view<4x1024xi32>
+    %ctlzi = scalar.ctlzi %x : i32
+    view.store %ctlzi, %out_i32x16[1, %i] : i32, view<4x1024xi32>
+    %cttzi = scalar.cttzi %x : i32
+    view.store %cttzi, %out_i32x16[2, %i] : i32, view<4x1024xi32>
+    %absi = scalar.absi %x : i32
+    view.store %absi, %out_i32x16[3, %i] : i32, view<4x1024xi32>
+  }
+
+  %in_i64x2 = buffer.view %input[%origin] : buffer -> view<512xi64>
+  %out_i64x2 = buffer.view %out4[%origin] : buffer -> view<4x512xi64>
+  %n_i64x2 = index.constant 128 : index
+  scf.for %i = [%c0 to %n_i64x2 step %c1] {
+    %x = view.load %in_i64x2[%i] : view<512xi64> -> i64
+    %ctpopi = scalar.ctpopi %x : i64
+    view.store %ctpopi, %out_i64x2[0, %i] : i64, view<4x512xi64>
+    %ctlzi = scalar.ctlzi %x : i64
+    view.store %ctlzi, %out_i64x2[1, %i] : i64, view<4x512xi64>
+    %cttzi = scalar.cttzi %x : i64
+    view.store %cttzi, %out_i64x2[2, %i] : i64, view<4x512xi64>
+    %absi = scalar.absi %x : i64
+    view.store %absi, %out_i64x2[3, %i] : i64, view<4x512xi64>
+  }
+
+  %in_i64x4 = buffer.view %input[%origin] : buffer -> view<512xi64>
+  %out_i64x4 = buffer.view %out5[%origin] : buffer -> view<4x512xi64>
+  %n_i64x4 = index.constant 256 : index
+  scf.for %i = [%c0 to %n_i64x4 step %c1] {
+    %x = view.load %in_i64x4[%i] : view<512xi64> -> i64
+    %ctpopi = scalar.ctpopi %x : i64
+    view.store %ctpopi, %out_i64x4[0, %i] : i64, view<4x512xi64>
+    %ctlzi = scalar.ctlzi %x : i64
+    view.store %ctlzi, %out_i64x4[1, %i] : i64, view<4x512xi64>
+    %cttzi = scalar.cttzi %x : i64
+    view.store %cttzi, %out_i64x4[2, %i] : i64, view<4x512xi64>
+    %absi = scalar.absi %x : i64
+    view.store %absi, %out_i64x4[3, %i] : i64, view<4x512xi64>
+  }
+  func.return
+}
+
+check.scenario @vector_bit_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-2147483648 to 2147483647) : tensor<1024xi32>
+    %out0 = check.generate.fill value(0) : tensor<4x4096xi8>
+    %out1 = check.generate.fill value(0) : tensor<4x2048xi16>
+    %out2 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out3 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out4 = check.generate.fill value(0) : tensor<4x512xi64>
+    %out5 = check.generate.fill value(0) : tensor<4x512xi64>
+    check.compare<@vector_bits, @vector_bits_oracle>(%input, %out0, %out1, %out2, %out3, %out4, %out5) : (tensor<1024xi32>, tensor<4x4096xi8>, tensor<4x2048xi16>, tensor<4x1024xi32>, tensor<4x1024xi32>, tensor<4x512xi64>, tensor<4x512xi64>) -> () {
+      check.expect.bitwise actual(%out0) expected(%out0) : tensor<4x4096xi8>
+      check.expect.bitwise actual(%out1) expected(%out1) : tensor<4x2048xi16>
+      check.expect.bitwise actual(%out2) expected(%out2) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out3) expected(%out3) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out4) expected(%out4) : tensor<4x512xi64>
+      check.expect.bitwise actual(%out5) expected(%out5) : tensor<4x512xi64>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-3 to 3) : tensor<1024xi32>
+    %out0 = check.generate.fill value(0) : tensor<4x4096xi8>
+    %out1 = check.generate.fill value(0) : tensor<4x2048xi16>
+    %out2 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out3 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out4 = check.generate.fill value(0) : tensor<4x512xi64>
+    %out5 = check.generate.fill value(0) : tensor<4x512xi64>
+    check.compare<@vector_bits, @vector_bits_oracle>(%input, %out0, %out1, %out2, %out3, %out4, %out5) : (tensor<1024xi32>, tensor<4x4096xi8>, tensor<4x2048xi16>, tensor<4x1024xi32>, tensor<4x1024xi32>, tensor<4x512xi64>, tensor<4x512xi64>) -> () {
+      check.expect.bitwise actual(%out0) expected(%out0) : tensor<4x4096xi8>
+      check.expect.bitwise actual(%out1) expected(%out1) : tensor<4x2048xi16>
+      check.expect.bitwise actual(%out2) expected(%out2) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out3) expected(%out3) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out4) expected(%out4) : tensor<4x512xi64>
+      check.expect.bitwise actual(%out5) expected(%out5) : tensor<4x512xi64>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.fill value(0) : tensor<1024xi32>
+    %out0 = check.generate.fill value(0) : tensor<4x4096xi8>
+    %out1 = check.generate.fill value(0) : tensor<4x2048xi16>
+    %out2 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out3 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out4 = check.generate.fill value(0) : tensor<4x512xi64>
+    %out5 = check.generate.fill value(0) : tensor<4x512xi64>
+    check.compare<@vector_bits, @vector_bits_oracle>(%input, %out0, %out1, %out2, %out3, %out4, %out5) : (tensor<1024xi32>, tensor<4x4096xi8>, tensor<4x2048xi16>, tensor<4x1024xi32>, tensor<4x1024xi32>, tensor<4x512xi64>, tensor<4x512xi64>) -> () {
+      check.expect.bitwise actual(%out0) expected(%out0) : tensor<4x4096xi8>
+      check.expect.bitwise actual(%out1) expected(%out1) : tensor<4x2048xi16>
+      check.expect.bitwise actual(%out2) expected(%out2) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out3) expected(%out3) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out4) expected(%out4) : tensor<4x512xi64>
+      check.expect.bitwise actual(%out5) expected(%out5) : tensor<4x512xi64>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.fill value(-2147483648) : tensor<1024xi32>
+    %out0 = check.generate.fill value(0) : tensor<4x4096xi8>
+    %out1 = check.generate.fill value(0) : tensor<4x2048xi16>
+    %out2 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out3 = check.generate.fill value(0) : tensor<4x1024xi32>
+    %out4 = check.generate.fill value(0) : tensor<4x512xi64>
+    %out5 = check.generate.fill value(0) : tensor<4x512xi64>
+    check.compare<@vector_bits, @vector_bits_oracle>(%input, %out0, %out1, %out2, %out3, %out4, %out5) : (tensor<1024xi32>, tensor<4x4096xi8>, tensor<4x2048xi16>, tensor<4x1024xi32>, tensor<4x1024xi32>, tensor<4x512xi64>, tensor<4x512xi64>) -> () {
+      check.expect.bitwise actual(%out0) expected(%out0) : tensor<4x4096xi8>
+      check.expect.bitwise actual(%out1) expected(%out1) : tensor<4x2048xi16>
+      check.expect.bitwise actual(%out2) expected(%out2) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out3) expected(%out3) : tensor<4x1024xi32>
+      check.expect.bitwise actual(%out4) expected(%out4) : tensor<4x512xi64>
+      check.expect.bitwise actual(%out5) expected(%out5) : tensor<4x512xi64>
+    }
+  }
+  check.return
+}
