@@ -9,7 +9,6 @@ here. We plan to send the Metal backend upstream later.
 
 - [Performance](#performance)
 - [Build and run](#build-and-run)
-- [Known issues](#known-issues)
 - **[Loom Metal Instruction Set Reference (PDF, 131 pages)](metal/loom-metal-isa.pdf)**: how Loom programs map to Metal
   and the M5's tensor instructions, with examples
 
@@ -109,11 +108,6 @@ with MTP off and automatic, with short and long prompts, images, and the prompt 
 
 To make this work, each prompt is read by itself: when 8 short prompts arrive at once, the last one waits about 1.1 seconds
 for its first token. It doesn't hold when forcing MTP on for more than 4 streams, which no preset does.
-
-## Known issues
-
-- **Copying long text is not perfect.** Asked to repeat a passage exactly, the model got 385 of 400 right. Three replies
-  were garbage.
 
 ## What is where
 
