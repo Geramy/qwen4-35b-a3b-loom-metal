@@ -1285,6 +1285,79 @@ static iree_status_t loom_metal_air_emit_binop(
   return loom_metal_air_finish(state, packet, value);
 }
 
+// Splits the i64 |value| into its i32 halves.
+static iree_status_t loom_metal_air_split_i64(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t value, loom_metal_air_value_t* out_low,
+    loom_metal_air_value_t* out_high) {
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_TRUNC,
+                                value, state->i32_type, out_low));
+  loom_metal_air_value_t shift = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, 32, &shift));
+  loom_metal_air_value_t high = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_LSHR, 0, value, shift, &high));
+  return loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_TRUNC,
+                                   high, state->i32_type, out_high);
+}
+
+// Apple's GPU compiler rewrites a 64-bit `a - 2^n * x` to `a + x * -2^n` and,
+// when that addresses memory and x fits 32 bits, zero-extends the low half of
+// the negative product: the access lands 4 GiB too high. Subtracting the halves
+// with an explicit borrow leaves it no 64-bit subtraction to rewrite.
+static iree_status_t loom_metal_air_emit_sub(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  const loom_value_t* subtrahend =
+      loom_module_value(state->module, loom_op_const_operands(packet->op)[1]);
+  const loom_op_t* subtrahend_op = loom_value_is_block_arg(subtrahend)
+                                       ? NULL
+                                       : loom_value_def_op(subtrahend);
+  if (loom_metal_air_value_type(state->air, packet->operands[0]) !=
+          state->i64_type ||
+      (subtrahend_op && loom_low_const_isa(subtrahend_op))) {
+    return loom_metal_air_emit_binop(state, packet, LOOM_METAL_AIR_BINOP_SUB);
+  }
+  loom_metal_air_module_t* air = state->air;
+  const loom_metal_air_block_t block = packet->block;
+  loom_metal_air_value_t lhs_low = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t lhs_high = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_split_i64(
+      state, block, packet->operands[0], &lhs_low, &lhs_high));
+  loom_metal_air_value_t rhs_low = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t rhs_high = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_split_i64(
+      state, block, packet->operands[1], &rhs_low, &rhs_high));
+  loom_metal_air_value_t borrow = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      air, block, LOOM_METAL_AIR_ICMP_ULT, 0, lhs_low, rhs_low, &borrow));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      air, block, LOOM_METAL_AIR_CAST_ZEXT, borrow, state->i32_type, &borrow));
+  loom_metal_air_value_t low = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_SUB, 0, lhs_low, rhs_low, &low));
+  loom_metal_air_value_t high = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_SUB, 0, lhs_high, rhs_high, &high));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_SUB, 0, high, borrow, &high));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      air, block, LOOM_METAL_AIR_CAST_ZEXT, low, state->i64_type, &low));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      air, block, LOOM_METAL_AIR_CAST_ZEXT, high, state->i64_type, &high));
+  loom_metal_air_value_t shift = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(air, state->i64_type, 32, &shift));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_SHL, 0, high, shift, &high));
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_OR, 0, high, low, &value));
+  return loom_metal_air_finish(state, packet, value);
+}
+
 static iree_status_t loom_metal_air_emit_cmp(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     loom_metal_air_predicate_t predicate) {
@@ -3591,7 +3664,7 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_ADD:
       return loom_metal_air_emit_binop(state, packet, LOOM_METAL_AIR_BINOP_ADD);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SUB:
-      return loom_metal_air_emit_binop(state, packet, LOOM_METAL_AIR_BINOP_SUB);
+      return loom_metal_air_emit_sub(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_MUL:
       return loom_metal_air_emit_binop(state, packet, LOOM_METAL_AIR_BINOP_MUL);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SDIV:

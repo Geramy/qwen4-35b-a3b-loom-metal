@@ -91,3 +91,77 @@ check.scenario @wide_index_lane_values {
   }
   check.return
 }
+
+// Each lane loads the first word of a 256-byte row, or the word before it when
+// the row is odd. The row is unproven, so its parity is a 64-bit remainder, and
+// the comparison keeps it apart from the word size it is scaled by: the form in
+// which Apple's GPU compiler makes the subtracted bytes a negative multiplier
+// and then loses their sign.
+kernel.def @wide_index_step_back() {
+  %unit = index.constant 1 : index
+  %width = index.constant 16 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%rows: buffer, %words: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %row_view = buffer.view %rows[%origin] : buffer -> view<16xi64>
+  %out = buffer.view %output[%origin] : buffer -> view<32xi32>
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 15)] : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %row_bytes = index.constant 256 : offset
+  %word_bytes = index.constant 4 : offset
+  %row_word = view.load %row_view[%lane] : view<16xi64> -> i64
+  %row = index.cast %row_word : i64 to index
+  %parity = index.rem %row, %c2 : index
+  %odd = index.cmp eq, %parity, %c1 : index
+  %start = index.scale %row, %row_bytes : index, offset -> offset
+  %back = index.scale %parity, %word_bytes : index, offset -> offset
+  %place = index.sub %start, %back : offset
+  %cell = buffer.view %words[%place] : buffer -> view<1xi32>
+  %value = view.load %cell[0] : view<1xi32> -> i32
+  view.store %value, %out[%lane] : i32, view<32xi32>
+  %flag = scalar.extui %odd : i1 to i32
+  %flag_slot = index.add %lane, %c16 : index
+  view.store %flag, %out[%flag_slot] : i32, view<32xi32>
+  kernel.return
+}
+
+func.def @wide_index_step_back_oracle(%rows: buffer, %words: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %row_view = buffer.view %rows[%origin] : buffer -> view<16xi64>
+  %word_view = buffer.view %words[%origin] : buffer -> view<1088xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<32xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %row_words = scalar.constant 64 : i32
+  %one = scalar.constant 1 : i32
+  scf.for %lane = [%c0 to %c16 step %c1] {
+    %row_word = view.load %row_view[%lane] : view<16xi64> -> i64
+    %row = scalar.trunci %row_word : i64 to i32
+    %odd = scalar.andi %row, %one : i32
+    %start = scalar.muli %row, %row_words : i32
+    %place = scalar.subi %start, %odd : i32
+    %word0 = index.cast %place : i32 to index
+    %word = index.assume %word0 [range(%word0, 0, 1087)] : index
+    %value = view.load %word_view[%word] : view<1088xi32> -> i32
+    view.store %value, %out[%lane] : i32, view<32xi32>
+    %flag_slot = index.add %lane, %c16 : index
+    view.store %odd, %out[%flag_slot] : i32, view<32xi32>
+  }
+  func.return
+}
+
+check.scenario @wide_index_step_back_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %rows = check.generate.iota offset(1) step(1) : tensor<16xi64>
+    %words = check.generate.iota offset(1) step(1) : tensor<1088xi32>
+    %output = check.generate.fill value(0) : tensor<32xi32>
+    check.compare<@wide_index_step_back, @wide_index_step_back_oracle>(%rows, %words, %output) : (tensor<16xi64>, tensor<1088xi32>, tensor<32xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<32xi32>
+    }
+  }
+  check.return
+}
