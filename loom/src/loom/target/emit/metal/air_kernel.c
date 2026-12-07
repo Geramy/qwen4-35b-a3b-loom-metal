@@ -3574,7 +3574,7 @@ static bool loom_metal_air_tensor_ops_shape(uint32_t lhs, uint32_t rhs,
         if (m * k / 32 == lhs && k * n / 32 == rhs &&
             m * n / 32 == accumulator) {
           out_mnk[0] = m, out_mnk[1] = n, out_mnk[2] = k;
-          return m == 32 || n == 32 || k == 32;
+          return true;
         }
       }
     }

@@ -1623,3 +1623,240 @@ check.case @mma_i8_i32_32x32x32_wrap_case {
   check.expect.bitwise actual(%output) expected(%expected) : tensor<32x32xi32>
   check.return
 }
+
+// C(16x16) = A(16x16) * B(16x16) + init: one block, one hardware instruction.
+kernel.def target(@apple10) @mma_f16_f32_16x16x16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %half_lane = index.div %lane, %c2 : index
+  %row_low = index.rem %half_lane, %c4 : index
+  %row_quad = index.div %lane, %c16 : index
+  %row_high = index.mul %row_quad, %c4 : index
+  %row0 = index.add %row_low, %row_high : index
+  %row8 = index.add %row0, %c8 : index
+  %column_pair = index.rem %lane, %c2 : index
+  %column_low = index.mul %column_pair, %c4 : index
+  %lane_octet = index.div %lane, %c8 : index
+  %column_half = index.rem %lane_octet, %c2 : index
+  %column_high = index.mul %column_half, %c8 : index
+  %column0 = index.add %column_low, %column_high : index
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<16x16xf16>
+  %lhs_low = vector.load %lhs_view[%row0, %column0] : view<16x16xf16> -> vector<4xf16>
+  %lhs_high = vector.load %lhs_view[%row8, %column0] : view<16x16xf16> -> vector<4xf16>
+  %lhs_block = vector.concat<0> %lhs_low, %lhs_high : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %lhs = vector.fragment<lhs> %lhs_block shape [%c16, %c16] : vector<8xf16>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<16x16xf16>
+  %rhs_low = vector.load %rhs_view[%row0, %column0] : view<16x16xf16> -> vector<4xf16>
+  %rhs_high = vector.load %rhs_view[%row8, %column0] : view<16x16xf16> -> vector<4xf16>
+  %rhs_block = vector.concat<0> %rhs_low, %rhs_high : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %rhs = vector.fragment<rhs> %rhs_block shape [%c16, %c16] : vector<8xf16>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<16x16xf32>
+  %init_low = vector.load %init_view[%row0, %column0] : view<16x16xf32> -> vector<4xf32>
+  %init_high = vector.load %init_view[%row8, %column0] : view<16x16xf32> -> vector<4xf32>
+  %init_block = vector.concat<0> %init_low, %init_high : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %init = vector.fragment<init> %init_block shape [%c16, %c16] : vector<8xf32>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<16x16xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  %d_low = vector.slice %d[0] : vector<8xf32> -> vector<4xf32>
+  vector.store %d_low, %out_view[%row0, %column0] : vector<4xf32>, view<16x16xf32>
+  %d_high = vector.slice %d[4] : vector<8xf32> -> vector<4xf32>
+  vector.store %d_high, %out_view[%row8, %column0] : vector<4xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.case @mma_f16_f32_16x16x16_case {
+  %lhs = check.generate.iota offset(-1.0) step(0.0078125) : tensor<16x16xf16>
+  %rhs = check.generate.iota offset(0.5) step(-0.00390625) : tensor<16x16xf16>
+  %init = check.generate.iota offset(0.25) step(0.125) : tensor<16x16xf32>
+  %output = check.generate.fill value(0.0) : tensor<16x16xf32>
+  kernel.launch @mma_f16_f32_16x16x16(%lhs, %rhs, %init, %output) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>)
+  %expected = check.oracle.call<reference.matmul> callee(@mma_f16_f32_16x16x16) inputs(%lhs, %rhs, %init) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf32>) -> (tensor<16x16xf32>)
+  check.expect.approximate actual(%output) expected(%expected) atol(1.0e-4) rtol(1.0e-4) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+  check.return
+}
+
+kernel.def target(@apple10) @mma_bf16_f32_16x16x16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %half_lane = index.div %lane, %c2 : index
+  %row_low = index.rem %half_lane, %c4 : index
+  %row_quad = index.div %lane, %c16 : index
+  %row_high = index.mul %row_quad, %c4 : index
+  %row0 = index.add %row_low, %row_high : index
+  %row8 = index.add %row0, %c8 : index
+  %column_pair = index.rem %lane, %c2 : index
+  %column_low = index.mul %column_pair, %c4 : index
+  %lane_octet = index.div %lane, %c8 : index
+  %column_half = index.rem %lane_octet, %c2 : index
+  %column_high = index.mul %column_half, %c8 : index
+  %column0 = index.add %column_low, %column_high : index
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<16x16xbf16>
+  %lhs_low = vector.load %lhs_view[%row0, %column0] : view<16x16xbf16> -> vector<4xbf16>
+  %lhs_high = vector.load %lhs_view[%row8, %column0] : view<16x16xbf16> -> vector<4xbf16>
+  %lhs_block = vector.concat<0> %lhs_low, %lhs_high : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+  %lhs = vector.fragment<lhs> %lhs_block shape [%c16, %c16] : vector<8xbf16>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<16x16xbf16>
+  %rhs_low = vector.load %rhs_view[%row0, %column0] : view<16x16xbf16> -> vector<4xbf16>
+  %rhs_high = vector.load %rhs_view[%row8, %column0] : view<16x16xbf16> -> vector<4xbf16>
+  %rhs_block = vector.concat<0> %rhs_low, %rhs_high : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+  %rhs = vector.fragment<rhs> %rhs_block shape [%c16, %c16] : vector<8xbf16>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<16x16xf32>
+  %init_low = vector.load %init_view[%row0, %column0] : view<16x16xf32> -> vector<4xf32>
+  %init_high = vector.load %init_view[%row8, %column0] : view<16x16xf32> -> vector<4xf32>
+  %init_block = vector.concat<0> %init_low, %init_high : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %init = vector.fragment<init> %init_block shape [%c16, %c16] : vector<8xf32>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<16x16xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<8xbf16>, vector<8xbf16>, vector<8xf32>
+  %d_low = vector.slice %d[0] : vector<8xf32> -> vector<4xf32>
+  vector.store %d_low, %out_view[%row0, %column0] : vector<4xf32>, view<16x16xf32>
+  %d_high = vector.slice %d[4] : vector<8xf32> -> vector<4xf32>
+  vector.store %d_high, %out_view[%row8, %column0] : vector<4xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.case @mma_bf16_f32_16x16x16_case {
+  %lhs = check.generate.iota offset(-1.0) step(0.0078125) : tensor<16x16xbf16>
+  %rhs = check.generate.iota offset(0.5) step(-0.00390625) : tensor<16x16xbf16>
+  %init = check.generate.iota offset(0.25) step(0.125) : tensor<16x16xf32>
+  %output = check.generate.fill value(0.0) : tensor<16x16xf32>
+  kernel.launch @mma_bf16_f32_16x16x16(%lhs, %rhs, %init, %output) : (tensor<16x16xbf16>, tensor<16x16xbf16>, tensor<16x16xf32>, tensor<16x16xf32>)
+  %expected = check.oracle.call<reference.matmul> callee(@mma_bf16_f32_16x16x16) inputs(%lhs, %rhs, %init) : (tensor<16x16xbf16>, tensor<16x16xbf16>, tensor<16x16xf32>) -> (tensor<16x16xf32>)
+  check.expect.approximate actual(%output) expected(%expected) atol(1.0e-4) rtol(1.0e-4) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+  check.return
+}
+
+kernel.def target(@apple10) @mma_f16_f16_16x16x16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %half_lane = index.div %lane, %c2 : index
+  %row_low = index.rem %half_lane, %c4 : index
+  %row_quad = index.div %lane, %c16 : index
+  %row_high = index.mul %row_quad, %c4 : index
+  %row0 = index.add %row_low, %row_high : index
+  %row8 = index.add %row0, %c8 : index
+  %column_pair = index.rem %lane, %c2 : index
+  %column_low = index.mul %column_pair, %c4 : index
+  %lane_octet = index.div %lane, %c8 : index
+  %column_half = index.rem %lane_octet, %c2 : index
+  %column_high = index.mul %column_half, %c8 : index
+  %column0 = index.add %column_low, %column_high : index
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<16x16xf16>
+  %lhs_low = vector.load %lhs_view[%row0, %column0] : view<16x16xf16> -> vector<4xf16>
+  %lhs_high = vector.load %lhs_view[%row8, %column0] : view<16x16xf16> -> vector<4xf16>
+  %lhs_block = vector.concat<0> %lhs_low, %lhs_high : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %lhs = vector.fragment<lhs> %lhs_block shape [%c16, %c16] : vector<8xf16>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<16x16xf16>
+  %rhs_low = vector.load %rhs_view[%row0, %column0] : view<16x16xf16> -> vector<4xf16>
+  %rhs_high = vector.load %rhs_view[%row8, %column0] : view<16x16xf16> -> vector<4xf16>
+  %rhs_block = vector.concat<0> %rhs_low, %rhs_high : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %rhs = vector.fragment<rhs> %rhs_block shape [%c16, %c16] : vector<8xf16>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<16x16xf16>
+  %init_low = vector.load %init_view[%row0, %column0] : view<16x16xf16> -> vector<4xf16>
+  %init_high = vector.load %init_view[%row8, %column0] : view<16x16xf16> -> vector<4xf16>
+  %init_block = vector.concat<0> %init_low, %init_high : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %init = vector.fragment<init> %init_block shape [%c16, %c16] : vector<8xf16>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<16x16xf16>
+  %d = vector.mma %lhs, %rhs, %init : vector<8xf16>, vector<8xf16>, vector<8xf16>
+  %d_low = vector.slice %d[0] : vector<8xf16> -> vector<4xf16>
+  vector.store %d_low, %out_view[%row0, %column0] : vector<4xf16>, view<16x16xf16>
+  %d_high = vector.slice %d[4] : vector<8xf16> -> vector<4xf16>
+  vector.store %d_high, %out_view[%row8, %column0] : vector<4xf16>, view<16x16xf16>
+  kernel.return
+}
+
+check.case @mma_f16_f16_16x16x16_case {
+  %lhs = check.generate.iota offset(-1.0) step(0.0078125) : tensor<16x16xf16>
+  %rhs = check.generate.iota offset(0.5) step(-0.00390625) : tensor<16x16xf16>
+  %init = check.generate.iota offset(0.25) step(0.125) : tensor<16x16xf16>
+  %output = check.generate.fill value(0.0) : tensor<16x16xf16>
+  kernel.launch @mma_f16_f16_16x16x16(%lhs, %rhs, %init, %output) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf16>)
+  %expected = check.oracle.call<reference.matmul> {accumulator = "f64", lhs = "f16", result = "f16", rhs = "f16"} callee(@mma_f16_f16_16x16x16) inputs(%lhs, %rhs, %init) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf16>) -> (tensor<16x16xf16>)
+  check.expect.approximate actual(%output) expected(%expected) atol(1.0e-2) rtol(1.0e-2) nan(different) : tensor<16x16xf16>, tensor<16x16xf16>
+  check.return
+}
+
+kernel.def target(@apple10) @mma_i8_i32_16x16x16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %half_lane = index.div %lane, %c2 : index
+  %row_low = index.rem %half_lane, %c4 : index
+  %row_quad = index.div %lane, %c16 : index
+  %row_high = index.mul %row_quad, %c4 : index
+  %row0 = index.add %row_low, %row_high : index
+  %row8 = index.add %row0, %c8 : index
+  %column_pair = index.rem %lane, %c2 : index
+  %column_low = index.mul %column_pair, %c4 : index
+  %lane_octet = index.div %lane, %c8 : index
+  %column_half = index.rem %lane_octet, %c2 : index
+  %column_high = index.mul %column_half, %c8 : index
+  %column0 = index.add %column_low, %column_high : index
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<16x16xi8>
+  %lhs_low = vector.load %lhs_view[%row0, %column0] : view<16x16xi8> -> vector<4xi8>
+  %lhs_high = vector.load %lhs_view[%row8, %column0] : view<16x16xi8> -> vector<4xi8>
+  %lhs_block = vector.concat<0> %lhs_low, %lhs_high : vector<4xi8>, vector<4xi8> -> vector<8xi8>
+  %lhs = vector.fragment<lhs> %lhs_block shape [%c16, %c16] : vector<8xi8>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<16x16xi8>
+  %rhs_low = vector.load %rhs_view[%row0, %column0] : view<16x16xi8> -> vector<4xi8>
+  %rhs_high = vector.load %rhs_view[%row8, %column0] : view<16x16xi8> -> vector<4xi8>
+  %rhs_block = vector.concat<0> %rhs_low, %rhs_high : vector<4xi8>, vector<4xi8> -> vector<8xi8>
+  %rhs = vector.fragment<rhs> %rhs_block shape [%c16, %c16] : vector<8xi8>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<16x16xi32>
+  %init_low = vector.load %init_view[%row0, %column0] : view<16x16xi32> -> vector<4xi32>
+  %init_high = vector.load %init_view[%row8, %column0] : view<16x16xi32> -> vector<4xi32>
+  %init_block = vector.concat<0> %init_low, %init_high : vector<4xi32>, vector<4xi32> -> vector<8xi32>
+  %init = vector.fragment<init> %init_block shape [%c16, %c16] : vector<8xi32>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<16x16xi32>
+  %d = vector.mma %lhs, %rhs, %init : vector<8xi8>, vector<8xi8>, vector<8xi32>
+  %d_low = vector.slice %d[0] : vector<8xi32> -> vector<4xi32>
+  vector.store %d_low, %out_view[%row0, %column0] : vector<4xi32>, view<16x16xi32>
+  %d_high = vector.slice %d[4] : vector<8xi32> -> vector<4xi32>
+  vector.store %d_high, %out_view[%row8, %column0] : vector<4xi32>, view<16x16xi32>
+  kernel.return
+}
+
+check.case @mma_i8_i32_16x16x16_case {
+  %lhs = check.generate.iota offset(-128) step(7) period(37) : tensor<16x16xi8>
+  %rhs = check.generate.iota offset(127) step(-5) period(51) : tensor<16x16xi8>
+  %init = check.generate.iota offset(-123456) step(997) : tensor<16x16xi32>
+  %output = check.generate.fill value(0) : tensor<16x16xi32>
+  kernel.launch @mma_i8_i32_16x16x16(%lhs, %rhs, %init, %output) : (tensor<16x16xi8>, tensor<16x16xi8>, tensor<16x16xi32>, tensor<16x16xi32>)
+  %expected = check.oracle.call<reference.matmul> {accumulator = "i32", lhs = "i8", result = "i32", rhs = "i8"} callee(@mma_i8_i32_16x16x16) inputs(%lhs, %rhs, %init) : (tensor<16x16xi8>, tensor<16x16xi8>, tensor<16x16xi32>) -> (tensor<16x16xi32>)
+  check.expect.bitwise actual(%output) expected(%expected) : tensor<16x16xi32>
+  check.return
+}

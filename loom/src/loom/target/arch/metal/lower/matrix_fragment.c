@@ -7,11 +7,11 @@
 #include "loom/target/arch/metal/lower/matrix_fragment.h"
 
 #include "loom/codegen/low/builder.h"
+#include "loom/codegen/low/immediate_fields.h"
 #include "loom/codegen/low/lower/bindings.h"
 #include "loom/codegen/low/lower/matrix_fragment_representation.h"
 #include "loom/codegen/low/lower/realization.h"
 #include "loom/codegen/low/lower/representation_observer.h"
-#include "loom/codegen/low/immediate_fields.h"
 #include "loom/ir/module.h"
 #include "loom/ops/buffer/ops.h"
 #include "loom/ops/index/ops.h"
@@ -19,8 +19,10 @@
 #include "loom/ops/low/ops.h"
 #include "loom/ops/scf/ops.h"
 #include "loom/ops/vector/ops.h"
+#include "loom/ops/view/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/lower/matrix.h"
+#include "loom/target/arch/metal/records/target_records.h"
 
 //===----------------------------------------------------------------------===//
 // Representation policy
@@ -371,6 +373,8 @@ typedef struct loom_metal_matrix_emitter_t {
   loom_type_t types[LOOM_METAL_MATRIX_TYPE_COUNT_];
   // thread_index_in_simdgroup, materialized on first use.
   loom_value_id_t lane;
+  // Products run on the neural accelerators' 16x16x16 instruction.
+  bool has_tensor_ops;
 } loom_metal_matrix_emitter_t;
 
 static iree_status_t loom_metal_matrix_emitter_initialize(
@@ -382,6 +386,13 @@ static iree_status_t loom_metal_matrix_emitter_initialize(
       .location = location,
       .lane = LOOM_VALUE_ID_INVALID,
   };
+  const loom_target_facts_t* target_facts =
+      loom_low_lower_context_target_facts(context);
+  out_emitter->has_tensor_ops =
+      target_facts != NULL &&
+      iree_all_bits_set(
+          loom_metal_target_matrix_features(target_facts->selector),
+          LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS);
   loom_builder_t* builder = loom_low_lower_context_builder(context);
   IREE_RETURN_IF_ERROR(loom_builder_intern_string(builder, IREE_SV("lane"),
                                                   &out_emitter->lane_name));
@@ -588,7 +599,7 @@ static iree_status_t loom_metal_matrix_slice(
     loom_metal_matrix_emitter_t* e, loom_value_id_t vector, int64_t first,
     iree_host_size_t count, loom_metal_matrix_type_t element_type,
     loom_metal_matrix_type_t type, loom_value_id_t* out_value) {
-  loom_value_id_t elements[4];
+  loom_value_id_t elements[8];
   for (iree_host_size_t i = 0; i < count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
         e, vector, first + (int64_t)i, element_type, &elements[i]));
@@ -634,6 +645,12 @@ static iree_status_t loom_metal_matrix_shuffle(loom_metal_matrix_emitter_t* e,
 //   rhs tile (p, kb, j): K = 8kb..8kb+7 of B_p, columns 8j..8j+7, elements
 //   8p + 4kb + 2j.
 // Each tile's column pair occupies two consecutive elements.
+//
+// A lane's four pairs are also its share of one 16x16 tensor-operation block:
+// block row 8p + r and column 4q + 2j + c. Renumbering rows and columns leaves
+// a product unchanged, so accumulator and rhs tiles are such blocks as they
+// stand. K has to be numbered alike in both operands, so with tensor operations
+// the lhs holds K = 4q + s at element 4p + s.
 
 typedef struct loom_metal_matrix_layout_t {
   // Lane bit holding bit i of the native fragment row r(l).
@@ -830,7 +847,8 @@ static loom_metal_matrix_source_types_t loom_metal_matrix_source_types(
                                           : kMetalMatrixSourceF16Types;
 }
 
-// Holder u of a wave32 lhs offers K = 8kb + 2u + c at element 2kb + c.
+// Holder u of a wave32 lhs offers K = 8kb + 2u + c at element 2kb + c, or with
+// tensor operations K = 4u + s at element s.
 static iree_status_t loom_metal_matrix_lhs_holders(
     loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
     loom_value_id_t wave32, loom_value_id_t holders[4]) {
@@ -843,7 +861,8 @@ static iree_status_t loom_metal_matrix_lhs_holders(
     loom_value_id_t values[4];
     for (int64_t kb = 0; kb < 2; ++kb) {
       for (int64_t c = 0; c < 2; ++c) {
-        values[2 * kb + c] = elements[8 * kb + 2 * u + c];
+        values[2 * kb + c] = elements[e->has_tensor_ops ? 4 * u + 2 * kb + c
+                                                        : 8 * kb + 2 * u + c];
       }
     }
     IREE_RETURN_IF_ERROR(
@@ -1429,10 +1448,66 @@ static bool loom_metal_matrix_operand_rows(loom_low_lower_context_t* context,
   return true;
 }
 
+// Returns whether lanes L and L + 16 load the same elements: |view| is equal in
+// every lane and each of |indices| is too, or is a lane row.
+static bool loom_metal_matrix_access_is_replicated(
+    loom_low_lower_context_t* context, loom_value_id_t view,
+    loom_value_slice_t indices) {
+  if (!loom_metal_matrix_is_subgroup_uniform(context, view)) {
+    return false;
+  }
+  for (iree_host_size_t i = 0; i < indices.count; ++i) {
+    const loom_value_id_t index = loom_value_slice_get(indices, i);
+    if (!loom_metal_matrix_is_subgroup_uniform(context, index) &&
+        !loom_metal_matrix_is_lane_row(context, index)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns whether both half-waves hold the same wave32 rhs |value_id|: a
+// vector.fragment of elements that lanes L and L + 16 load alike.
+static bool loom_metal_matrix_rhs_is_replicated(
+    loom_low_lower_context_t* context, loom_value_id_t value_id) {
+  const loom_module_t* module = loom_low_lower_context_module(context);
+  const loom_op_t* fragment = loom_metal_matrix_def_op(module, value_id);
+  if (!fragment || !loom_vector_fragment_isa(fragment)) {
+    return false;
+  }
+  const loom_op_t* data =
+      loom_metal_matrix_def_op(module, loom_vector_fragment_data(fragment));
+  if (!data) {
+    return false;
+  }
+  if (loom_vector_load_isa(data)) {
+    return loom_vector_load_memory_flags(data) == 0 &&
+           loom_metal_matrix_access_is_replicated(
+               context, loom_vector_load_view(data),
+               loom_vector_load_indices(data));
+  }
+  if (!loom_vector_from_elements_isa(data)) {
+    return false;
+  }
+  const loom_value_slice_t elements = loom_vector_from_elements_elements(data);
+  for (iree_host_size_t i = 0; i < elements.count; ++i) {
+    const loom_op_t* load =
+        loom_metal_matrix_def_op(module, loom_value_slice_get(elements, i));
+    if (!load || !loom_view_load_isa(load) ||
+        loom_view_load_memory_flags(load) != 0 ||
+        !loom_metal_matrix_access_is_replicated(
+            context, loom_view_load_view(load), loom_view_load_indices(load))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Reloads the tiles of an lhs held as rows of a row-major view. Lane L loaded
 // row u + L % 16 from |row_address|; native lane l needs K = 8kb + 2q + c of
 // row 2r + p, which lies (2r + p - l % 16) rows and 8kb + 2q elements away.
-// Returns false in |out_reloaded| when the rows are not a plain load.
+// With tensor operations it needs K = 4q..4q+3 instead, one load. Returns false
+// in |out_reloaded| when the rows are not a plain load.
 static iree_status_t loom_metal_matrix_reload_lhs_rows(
     loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
     loom_value_id_t wave32, int64_t row_elements, loom_value_id_t* out_native,
@@ -1467,12 +1542,14 @@ static iree_status_t loom_metal_matrix_reload_lhs_rows(
       loom_value_slice_get(loom_low_op_operands(load), 0);
   const int64_t element_bytes = 2;
   const int64_t row_bytes = row_elements * element_bytes;
-  // A pair starts 2q elements past a row start: pair-aligned when rows are.
+  // A pair starts an even count of elements past a row start: pair-aligned when
+  // rows are.
   int64_t pair_alignment = element_bytes;
   if (row_elements % 2 == 0 && alignment.i64 >= 2 * element_bytes) {
     pair_alignment = 2 * element_bytes;
   }
-  // ((2r - l % 16) * row + 2q) * bytes, in i32.
+  // ((2r - l % 16) * row + 2q) * bytes, in i32; 4q with tensor operations.
+  const int64_t load_elements = e->has_tensor_ops ? 4 : 2;
   loom_value_id_t rows = LOOM_VALUE_ID_INVALID;
   IREE_RETURN_IF_ERROR(
       loom_metal_matrix_lane_field(e, kMetalMatrixLayout.row_bits, 3, 1, &rows));
@@ -1492,7 +1569,7 @@ static iree_status_t loom_metal_matrix_reload_lhs_rows(
   IREE_RETURN_IF_ERROR(loom_metal_matrix_lane_field(
       e, kMetalMatrixLayout.pair_bits, 2, 0, &pair));
   IREE_RETURN_IF_ERROR(loom_metal_matrix_binary_const(
-      e, METAL_AIR_CORE_DESCRIPTOR_REF_MUL, pair, 2 * element_bytes,
+      e, METAL_AIR_CORE_DESCRIPTOR_REF_MUL, pair, load_elements * element_bytes,
       LOOM_METAL_MATRIX_TYPE_I32, &pair));
   loom_value_id_t lane_delta = LOOM_VALUE_ID_INVALID;
   IREE_RETURN_IF_ERROR(loom_metal_matrix_add(e, row_delta, pair, &lane_delta));
@@ -1509,7 +1586,7 @@ static iree_status_t loom_metal_matrix_reload_lhs_rows(
   };
   loom_value_id_t native[8];
   for (int64_t p = 0; p < 2; ++p) {
-    for (int64_t kb = 0; kb < 2; ++kb) {
+    for (int64_t kb = 0; kb < 4 / load_elements; ++kb) {
       loom_value_id_t delta = LOOM_VALUE_ID_INVALID;
       IREE_RETURN_IF_ERROR(loom_metal_matrix_add_const(
           e, lane_delta, p * row_bytes + 8 * kb * element_bytes, &delta));
@@ -1534,9 +1611,9 @@ static iree_status_t loom_metal_matrix_reload_lhs_rows(
           loom_value_slice_get(loom_low_op_results(op), 0);
       loom_value_id_t tile_pair = LOOM_VALUE_ID_INVALID;
       IREE_RETURN_IF_ERROR(loom_metal_matrix_emit(
-          e, loom_low_op_descriptor(load), &address, 1, &load_attr, types.pair,
-          &tile_pair));
-      for (int64_t c = 0; c < 2; ++c) {
+          e, loom_low_op_descriptor(load), &address, 1, &load_attr,
+          e->has_tensor_ops ? types.quad : types.pair, &tile_pair));
+      for (int64_t c = 0; c < load_elements; ++c) {
         IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
             e, tile_pair, c, types.scalar,
             &native[loom_metal_matrix_lhs_element(p, kb) + c]));
@@ -1702,6 +1779,8 @@ typedef struct loom_metal_matrix_plan_t {
   // lhs, rhs, init for vector.mma; the observed accumulator for an extract.
   loom_metal_matrix_operand_t operands[3];
   uint8_t operand_count;
+  // Both half-waves hold the same vector.mma rhs.
+  bool rhs_is_replicated;
   // vector.mma result realization.
   loom_metal_matrix_representation_t result_representation;
 } loom_metal_matrix_plan_t;
@@ -1923,6 +2002,11 @@ static iree_status_t loom_metal_matrix_select_mma(
       .result_representation =
           loom_metal_matrix_representation(context, result),
   };
+  const loom_metal_matrix_operand_t* rhs = &plan->operands[1];
+  plan->rhs_is_replicated =
+      rhs->kind == LOOM_METAL_MATRIX_OPERAND_INVARIANT ||
+      rhs->conversion == LOOM_METAL_MATRIX_CONVERSION_RHS_ROWS ||
+      loom_metal_matrix_rhs_is_replicated(context, rhs->value);
   loom_type_t result_type = loom_type_none();
   IREE_RETURN_IF_ERROR(loom_low_lower_make_typed_register_type(
       context, METAL_AIR_CORE_REG_CLASS_ID_VALUE, 1,
@@ -2068,21 +2152,71 @@ iree_status_t loom_metal_matrix_fragment_finalize_plan(
   return iree_ok_status();
 }
 
-static iree_status_t loom_metal_matrix_emit_mma(
-    loom_low_lower_context_t* context, const loom_op_t* source_op,
-    const loom_metal_matrix_plan_t* plan) {
-  loom_metal_matrix_emitter_t e;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_matrix_emitter_initialize(context, source_op->location, &e));
-  // Native operands, or the invariant element filling every tile.
-  loom_value_id_t values[3];
-  for (int i = 0; i < 3; ++i) {
-    IREE_RETURN_IF_ERROR(
-        loom_metal_matrix_operand_value(&e, &plan->operands[i], &values[i]));
-  }
+// Emits a wave32 product as 16x16x16 tensor operations on native |values|. Each
+// half-wave multiplies its own lhs rows, so one product serves both unless
+// their rhs may differ; then each half's rows come from the product with its
+// own rhs.
+static iree_status_t loom_metal_matrix_emit_tensor_ops_mma(
+    loom_metal_matrix_emitter_t* e, const loom_op_t* source_op,
+    const loom_metal_matrix_plan_t* plan, const loom_value_id_t values[3],
+    loom_value_id_t* out_native) {
   const loom_metal_matrix_source_types_t source_types =
       loom_metal_matrix_source_types(loom_metal_matrix_value_element(
-          context, loom_vector_mma_lhs(source_op)));
+          e->context, loom_vector_mma_lhs(source_op)));
+  loom_value_id_t blocks[3];
+  for (int i = 0; i < 3; ++i) {
+    blocks[i] = values[i];
+    if (plan->operands[i].kind != LOOM_METAL_MATRIX_OPERAND_INVARIANT) {
+      continue;
+    }
+    const bool is_accumulator = i == 2;
+    loom_value_id_t element = LOOM_VALUE_ID_INVALID;
+    IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
+        e, values[i], 0,
+        is_accumulator ? LOOM_METAL_MATRIX_TYPE_F32 : source_types.scalar,
+        &element));
+    IREE_RETURN_IF_ERROR(loom_metal_matrix_emit(
+        e, METAL_AIR_CORE_DESCRIPTOR_REF_SPLAT, &element, 1, NULL,
+        is_accumulator ? LOOM_METAL_MATRIX_TYPE_F32X8 : source_types.octet,
+        &blocks[i]));
+  }
+  const bool rhs_is_invariant =
+      plan->operands[1].kind == LOOM_METAL_MATRIX_OPERAND_INVARIANT;
+  loom_value_id_t halves[2];
+  for (int64_t p = 0; p < (plan->rhs_is_replicated ? 1 : 2); ++p) {
+    loom_value_id_t rhs_block = blocks[1];
+    if (!rhs_is_invariant) {
+      IREE_RETURN_IF_ERROR(loom_metal_matrix_slice(
+          e, blocks[1], loom_metal_matrix_rhs_element(p, 0, 0), 8,
+          source_types.scalar, source_types.octet, &rhs_block));
+    }
+    const loom_value_id_t operands[3] = {blocks[0], rhs_block, blocks[2]};
+    IREE_RETURN_IF_ERROR(loom_metal_matrix_emit(
+        e, METAL_AIR_CORE_DESCRIPTOR_REF_TENSOR_OPS_MATMUL2D, operands, 3, NULL,
+        LOOM_METAL_MATRIX_TYPE_F32X8, &halves[p]));
+  }
+  if (plan->rhs_is_replicated) {
+    *out_native = halves[0];
+    return iree_ok_status();
+  }
+  loom_value_id_t elements[8];
+  for (int64_t i = 0; i < 8; ++i) {
+    IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
+        e, halves[i / 4], i, LOOM_METAL_MATRIX_TYPE_F32, &elements[i]));
+  }
+  return loom_metal_matrix_pack(e, elements, 8, LOOM_METAL_MATRIX_TYPE_F32X8,
+                                out_native);
+}
+
+// Emits a wave32 product as eight 8x8x8 simdgroup_matrix steps on native
+// |values|.
+static iree_status_t loom_metal_matrix_emit_simdgroup_mma(
+    loom_metal_matrix_emitter_t* e, const loom_op_t* source_op,
+    const loom_metal_matrix_plan_t* plan, const loom_value_id_t values[3],
+    loom_value_id_t* out_native) {
+  const loom_metal_matrix_source_types_t source_types =
+      loom_metal_matrix_source_types(loom_metal_matrix_value_element(
+          e->context, loom_vector_mma_lhs(source_op)));
   const loom_metal_matrix_type_t kElementTypes[3] = {
       source_types.scalar,
       source_types.scalar,
@@ -2103,17 +2237,17 @@ static iree_status_t loom_metal_matrix_emit_mma(
       continue;
     }
     loom_value_id_t element = LOOM_VALUE_ID_INVALID;
-    IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(&e, values[i], 0,
-                                                   kElementTypes[i], &element));
-    IREE_RETURN_IF_ERROR(loom_metal_matrix_emit(
-        &e, METAL_AIR_CORE_DESCRIPTOR_REF_SPLAT, &element, 1, NULL,
-        kPairTypes[i], &invariant_pairs[i]));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_extract(e, values[i], 0, kElementTypes[i], &element));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_emit(e, METAL_AIR_CORE_DESCRIPTOR_REF_SPLAT, &element,
+                               1, NULL, kPairTypes[i], &invariant_pairs[i]));
   }
   // Tile at elements |first|, |first| + 1 of operand |i|.
 #define LOOM_METAL_MATRIX_TILE(i, first, out)                                \
   (invariant_pairs[i] != LOOM_VALUE_ID_INVALID                               \
        ? (*(out) = invariant_pairs[i], iree_ok_status())                     \
-       : loom_metal_matrix_slice(&e, values[i], (first), 2, kElementTypes[i], \
+       : loom_metal_matrix_slice(e, values[i], (first), 2, kElementTypes[i], \
                                  kPairTypes[i], (out)))
   // Accumulator tile (p, j) sums lhs tile (p, kb) times rhs tile (p, kb, j)
   // over kb in order.
@@ -2135,20 +2269,39 @@ static iree_status_t loom_metal_matrix_emit_mma(
         const loom_value_id_t operands[3] = {lhs_tiles[kb], rhs_tile,
                                              accumulator};
         IREE_RETURN_IF_ERROR(loom_metal_matrix_emit(
-            &e, METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA, operands, 3,
+            e, METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA, operands, 3,
             NULL, LOOM_METAL_MATRIX_TYPE_F32X2, &accumulator));
       }
       for (int c = 0; c < 2; ++c) {
         IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
-            &e, accumulator, c, LOOM_METAL_MATRIX_TYPE_F32,
+            e, accumulator, c, LOOM_METAL_MATRIX_TYPE_F32,
             &result[element + c]));
       }
     }
   }
 #undef LOOM_METAL_MATRIX_TILE
+  return loom_metal_matrix_pack(e, result, 8, LOOM_METAL_MATRIX_TYPE_F32X8,
+                                out_native);
+}
+
+static iree_status_t loom_metal_matrix_emit_mma(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    const loom_metal_matrix_plan_t* plan) {
+  loom_metal_matrix_emitter_t e;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_matrix_emitter_initialize(context, source_op->location, &e));
+  // Native operands, or the invariant element filling every tile.
+  loom_value_id_t values[3];
+  for (int i = 0; i < 3; ++i) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_operand_value(&e, &plan->operands[i], &values[i]));
+  }
   loom_value_id_t native = LOOM_VALUE_ID_INVALID;
-  IREE_RETURN_IF_ERROR(loom_metal_matrix_pack(
-      &e, result, 8, LOOM_METAL_MATRIX_TYPE_F32X8, &native));
+  IREE_RETURN_IF_ERROR(e.has_tensor_ops
+                           ? loom_metal_matrix_emit_tensor_ops_mma(
+                                 &e, source_op, plan, values, &native)
+                           : loom_metal_matrix_emit_simdgroup_mma(
+                                 &e, source_op, plan, values, &native));
   loom_value_id_t value = native;
   if (plan->result_representation == LOOM_METAL_MATRIX_REPRESENTATION_WAVE32) {
     IREE_RETURN_IF_ERROR(loom_metal_matrix_convert_accumulator_to_wave32(

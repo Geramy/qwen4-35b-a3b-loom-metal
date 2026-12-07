@@ -369,9 +369,10 @@ iree_status_t loom_metal_descriptor_matrix_query(
       return iree_ok_status();
     }
   }
-  // Lowering executes a wave32 product as eight native steps
-  // (lower/matrix_fragment.c) of the target row's simdgroup_matrix. Its tiles
-  // pair 16-bit operand elements, so only f16 and bf16 operands qualify.
+  // Lowering executes a wave32 product (lower/matrix_fragment.c) on the neural
+  // accelerators' 16x16x16 instruction, or as eight steps of simdgroup_matrix
+  // on a target row without them. Its tiles pair 16-bit operand elements, so
+  // only f16 and bf16 operands qualify.
   if (loom_metal_matrix_is_wave32_request(contract_request)) {
     iree_string_view_t reason = iree_string_view_empty();
     loom_contract_rejection_bits_t rejection = LOOM_CONTRACT_REJECTION_NONE;

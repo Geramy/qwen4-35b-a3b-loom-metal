@@ -37,6 +37,24 @@ loom_test(
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
 
+# The wave32 product on the neural accelerators; wave32_*_tests below run it on
+# the shader cores.
+loom_test(
+    name = "wave32_fragment_tensor_ops_tests",
+    srcs = ["wave32_fragment.loom"],
+    args = ["--target=metal:apple10"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
+    name = "wave32_halves_tensor_ops_tests",
+    srcs = ["wave32_halves.loom"],
+    args = ["--target=metal:apple10"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
 loom_test(
     name = "float_collectives_tests",
     srcs = ["float_collectives.loom"],

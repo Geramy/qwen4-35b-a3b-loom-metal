@@ -30,12 +30,14 @@ bool loom_metal_simdgroup_matrix_types_are_supported(
     loom_contract_numeric_type_t accumulator,
     loom_contract_numeric_type_t result);
 
-// Edge of the square wave32 tile lowering runs as eight simdgroup_matrix steps.
+// Edge of the square wave32 tile. Lowering runs it on the neural accelerators'
+// 16x16x16 instruction where the target has tensor operations and as eight
+// simdgroup_matrix steps elsewhere.
 #define LOOM_METAL_WAVE32_MMA_SIZE 16
 
-// Returns whether the wave32 16x16x16 realization on simdgroup_matrix accepts
-// these operand types: f16 x f16 + f32 and bf16 x bf16 + f32, the 16-bit
-// operand fragments and f32 accumulator tiles it converts.
+// Returns whether the wave32 16x16x16 realizations accept these operand types:
+// f16 x f16 + f32 and bf16 x bf16 + f32, the 16-bit operand fragments and f32
+// accumulator tiles it converts.
 bool loom_metal_wave32_mma_types_are_supported(
     loom_contract_numeric_type_t lhs, loom_contract_numeric_type_t rhs,
     loom_contract_numeric_type_t accumulator,
