@@ -64,6 +64,9 @@ typedef struct loom_serve_text_service_options_t {
   // ordinary batched spans. Zero drafts at every count. Each scheduling turn
   // chooses again without recompiling or reloading the model.
   iree_host_size_t draft_stream_limit;
+  // Most prompts in one epoch under separate packing; zero is unbounded. With
+  // one, no other request changes the shape of a prompt's epochs.
+  iree_host_size_t prompt_batch_limit;
 } loom_serve_text_service_options_t;
 
 typedef struct loom_serve_text_service_t loom_serve_text_service_t;

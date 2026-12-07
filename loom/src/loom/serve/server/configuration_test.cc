@@ -270,7 +270,8 @@ TEST_F(ConfigurationTest, SequenceRequiresWeightsButNoTokenizerOrSampler) {
   for (const char* field :
        {R"(,"tokenizer":"tokenizer.json")", R"(,"max_tokens":1)",
         R"(,"draft_depth":0)", R"(,"continuation_epochs":1)",
-        R"(,"draft_stream_limit":1)", R"(,"prefix_cache_capacity":1)",
+        R"(,"draft_stream_limit":1)", R"(,"prompt_batch_limit":1)",
+        R"(,"prefix_cache_capacity":1)",
         R"(,"image":{"prepare":"vision.loom","control":"vision.loom"})"}) {
     SCOPED_TRACE(field);
     IREE_EXPECT_STATUS_IS(
@@ -697,12 +698,13 @@ TEST_F(ConfigurationTest,
   EXPECT_EQ(model_.text.draft_depth, 0u);
   EXPECT_EQ(model_.text.continuation_epochs, 1u);
   EXPECT_EQ(model_.text.draft_stream_limit, 1u);
+  EXPECT_EQ(model_.text.prompt_batch_limit, 0u);
   EXPECT_EQ(model_.text.session_cache_capacity, IREE_HOST_SIZE_MAX);
   EXPECT_EQ(model_.text.prefix_cache_capacity, IREE_HOST_SIZE_MAX);
   EXPECT_EQ(model_.text.cache_target_bytes, IREE_HOST_SIZE_MAX);
   EXPECT_EQ(String(model_.options), "{}");
   IREE_ASSERT_OK(Parse(Text(
-      R"(,"rows":8,"context_capacity":262144,"prefill_capacity":128,"draft_depth":3,"continuation_epochs":2,"draft_stream_limit":4,"checkpoint_capacity":2,"session_cache_capacity":24,"prefix_cache_capacity":4,"pending_requests":17,"max_tokens":128,"admission_overtakes":0,"options":{"draft_weights":"draft.gguf"})")));
+      R"(,"rows":8,"context_capacity":262144,"prefill_capacity":128,"draft_depth":3,"continuation_epochs":2,"draft_stream_limit":4,"prompt_batch_limit":1,"checkpoint_capacity":2,"session_cache_capacity":24,"prefix_cache_capacity":4,"pending_requests":17,"max_tokens":128,"admission_overtakes":0,"options":{"draft_weights":"draft.gguf"})")));
   EXPECT_EQ(model_.text.rows, 8u);
   EXPECT_EQ(model_.text.admission_overtakes, 0u);
   EXPECT_EQ(model_.text.context_capacity, 262144u);
@@ -713,6 +715,7 @@ TEST_F(ConfigurationTest,
   EXPECT_EQ(model_.pending_requests, 17u);
   EXPECT_EQ(model_.text.max_tokens, 128u);
   EXPECT_EQ(model_.text.draft_stream_limit, 4u);
+  EXPECT_EQ(model_.text.prompt_batch_limit, 1u);
   EXPECT_EQ(String(model_.options), R"({"draft_weights":"draft.gguf"})");
   IREE_ASSERT_OK(Parse(Text(R"(,"draft_stream_limit":0)")));
   EXPECT_EQ(model_.text.draft_stream_limit, 0u);
@@ -952,6 +955,7 @@ TEST_F(ConfigurationTest, RejectsInvalidAndWrongModalityFields) {
         R"(,"draft_depth":16)",
         R"(,"draft_stream_limit":-1)",
         R"(,"draft_stream_limit":2147483648)",
+        R"(,"prompt_batch_limit":-1)",
         R"(,"continuation_epochs":2)",
         R"(,"prefill_capacity":2,"draft_depth":3)",
         R"(,"prefill_capacity":2147483648)",

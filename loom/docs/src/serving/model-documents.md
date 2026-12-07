@@ -370,6 +370,7 @@ Native capacity fields are:
 | `max_tokens` | `512` | Default request output limit, fitting a positive signed 32-bit count. Prompt and output together must fit the configured context. |
 | `draft_depth` | `0` | Maximum proposals after each anchor, from 0 through 15. The model source determines how many it can supply from its predictor or accepted history. |
 | `draft_stream_limit` | `1` | Largest number of active requests that still use drafting. More active requests decode one token per step in a larger batch. Zero drafts at any concurrency. |
+| `prompt_batch_limit` | `0` | Largest number of prompts read in one submission. A nonzero limit also keeps prompts and decoding in separate submissions. With `1`, the shape of a prompt's submissions never depends on other requests; prompts that arrive together are read one after another. Zero lets all ready work share a submission. |
 | `continuation_epochs` | `1` | Device-fed epochs per scheduling turn, either 1 or 2. |
 
 Context and prefill capacities fit positive signed 32-bit counts. Packed token capacity may exceed
@@ -509,8 +510,8 @@ known positions, rounded to cache blocks; it does not reserve generated tokens.
 Execution uses packed epochs and the same row/cache/checkpoint ownership.
 
 `tokenizer`, `max_tokens`, `draft_depth`, `draft_stream_limit`,
-`continuation_epochs`,
-`prefix_cache_capacity`, `cache_target_bytes`, and `image` are not sequence fields.
+`prompt_batch_limit`, `continuation_epochs`, `prefix_cache_capacity`,
+`cache_target_bytes`, and `image` are not sequence fields.
 Sequence cache counts default to zero. Reuse is explicit
 through a retained sequence handle or a named checkpoint, not automatic chat
 prefix matching. Source-defined request policy belongs in `options`.

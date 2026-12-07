@@ -412,9 +412,9 @@ static iree_status_t loom_serve_text_prepare_ready(
 }
 
 // The rotating first ready row chooses the phase; other rows of that phase
-// can still batch together. Explicit request phase matters: a one-token prompt
-// tail is not a decode. Credit and cancellation were settled before this
-// filter.
+// can still batch together, up to the prompt limit. Explicit request phase
+// matters: a one-token prompt tail is not a decode. Credit and cancellation
+// were settled before this filter.
 static void loom_serve_text_separate_ready(
     const loom_serve_text_service_t* service, loom_serve_ready_span_t* ready) {
   for (iree_host_size_t i = 0; i < service->row_count; ++i) {
@@ -424,9 +424,22 @@ static void loom_serve_text_separate_ready(
     }
     const loom_serve_text_request_phase_t phase =
         service->sessions[first]->request.phase;
-    for (iree_host_size_t row = 0; row < service->row_count; ++row) {
-      if (service->sessions[row]->request.phase != phase) {
+    const iree_host_size_t prompt_limit =
+        service->scheduling.prompt_batch_limit;
+    const iree_host_size_t limit =
+        phase == LOOM_SERVE_TEXT_REQUEST_PREFILL && prompt_limit
+            ? prompt_limit
+            : service->row_count;
+    iree_host_size_t kept = 0;
+    for (iree_host_size_t j = 0; j < service->row_count; ++j) {
+      const iree_host_size_t row = (first + j) % service->row_count;
+      if (!ready[row].token_count) {
+        continue;
+      }
+      if (service->sessions[row]->request.phase != phase || kept == limit) {
         ready[row] = (loom_serve_ready_span_t){0};
+      } else {
+        ++kept;
       }
     }
     return;
@@ -927,6 +940,7 @@ iree_status_t loom_serve_text_service_allocate(
           .continuation_epochs = options->continuation_epochs,
           .draft_depth = draft_depth,
           .draft_stream_limit = options->draft_stream_limit,
+          .prompt_batch_limit = options->prompt_batch_limit,
           .token_capacity = token_capacity,
           .span_capacity = span_capacity ? span_capacity : options->row_count}};
   loom_serve_text_heartbeat_initialize(&service->heartbeat);

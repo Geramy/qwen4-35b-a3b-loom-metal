@@ -764,9 +764,12 @@ static iree_status_t loom_serve_text_registration_prepare(
         .admission_overtakes = text->admission_overtakes,
         .heartbeat_interval = registration->options->heartbeat_interval,
         .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
-        .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
+        .packing_mode = text->prompt_batch_limit
+                            ? LOOM_SERVICE_TEXT_PACKING_SEPARATE
+                            : LOOM_SERVICE_TEXT_PACKING_MIXED,
         .continuation_epochs = text->continuation_epochs,
-        .draft_stream_limit = text->draft_stream_limit};
+        .draft_stream_limit = text->draft_stream_limit,
+        .prompt_batch_limit = text->prompt_batch_limit};
     status = loom_serve_text_service_allocate(
         registration->model, &options, registration->stream,
         registration->host_allocator, &registration->service);

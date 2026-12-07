@@ -31,6 +31,8 @@ typedef struct loom_serve_text_epoch_options_t {
   // Largest number of active requests that still draft. Above it, decode uses
   // ordinary batched spans. Zero drafts at every count.
   iree_host_size_t draft_stream_limit;
+  // Most prompts in one epoch under separate packing; zero is unbounded.
+  iree_host_size_t prompt_batch_limit;
   // Packed, isolated or matched execution of the selected partition.
   loom_service_text_schedule_mode_t schedule_mode;
   // Whether known inputs and verifiers may share a cohort.
