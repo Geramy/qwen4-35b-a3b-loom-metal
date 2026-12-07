@@ -2087,9 +2087,18 @@ _MATH_UNARY = (
     ("sqrtf", "sqrt", "fastmath"),
     ("rsqrtf", "rsqrt", "fastmath"),
     ("tanf", "tan", "fastmath"),
+    ("asinf", "asin", "fastmath"),
+    ("acosf", "acos", "fastmath"),
+    ("atanf", "atan", "fastmath"),
+    ("sinhf", "sinh", "fastmath"),
+    ("coshf", "cosh", "fastmath"),
     ("tanhf", "tanh", "fastmath"),
     ("sinf", "sin", "math"),
     ("cosf", "cos", "math"),
+)
+_MATH_BINARY = (
+    ("powf", "pow"),
+    ("atan2f", "atan2"),
 )
 
 
@@ -2106,7 +2115,14 @@ def _math_rules() -> tuple[DescriptorRule, ...]:
                 _unary(vector_op, f"metal.{function}", _FLOAT_VECTOR, immediates=fast)
             )
     fast = {"fast": SourceOpProject.instance_flag("fastmath", "afn")}
-    rules.append(_binary(scalar_math.scalar_powf, "metal.pow", _FLOAT, immediates=fast))
+    for name, function in _MATH_BINARY:
+        for source_op, pattern in (
+            (_scalar_op(name), _FLOAT),
+            (_vector_op(name), _FLOAT_VECTOR),
+        ):
+            rules.append(
+                _binary(source_op, f"metal.{function}", pattern, immediates=fast)
+            )
     return tuple(rules)
 
 

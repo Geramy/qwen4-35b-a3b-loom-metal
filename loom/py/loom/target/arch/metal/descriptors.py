@@ -217,7 +217,16 @@ MATH_UNARY_FUNCTIONS = (
     "sin",
     "cos",
     "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
     "tanh",
+)
+MATH_BINARY_FUNCTIONS = (
+    "pow",
+    "atan2",
 )
 
 
@@ -860,12 +869,15 @@ def _math_descriptors() -> tuple[Descriptor, ...]:
             )
             for function in MATH_UNARY_FUNCTIONS
         ),
-        _pure(
-            "pow",
-            ("lhs", "rhs"),
-            category=CATEGORY_MATH,
-            schedule_class=_SCHEDULE_TRANSCENDENTAL,
-            immediates=(_PRECISION_IMMEDIATE,),
+        *(
+            _pure(
+                function,
+                ("lhs", "rhs"),
+                category=CATEGORY_MATH,
+                schedule_class=_SCHEDULE_TRANSCENDENTAL,
+                immediates=(_PRECISION_IMMEDIATE,),
+            )
+            for function in MATH_BINARY_FUNCTIONS
         ),
     )
 

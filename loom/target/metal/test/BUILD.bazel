@@ -150,6 +150,13 @@ loom_test(
 )
 
 loom_test(
+    name = "math_functions_tests",
+    srcs = ["math_functions.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "strict_exp2_tests",
     srcs = ["strict_exp2.loom"],
     benchmark_smoke = False,

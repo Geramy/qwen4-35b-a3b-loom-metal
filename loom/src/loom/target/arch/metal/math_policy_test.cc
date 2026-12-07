@@ -45,7 +45,15 @@ loom_target_math_policy_decision_t Query(loom_target_math_op_t operation,
 TEST(MetalMathPolicyTest, TranscendentalsRequireApproximateFunctions) {
   for (auto operation :
        {LOOM_TARGET_MATH_OP_EXPF, LOOM_TARGET_MATH_OP_LOGF, LOOM_TARGET_MATH_OP_LOG2F,
-        LOOM_TARGET_MATH_OP_TANHF}) {
+        LOOM_TARGET_MATH_OP_TANF,
+        LOOM_TARGET_MATH_OP_ASINF,
+        LOOM_TARGET_MATH_OP_ACOSF,
+        LOOM_TARGET_MATH_OP_ATANF,
+        LOOM_TARGET_MATH_OP_ATAN2F,
+        LOOM_TARGET_MATH_OP_SINHF,
+        LOOM_TARGET_MATH_OP_COSHF,
+        LOOM_TARGET_MATH_OP_TANHF,
+        LOOM_TARGET_MATH_OP_POWF}) {
     SCOPED_TRACE(operation);
     for (auto element : {LOOM_SCALAR_TYPE_F16, LOOM_SCALAR_TYPE_F32}) {
       SCOPED_TRACE(element);
@@ -272,7 +280,7 @@ TEST(MetalMathPolicyTest, TurnsTrigExpandsOnlyWithApproximateFunctions) {
   }
 }
 
-TEST(MetalMathPolicyTest, LogarithmsAndTrigonometryWidenNarrow) {
+TEST(MetalMathPolicyTest, TranscendentalsWidenNarrow) {
   const struct {
     loom_target_math_op_t operation;
     bool native_f16;
@@ -285,6 +293,15 @@ TEST(MetalMathPolicyTest, LogarithmsAndTrigonometryWidenNarrow) {
       {LOOM_TARGET_MATH_OP_COSF, true},
       {LOOM_TARGET_MATH_OP_SINTURNSF, false},
       {LOOM_TARGET_MATH_OP_COSTURNSF, false},
+      {LOOM_TARGET_MATH_OP_TANF, true},
+      {LOOM_TARGET_MATH_OP_ASINF, true},
+      {LOOM_TARGET_MATH_OP_ACOSF, true},
+      {LOOM_TARGET_MATH_OP_ATANF, true},
+      {LOOM_TARGET_MATH_OP_ATAN2F, true},
+      {LOOM_TARGET_MATH_OP_SINHF, true},
+      {LOOM_TARGET_MATH_OP_COSHF, true},
+      {LOOM_TARGET_MATH_OP_TANHF, true},
+      {LOOM_TARGET_MATH_OP_POWF, true},
   };
   for (const auto& test_case : cases) {
     SCOPED_TRACE(test_case.operation);

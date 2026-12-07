@@ -1,0 +1,421 @@
+// Functions of the AIR math library against the VM's, in f32, f16 and bf16.
+// Inputs outside a domain, infinities, NaN and signed zeros are included.
+
+kernel.def @unary_functions() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %single: buffer, %half: buffer, %brain: buffer) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %at = index.mul %item, %c8 : index
+  %x_view = buffer.view %x[%origin] : buffer -> view<512xf32>
+  %x_f32 = vector.load %x_view[%at] : view<512xf32> -> vector<8xf32>
+  %single_view = buffer.view %single[%origin] : buffer -> view<5x512xf32>
+  %asinf_f32 = vector.asinf<afn> %x_f32 : vector<8xf32>
+  vector.store %asinf_f32, %single_view[0, %at] : vector<8xf32>, view<5x512xf32>
+  %acosf_f32 = vector.acosf<afn> %x_f32 : vector<8xf32>
+  vector.store %acosf_f32, %single_view[1, %at] : vector<8xf32>, view<5x512xf32>
+  %atanf_f32 = vector.atanf<afn> %x_f32 : vector<8xf32>
+  vector.store %atanf_f32, %single_view[2, %at] : vector<8xf32>, view<5x512xf32>
+  %sinhf_f32 = vector.sinhf<afn> %x_f32 : vector<8xf32>
+  vector.store %sinhf_f32, %single_view[3, %at] : vector<8xf32>, view<5x512xf32>
+  %coshf_f32 = vector.coshf<afn> %x_f32 : vector<8xf32>
+  vector.store %coshf_f32, %single_view[4, %at] : vector<8xf32>, view<5x512xf32>
+  %half_view = buffer.view %half[%origin] : buffer -> view<5x512xf32>
+  %x_f16 = vector.fptrunc %x_f32 : vector<8xf32> to vector<8xf16>
+  %asinf_f16 = vector.asinf<afn> %x_f16 : vector<8xf16>
+  %asinf_f16_wide = vector.extf %asinf_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %asinf_f16_wide, %half_view[0, %at] : vector<8xf32>, view<5x512xf32>
+  %acosf_f16 = vector.acosf<afn> %x_f16 : vector<8xf16>
+  %acosf_f16_wide = vector.extf %acosf_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %acosf_f16_wide, %half_view[1, %at] : vector<8xf32>, view<5x512xf32>
+  %atanf_f16 = vector.atanf<afn> %x_f16 : vector<8xf16>
+  %atanf_f16_wide = vector.extf %atanf_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %atanf_f16_wide, %half_view[2, %at] : vector<8xf32>, view<5x512xf32>
+  %sinhf_f16 = vector.sinhf<afn> %x_f16 : vector<8xf16>
+  %sinhf_f16_wide = vector.extf %sinhf_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %sinhf_f16_wide, %half_view[3, %at] : vector<8xf32>, view<5x512xf32>
+  %coshf_f16 = vector.coshf<afn> %x_f16 : vector<8xf16>
+  %coshf_f16_wide = vector.extf %coshf_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %coshf_f16_wide, %half_view[4, %at] : vector<8xf32>, view<5x512xf32>
+  %brain_view = buffer.view %brain[%origin] : buffer -> view<5x512xf32>
+  %x_bf16 = vector.fptrunc %x_f32 : vector<8xf32> to vector<8xbf16>
+  %asinf_bf16 = vector.asinf<afn> %x_bf16 : vector<8xbf16>
+  %asinf_bf16_wide = vector.extf %asinf_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %asinf_bf16_wide, %brain_view[0, %at] : vector<8xf32>, view<5x512xf32>
+  %acosf_bf16 = vector.acosf<afn> %x_bf16 : vector<8xbf16>
+  %acosf_bf16_wide = vector.extf %acosf_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %acosf_bf16_wide, %brain_view[1, %at] : vector<8xf32>, view<5x512xf32>
+  %atanf_bf16 = vector.atanf<afn> %x_bf16 : vector<8xbf16>
+  %atanf_bf16_wide = vector.extf %atanf_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %atanf_bf16_wide, %brain_view[2, %at] : vector<8xf32>, view<5x512xf32>
+  %sinhf_bf16 = vector.sinhf<afn> %x_bf16 : vector<8xbf16>
+  %sinhf_bf16_wide = vector.extf %sinhf_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %sinhf_bf16_wide, %brain_view[3, %at] : vector<8xf32>, view<5x512xf32>
+  %coshf_bf16 = vector.coshf<afn> %x_bf16 : vector<8xbf16>
+  %coshf_bf16_wide = vector.extf %coshf_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %coshf_bf16_wide, %brain_view[4, %at] : vector<8xf32>, view<5x512xf32>
+  kernel.return
+}
+
+func.def @unary_functions_oracle(%x: buffer, %single: buffer, %half: buffer, %brain: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c512 = index.constant 512 : index
+  %x_view = buffer.view %x[%origin] : buffer -> view<512xf32>
+  %single_view = buffer.view %single[%origin] : buffer -> view<5x512xf32>
+  %half_view = buffer.view %half[%origin] : buffer -> view<5x512xf32>
+  %brain_view = buffer.view %brain[%origin] : buffer -> view<5x512xf32>
+  scf.for %i = [%c0 to %c512 step %c1] {
+    %x_f32 = view.load %x_view[%i] : view<512xf32> -> f32
+    %asinf_f32 = scalar.asinf %x_f32 : f32
+    view.store %asinf_f32, %single_view[0, %i] : f32, view<5x512xf32>
+    %acosf_f32 = scalar.acosf %x_f32 : f32
+    view.store %acosf_f32, %single_view[1, %i] : f32, view<5x512xf32>
+    %atanf_f32 = scalar.atanf %x_f32 : f32
+    view.store %atanf_f32, %single_view[2, %i] : f32, view<5x512xf32>
+    %sinhf_f32 = scalar.sinhf %x_f32 : f32
+    view.store %sinhf_f32, %single_view[3, %i] : f32, view<5x512xf32>
+    %coshf_f32 = scalar.coshf %x_f32 : f32
+    view.store %coshf_f32, %single_view[4, %i] : f32, view<5x512xf32>
+    %x_f16 = scalar.fptrunc %x_f32 : f32 to f16
+    %asinf_f16 = scalar.asinf %x_f16 : f16
+    %asinf_f16_wide = scalar.extf %asinf_f16 : f16 to f32
+    view.store %asinf_f16_wide, %half_view[0, %i] : f32, view<5x512xf32>
+    %acosf_f16 = scalar.acosf %x_f16 : f16
+    %acosf_f16_wide = scalar.extf %acosf_f16 : f16 to f32
+    view.store %acosf_f16_wide, %half_view[1, %i] : f32, view<5x512xf32>
+    %atanf_f16 = scalar.atanf %x_f16 : f16
+    %atanf_f16_wide = scalar.extf %atanf_f16 : f16 to f32
+    view.store %atanf_f16_wide, %half_view[2, %i] : f32, view<5x512xf32>
+    %sinhf_f16 = scalar.sinhf %x_f16 : f16
+    %sinhf_f16_wide = scalar.extf %sinhf_f16 : f16 to f32
+    view.store %sinhf_f16_wide, %half_view[3, %i] : f32, view<5x512xf32>
+    %coshf_f16 = scalar.coshf %x_f16 : f16
+    %coshf_f16_wide = scalar.extf %coshf_f16 : f16 to f32
+    view.store %coshf_f16_wide, %half_view[4, %i] : f32, view<5x512xf32>
+    %x_bf16 = scalar.fptrunc %x_f32 : f32 to bf16
+    %asinf_bf16 = scalar.asinf %x_bf16 : bf16
+    %asinf_bf16_wide = scalar.extf %asinf_bf16 : bf16 to f32
+    view.store %asinf_bf16_wide, %brain_view[0, %i] : f32, view<5x512xf32>
+    %acosf_bf16 = scalar.acosf %x_bf16 : bf16
+    %acosf_bf16_wide = scalar.extf %acosf_bf16 : bf16 to f32
+    view.store %acosf_bf16_wide, %brain_view[1, %i] : f32, view<5x512xf32>
+    %atanf_bf16 = scalar.atanf %x_bf16 : bf16
+    %atanf_bf16_wide = scalar.extf %atanf_bf16 : bf16 to f32
+    view.store %atanf_bf16_wide, %brain_view[2, %i] : f32, view<5x512xf32>
+    %sinhf_bf16 = scalar.sinhf %x_bf16 : bf16
+    %sinhf_bf16_wide = scalar.extf %sinhf_bf16 : bf16 to f32
+    view.store %sinhf_bf16_wide, %brain_view[3, %i] : f32, view<5x512xf32>
+    %coshf_bf16 = scalar.coshf %x_bf16 : bf16
+    %coshf_bf16_wide = scalar.extf %coshf_bf16 : bf16 to f32
+    view.store %coshf_bf16_wide, %brain_view[4, %i] : f32, view<5x512xf32>
+  }
+  func.return
+}
+
+check.scenario @unary_function_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-1.0) step(0.00390625) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xf32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-8.0) step(0.03125) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xf32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-128.0) step(0.5) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xf32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-65504.0) step(255.5) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xf32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.return
+}
+
+check.scenario @unary_function_special_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(2139095040) step(-2147483648) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xi32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(2143289344) step(1) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xi32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(0) step(-2147483648) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<5x512xf32>
+    check.compare<@unary_functions, @unary_functions_oracle>(%x, %single, %half, %brain) : (tensor<512xi32>, tensor<5x512xf32>, tensor<5x512xf32>, tensor<5x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<5x512xf32>, tensor<5x512xf32>
+    }
+  }
+  check.return
+}
+
+kernel.def @binary_functions() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%y: buffer, %x: buffer, %single: buffer, %half: buffer, %brain: buffer) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %at = index.mul %item, %c8 : index
+  %y_view = buffer.view %y[%origin] : buffer -> view<512xf32>
+  %y_f32 = vector.load %y_view[%at] : view<512xf32> -> vector<8xf32>
+  %x_view = buffer.view %x[%origin] : buffer -> view<512xf32>
+  %x_f32 = vector.load %x_view[%at] : view<512xf32> -> vector<8xf32>
+  %single_view = buffer.view %single[%origin] : buffer -> view<2x512xf32>
+  %powf_f32 = vector.powf<afn> %y_f32, %x_f32 : vector<8xf32>
+  vector.store %powf_f32, %single_view[0, %at] : vector<8xf32>, view<2x512xf32>
+  %atan2f_f32 = vector.atan2f<afn> %y_f32, %x_f32 : vector<8xf32>
+  vector.store %atan2f_f32, %single_view[1, %at] : vector<8xf32>, view<2x512xf32>
+  %half_view = buffer.view %half[%origin] : buffer -> view<2x512xf32>
+  %y_f16 = vector.fptrunc %y_f32 : vector<8xf32> to vector<8xf16>
+  %x_f16 = vector.fptrunc %x_f32 : vector<8xf32> to vector<8xf16>
+  %powf_f16 = vector.powf<afn> %y_f16, %x_f16 : vector<8xf16>
+  %powf_f16_wide = vector.extf %powf_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %powf_f16_wide, %half_view[0, %at] : vector<8xf32>, view<2x512xf32>
+  %atan2f_f16 = vector.atan2f<afn> %y_f16, %x_f16 : vector<8xf16>
+  %atan2f_f16_wide = vector.extf %atan2f_f16 : vector<8xf16> to vector<8xf32>
+  vector.store %atan2f_f16_wide, %half_view[1, %at] : vector<8xf32>, view<2x512xf32>
+  %brain_view = buffer.view %brain[%origin] : buffer -> view<2x512xf32>
+  %y_bf16 = vector.fptrunc %y_f32 : vector<8xf32> to vector<8xbf16>
+  %x_bf16 = vector.fptrunc %x_f32 : vector<8xf32> to vector<8xbf16>
+  %powf_bf16 = vector.powf<afn> %y_bf16, %x_bf16 : vector<8xbf16>
+  %powf_bf16_wide = vector.extf %powf_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %powf_bf16_wide, %brain_view[0, %at] : vector<8xf32>, view<2x512xf32>
+  %atan2f_bf16 = vector.atan2f<afn> %y_bf16, %x_bf16 : vector<8xbf16>
+  %atan2f_bf16_wide = vector.extf %atan2f_bf16 : vector<8xbf16> to vector<8xf32>
+  vector.store %atan2f_bf16_wide, %brain_view[1, %at] : vector<8xf32>, view<2x512xf32>
+  kernel.return
+}
+
+func.def @binary_functions_oracle(%y: buffer, %x: buffer, %single: buffer, %half: buffer, %brain: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c512 = index.constant 512 : index
+  %y_view = buffer.view %y[%origin] : buffer -> view<512xf32>
+  %x_view = buffer.view %x[%origin] : buffer -> view<512xf32>
+  %single_view = buffer.view %single[%origin] : buffer -> view<2x512xf32>
+  %half_view = buffer.view %half[%origin] : buffer -> view<2x512xf32>
+  %brain_view = buffer.view %brain[%origin] : buffer -> view<2x512xf32>
+  scf.for %i = [%c0 to %c512 step %c1] {
+    %y_f32 = view.load %y_view[%i] : view<512xf32> -> f32
+    %x_f32 = view.load %x_view[%i] : view<512xf32> -> f32
+    %powf_f32 = scalar.powf %y_f32, %x_f32 : f32
+    view.store %powf_f32, %single_view[0, %i] : f32, view<2x512xf32>
+    %atan2f_f32 = scalar.atan2f %y_f32, %x_f32 : f32
+    view.store %atan2f_f32, %single_view[1, %i] : f32, view<2x512xf32>
+    %y_f16 = scalar.fptrunc %y_f32 : f32 to f16
+    %x_f16 = scalar.fptrunc %x_f32 : f32 to f16
+    %powf_f16 = scalar.powf %y_f16, %x_f16 : f16
+    %powf_f16_wide = scalar.extf %powf_f16 : f16 to f32
+    view.store %powf_f16_wide, %half_view[0, %i] : f32, view<2x512xf32>
+    %atan2f_f16 = scalar.atan2f %y_f16, %x_f16 : f16
+    %atan2f_f16_wide = scalar.extf %atan2f_f16 : f16 to f32
+    view.store %atan2f_f16_wide, %half_view[1, %i] : f32, view<2x512xf32>
+    %y_bf16 = scalar.fptrunc %y_f32 : f32 to bf16
+    %x_bf16 = scalar.fptrunc %x_f32 : f32 to bf16
+    %powf_bf16 = scalar.powf %y_bf16, %x_bf16 : bf16
+    %powf_bf16_wide = scalar.extf %powf_bf16 : bf16 to f32
+    view.store %powf_bf16_wide, %brain_view[0, %i] : f32, view<2x512xf32>
+    %atan2f_bf16 = scalar.atan2f %y_bf16, %x_bf16 : bf16
+    %atan2f_bf16_wide = scalar.extf %atan2f_bf16 : bf16 to f32
+    view.store %atan2f_bf16_wide, %brain_view[1, %i] : f32, view<2x512xf32>
+  }
+  func.return
+}
+
+check.scenario @binary_function_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(0.0625) step(0.0625) : tensor<512xf32>
+    %x = check.generate.iota offset(-4.0) step(0.25) period(33) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xf32>, tensor<512xf32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(-16.0) step(0.0625) : tensor<512xf32>
+    %x = check.generate.iota offset(-4.0) step(1.0) period(9) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xf32>, tensor<512xf32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(-16.0) step(0.0625) : tensor<512xf32>
+    %x = check.generate.iota offset(-4.0) step(0.25) period(33) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xf32>, tensor<512xf32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.return
+}
+
+check.scenario @binary_function_special_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(2139095040) step(-2147483648) period(2) : tensor<512xi32>
+    %x = check.generate.iota offset(-2.0) step(0.5) period(9) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xi32>, tensor<512xf32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(2143289344) step(1) period(2) : tensor<512xi32>
+    %x = check.generate.iota offset(-2.0) step(0.5) period(9) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xi32>, tensor<512xf32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(0) step(-2147483648) period(2) : tensor<512xi32>
+    %x = check.generate.iota offset(-2.0) step(0.5) period(9) : tensor<512xf32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xi32>, tensor<512xf32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(-2.0) step(0.5) period(9) : tensor<512xf32>
+    %x = check.generate.iota offset(2139095040) step(-2147483648) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xf32>, tensor<512xi32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(-2.0) step(0.5) period(9) : tensor<512xf32>
+    %x = check.generate.iota offset(2143289344) step(1) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xf32>, tensor<512xi32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(-2.0) step(0.5) period(9) : tensor<512xf32>
+    %x = check.generate.iota offset(0) step(-2147483648) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xf32>, tensor<512xi32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(2139095040) step(-2147483648) period(2) : tensor<512xi32>
+    %x = check.generate.iota offset(2139095040) step(-2147483648) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xi32>, tensor<512xi32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %y = check.generate.iota offset(0) step(-2147483648) period(2) : tensor<512xi32>
+    %x = check.generate.iota offset(0) step(-2147483648) period(2) : tensor<512xi32>
+    %single = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %half = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    %brain = check.generate.fill value(-77.0) : tensor<2x512xf32>
+    check.compare<@binary_functions, @binary_functions_oracle>(%y, %x, %single, %half, %brain) : (tensor<512xi32>, tensor<512xi32>, tensor<2x512xf32>, tensor<2x512xf32>, tensor<2x512xf32>) -> () {
+      check.expect.approximate actual(%single) expected(%single) atol(1e-05) rtol(1e-05) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%half) expected(%half) atol(0.004) rtol(0.004) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+      check.expect.approximate actual(%brain) expected(%brain) atol(0.016) rtol(0.016) nan(same) : tensor<2x512xf32>, tensor<2x512xf32>
+    }
+  }
+  check.return
+}

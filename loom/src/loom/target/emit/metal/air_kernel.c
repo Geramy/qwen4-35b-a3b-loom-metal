@@ -1753,19 +1753,13 @@ static iree_status_t loom_metal_air_emit_ordered_extremum(
   return loom_metal_air_finish(state, packet, value);
 }
 
-// air.round returns +0 for negative inputs that round to zero. A nonzero
-// result already carries the input's sign, so ORing in the input sign bit
-// restores -0 without masking the result.
-static iree_status_t loom_metal_air_emit_round(
-    loom_metal_air_kernel_state_t* state,
-    const loom_metal_air_packet_t* packet) {
-  const loom_metal_air_block_t block = packet->block;
-  loom_metal_air_value_t rounded = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
-      state, block, "air.round", packet->operands, 1, LOOM_METAL_AIR_ATTRS_PURE,
-      &rounded));
+// ORs the sign bit of |sign_source| into |magnitude|.
+static iree_status_t loom_metal_air_apply_sign(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t magnitude, loom_metal_air_value_t sign_source,
+    loom_metal_air_value_t* out_value) {
   const loom_metal_air_type_t type =
-      loom_metal_air_value_type(state->air, rounded);
+      loom_metal_air_value_type(state->air, magnitude);
   const uint32_t bit_width = loom_metal_air_scalar_bit_width(state, type);
   loom_metal_air_type_t integer_type = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
@@ -1778,17 +1772,32 @@ static iree_status_t loom_metal_air_emit_round(
   loom_metal_air_value_t sign = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
       loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_BITCAST,
-                                packet->operands[0], integer_type, &sign));
+                                sign_source, integer_type, &sign));
   IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
       state->air, block, LOOM_METAL_AIR_BINOP_AND, 0, sign, sign_mask, &sign));
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
       loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_BITCAST,
-                                rounded, integer_type, &value));
+                                magnitude, integer_type, &value));
   IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
       state->air, block, LOOM_METAL_AIR_BINOP_OR, 0, value, sign, &value));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
-      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, value, type, &value));
+  return loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, value, type, out_value);
+}
+
+// air.round returns +0 for negative inputs that round to zero. A nonzero
+// result already carries the input's sign, so ORing in the input sign bit
+// restores -0 without masking the result.
+static iree_status_t loom_metal_air_emit_round(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  loom_metal_air_value_t rounded = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+      state, packet->block, "air.round", packet->operands, 1,
+      LOOM_METAL_AIR_ATTRS_PURE, &rounded));
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_apply_sign(state, packet->block, rounded,
+                                                 packet->operands[0], &value));
   return loom_metal_air_finish(state, packet, value);
 }
 
@@ -1804,14 +1813,17 @@ static iree_status_t loom_metal_air_emit_signed_overloaded(
                                         attrs_kind);
 }
 
-static iree_status_t loom_metal_air_emit_math(
+// Calls the AIR math library |function|, in its fast form when the packet
+// grants approximate functions and the element type has one.
+static iree_status_t loom_metal_air_call_math(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
-    const char* function, iree_host_size_t arg_count) {
+    const char* function, const loom_metal_air_value_t* args,
+    iree_host_size_t arg_count, loom_metal_air_value_t* out_value) {
   const loom_attribute_t fast =
       loom_low_optional_immediate_attr(packet->attrs, 0);
   const bool is_fast = fast.kind != LOOM_ATTR_ABSENT && (fast.i64 & 1) != 0;
   const loom_metal_air_type_t scalar_type = loom_metal_air_scalar_of(
-      state, loom_metal_air_value_type(state->air, packet->operands[0]));
+      state, loom_metal_air_value_type(state->air, args[0]));
   char prefix[64];
   snprintf(prefix, sizeof(prefix), "air.%s%s",
            is_fast && loom_metal_air_type_kind(state->air, scalar_type) ==
@@ -1819,8 +1831,35 @@ static iree_status_t loom_metal_air_emit_math(
                ? "fast_"
                : "",
            function);
-  return loom_metal_air_emit_overloaded(state, packet, prefix, arg_count,
-                                        LOOM_METAL_AIR_ATTRS_PURE);
+  return loom_metal_air_call_overloaded(state, packet->block, prefix, args,
+                                        arg_count, LOOM_METAL_AIR_ATTRS_PURE,
+                                        out_value);
+}
+
+static iree_status_t loom_metal_air_emit_math(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    const char* function, iree_host_size_t arg_count) {
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_math(
+      state, packet, function, packet->operands, arg_count, &value));
+  return loom_metal_air_finish(state, packet, value);
+}
+
+// Builds an f16 or f32 constant of |type|, splatted over its lanes.
+static iree_status_t loom_metal_air_const_float_like(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_type_t type,
+    uint16_t half_bits, uint32_t float_bits,
+    loom_metal_air_value_t* out_value) {
+  const loom_metal_air_type_t scalar_type =
+      loom_metal_air_scalar_of(state, type);
+  const bool is_half = loom_metal_air_type_kind(state->air, scalar_type) ==
+                       LOOM_METAL_AIR_TYPE_HALF;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_float_bits(
+      state->air, scalar_type, is_half ? half_bits : float_bits, out_value));
+  if (type == scalar_type) {
+    return iree_ok_status();
+  }
+  return loom_metal_air_const_splat(state->air, type, *out_value, out_value);
 }
 
 // air.fast_tanh returns NaN for large positive arguments (57, not 33). tanh is
@@ -1831,32 +1870,144 @@ static iree_status_t loom_metal_air_emit_tanh(
     const loom_metal_air_packet_t* packet) {
   const loom_metal_air_type_t type =
       loom_metal_air_value_type(state->air, packet->operands[0]);
-  const loom_metal_air_type_t scalar_type =
-      loom_metal_air_scalar_of(state, type);
-  const bool is_half = loom_metal_air_type_kind(state->air, scalar_type) ==
-                       LOOM_METAL_AIR_TYPE_HALF;
-  const uint64_t limit_bits = is_half ? UINT64_C(0x4D00) : UINT64_C(0x41800000);
-  const uint64_t sign_bit = is_half ? UINT64_C(0x8000) : UINT64_C(0x80000000);
-  loom_metal_air_packet_t limited = *packet;
+  loom_metal_air_value_t limited = packet->operands[0];
   for (int i = 0; i < 2; ++i) {
     loom_metal_air_value_t limit = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_const_float_bits(
-        state->air, scalar_type, i == 0 ? limit_bits : limit_bits | sign_bit,
+    IREE_RETURN_IF_ERROR(loom_metal_air_const_float_like(
+        state, type, i == 0 ? 0x4D00 : 0xCD00, i == 0 ? 0x41800000 : 0xC1800000,
         &limit));
-    if (type != scalar_type) {
-      IREE_RETURN_IF_ERROR(
-          loom_metal_air_const_splat(state->air, type, limit, &limit));
-    }
     loom_metal_air_value_t exceeds = LOOM_METAL_AIR_NONE;
     IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
         state->air, packet->block,
-        i == 0 ? LOOM_METAL_AIR_FCMP_OGT : LOOM_METAL_AIR_FCMP_OLT, 0,
-        limited.operands[0], limit, &exceeds));
+        i == 0 ? LOOM_METAL_AIR_FCMP_OGT : LOOM_METAL_AIR_FCMP_OLT, 0, limited,
+        limit, &exceeds));
     IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
-        state->air, packet->block, 0, exceeds, limit, limited.operands[0],
-        &limited.operands[0]));
+        state->air, packet->block, 0, exceeds, limit, limited, &limited));
   }
-  return loom_metal_air_emit_math(state, &limited, "tanh", 1);
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_call_math(state, packet, "tanh", &limited, 1, &value));
+  return loom_metal_air_finish(state, packet, value);
+}
+
+// The f32 air.sinh and air.cosh overflow with exp(|x|), at 88.7 instead of
+// 89.4. Above 80 both are exp(|x|) / 2, here from the square of exp(|x| / 2).
+static iree_status_t loom_metal_air_emit_hyperbolic(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    const char* function, bool is_odd) {
+  const loom_metal_air_block_t block = packet->block;
+  const loom_metal_air_value_t input = packet->operands[0];
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, input);
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_call_math(state, packet, function, &input, 1, &value));
+  if (loom_metal_air_type_kind(state->air,
+                               loom_metal_air_scalar_of(state, type)) !=
+      LOOM_METAL_AIR_TYPE_FLOAT) {
+    return loom_metal_air_finish(state, packet, value);
+  }
+  loom_metal_air_value_t magnitude = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_call_overloaded(state, block, "air.fabs", &input, 1,
+                                     LOOM_METAL_AIR_ATTRS_PURE, &magnitude));
+  loom_metal_air_value_t half = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_float_like(state, type, 0x3800, 0x3F000000, &half));
+  loom_metal_air_value_t root = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_FMUL, 0, magnitude, half, &root));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_call_math(state, packet, "exp", &root, 1, &root));
+  loom_metal_air_value_t large = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_FMUL, 0, root, half, &large));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_FMUL, 0, large, root, &large));
+  if (is_odd) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_apply_sign(state, block, large, input, &large));
+  }
+  loom_metal_air_value_t limit = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_float_like(state, type, 0x5500, 0x42A00000, &limit));
+  loom_metal_air_value_t exceeds = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, block,
+                                                LOOM_METAL_AIR_FCMP_OGT, 0,
+                                                magnitude, limit, &exceeds));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
+      state->air, block, 0, exceeds, large, value, &value));
+  return loom_metal_air_finish(state, packet, value);
+}
+
+// air.atan2 is NaN at the origin and for two infinities, and ignores the sign
+// of a zero. This is the arctangent of |y| / |x| moved to the quadrant of the
+// sign bits; equal magnitudes have the quotient 1, or 0 at the origin.
+static iree_status_t loom_metal_air_emit_atan2(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  const loom_metal_air_block_t block = packet->block;
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, packet->operands[0]);
+  loom_metal_air_value_t magnitudes[2];
+  for (int i = 0; i < 2; ++i) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+        state, block, "air.fabs", &packet->operands[i], 1,
+        LOOM_METAL_AIR_ATTRS_PURE, &magnitudes[i]));
+  }
+  loom_metal_air_value_t zero = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_float_like(state, type, 0, 0, &zero));
+  loom_metal_air_value_t one = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_float_like(state, type, 0x3C00, 0x3F800000, &one));
+  loom_metal_air_value_t pi = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_float_like(state, type, 0x4248, 0x40490FDB, &pi));
+  loom_metal_air_value_t is_zero = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, block,
+                                                LOOM_METAL_AIR_FCMP_OEQ, 0,
+                                                magnitudes[0], zero, &is_zero));
+  loom_metal_air_value_t equal_quotient = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
+      state->air, block, 0, is_zero, zero, one, &equal_quotient));
+  loom_metal_air_value_t quotient = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_binop(state->air, block, LOOM_METAL_AIR_BINOP_FDIV,
+                                 0, magnitudes[0], magnitudes[1], &quotient));
+  loom_metal_air_value_t is_equal = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cmp(state->air, block, LOOM_METAL_AIR_FCMP_OEQ, 0,
+                               magnitudes[0], magnitudes[1], &is_equal));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
+      state->air, block, 0, is_equal, equal_quotient, quotient, &quotient));
+  loom_metal_air_value_t angle = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_call_math(state, packet, "atan", &quotient, 1, &angle));
+  loom_metal_air_value_t supplement = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_FSUB, 0, pi, angle, &supplement));
+  loom_metal_air_type_t integer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_integer(
+      state->air, loom_metal_air_scalar_bit_width(state, type), &integer_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_like(state, type, integer_type, &integer_type));
+  loom_metal_air_value_t x_bits = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_BITCAST,
+                                packet->operands[1], integer_type, &x_bits));
+  loom_metal_air_value_t zero_bits = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, integer_type, 0, &zero_bits));
+  loom_metal_air_value_t is_left = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, block,
+                                                LOOM_METAL_AIR_ICMP_SLT, 0,
+                                                x_bits, zero_bits, &is_left));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
+      state->air, block, 0, is_left, supplement, angle, &angle));
+  IREE_RETURN_IF_ERROR(loom_metal_air_apply_sign(state, block, angle,
+                                                 packet->operands[0], &angle));
+  return loom_metal_air_finish(state, packet, angle);
 }
 
 static iree_status_t loom_metal_air_emit_cast(
@@ -4148,10 +4299,24 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_math(state, packet, "cos", 1);
     case METAL_AIR_CORE_DESCRIPTOR_REF_TAN:
       return loom_metal_air_emit_math(state, packet, "tan", 1);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ASIN:
+      return loom_metal_air_emit_math(state, packet, "asin", 1);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ACOS:
+      return loom_metal_air_emit_math(state, packet, "acos", 1);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ATAN:
+      return loom_metal_air_emit_math(state, packet, "atan", 1);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SINH:
+      return loom_metal_air_emit_hyperbolic(state, packet, "sinh",
+                                            /*is_odd=*/true);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_COSH:
+      return loom_metal_air_emit_hyperbolic(state, packet, "cosh",
+                                            /*is_odd=*/false);
     case METAL_AIR_CORE_DESCRIPTOR_REF_TANH:
       return loom_metal_air_emit_tanh(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_POW:
       return loom_metal_air_emit_math(state, packet, "pow", 2);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ATAN2:
+      return loom_metal_air_emit_atan2(state, packet);
 
     default:
       return loom_metal_air_reject(state, packet->op,
