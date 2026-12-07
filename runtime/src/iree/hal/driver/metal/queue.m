@@ -19,6 +19,7 @@
 #include "iree/hal/driver/metal/queue_policy.h"
 #include "iree/hal/driver/metal/recording.h"
 #include "iree/hal/driver/metal/semaphore.h"
+#include "iree/hal/driver/metal/slab_provider.h"
 #include "iree/hal/driver/metal/transient_buffer.h"
 #include "iree/hal/pool_wait.h"
 #include "iree/hal/utils/file_transfer.h"
@@ -757,6 +758,7 @@ static void iree_hal_metal_queue_commit(iree_hal_metal_queue_op_t* op,
   // committed signals below are published.
   iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
   iree_atomic_fetch_add(&queue->gpu_inflight_count, 1, iree_memory_order_relaxed);
+  iree_hal_metal_slab_provider_note_use(queue->slab_provider);
   iree_slim_mutex_lock(&queue->commit_mutex);
   [command_buffer commit];
   for (iree_host_size_t i = 0; i < op->signal_semaphore_list.count; ++i) {

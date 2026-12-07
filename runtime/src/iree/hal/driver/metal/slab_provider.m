@@ -15,6 +15,13 @@
 // Slab payload alignment guaranteed by MTLBuffer.contents (one VM page).
 #define IREE_HAL_METAL_SLAB_ALIGNMENT 16384
 
+// Interval between residency requests; macOS drops idle residency within two
+// seconds.
+#define IREE_HAL_METAL_RESIDENCY_INTERVAL_MS 500
+
+// How long after the last submission residency is requested.
+#define IREE_HAL_METAL_RESIDENCY_KEEP_MS (180 * 1000)
+
 typedef struct iree_hal_metal_slab_entry_t {
   // Host address of slab byte zero.
   uintptr_t base;
@@ -40,6 +47,14 @@ typedef struct iree_hal_metal_slab_provider_t {
   iree_host_size_t entry_count;
   iree_host_size_t entry_capacity;
   iree_hal_metal_slab_entry_t* entries;
+  // Serial queue running |residency_timer|.
+  dispatch_queue_t residency_queue;
+  // Requests residency while |residency_armed|.
+  dispatch_source_t residency_timer;
+  // Nonzero while |residency_timer| fires.
+  iree_atomic_int32_t residency_armed;
+  // Time of the last submission.
+  iree_atomic_int64_t last_use_time;
 } iree_hal_metal_slab_provider_t;
 
 static const iree_hal_slab_provider_vtable_t iree_hal_metal_slab_provider_vtable;
@@ -48,6 +63,47 @@ static iree_hal_metal_slab_provider_t* iree_hal_metal_slab_provider_cast(
     const iree_hal_slab_provider_t* base_provider) {
   IREE_ASSERT(base_provider->vtable == &iree_hal_metal_slab_provider_vtable);
   return (iree_hal_metal_slab_provider_t*)base_provider;
+}
+
+static bool iree_hal_metal_slab_provider_recently_used(iree_hal_metal_slab_provider_t* provider) {
+  const iree_time_t last_use_time =
+      iree_atomic_load(&provider->last_use_time, iree_memory_order_seq_cst);
+  return iree_time_now() - last_use_time <=
+         iree_make_duration_ms(IREE_HAL_METAL_RESIDENCY_KEEP_MS);
+}
+
+static void iree_hal_metal_slab_provider_arm_residency(iree_hal_metal_slab_provider_t* provider) {
+  if (iree_atomic_exchange(&provider->residency_armed, 1, iree_memory_order_seq_cst) != 0) {
+    return;
+  }
+  const int64_t interval = IREE_HAL_METAL_RESIDENCY_INTERVAL_MS * NSEC_PER_MSEC;
+  dispatch_source_set_timer(provider->residency_timer, dispatch_time(DISPATCH_TIME_NOW, interval),
+                            interval, interval / 10);
+}
+
+static void iree_hal_metal_slab_provider_renew_residency(void* context) {
+  iree_hal_metal_slab_provider_t* provider = (iree_hal_metal_slab_provider_t*)context;
+  if (iree_hal_metal_slab_provider_recently_used(provider)) {
+    @autoreleasepool {
+      iree_slim_mutex_lock(&provider->mutex);
+      [provider->residency_set requestResidency];
+      iree_slim_mutex_unlock(&provider->mutex);
+    }
+    return;
+  }
+  dispatch_source_set_timer(provider->residency_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER,
+                            0);
+  iree_atomic_store(&provider->residency_armed, 0, iree_memory_order_seq_cst);
+  // A submission before the store above did not arm the timer.
+  if (iree_hal_metal_slab_provider_recently_used(provider)) {
+    iree_hal_metal_slab_provider_arm_residency(provider);
+  }
+}
+
+void iree_hal_metal_slab_provider_note_use(iree_hal_slab_provider_t* base_provider) {
+  iree_hal_metal_slab_provider_t* provider = iree_hal_metal_slab_provider_cast(base_provider);
+  iree_atomic_store(&provider->last_use_time, iree_time_now(), iree_memory_order_seq_cst);
+  iree_hal_metal_slab_provider_arm_residency(provider);
 }
 
 iree_status_t iree_hal_metal_slab_provider_create(id<MTLDevice> device,
@@ -66,6 +122,16 @@ iree_status_t iree_hal_metal_slab_provider_create(id<MTLDevice> device,
   provider->physical_capacity = device.recommendedMaxWorkingSetSize;
   provider->max_buffer_length = device.maxBufferLength;
   iree_slim_mutex_initialize(&provider->mutex);
+  provider->residency_queue =
+      dispatch_queue_create("iree.hal.metal.residency", DISPATCH_QUEUE_SERIAL);
+  provider->residency_timer =
+      dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, provider->residency_queue);
+  dispatch_set_context(provider->residency_timer, provider);
+  dispatch_source_set_event_handler_f(provider->residency_timer,
+                                      iree_hal_metal_slab_provider_renew_residency);
+  dispatch_source_set_timer(provider->residency_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER,
+                            0);
+  dispatch_resume(provider->residency_timer);
   *out_provider = &provider->base;
   return iree_ok_status();
 }
@@ -74,6 +140,12 @@ static void iree_hal_metal_slab_provider_destroy(iree_hal_slab_provider_t* base_
   iree_hal_metal_slab_provider_t* provider = iree_hal_metal_slab_provider_cast(base_provider);
   iree_allocator_t host_allocator = provider->base.host_allocator;
   IREE_ASSERT(provider->entry_count == 0, "slabs outlived their provider");
+  // Waits for a running handler; none starts once the source is cancelled.
+  dispatch_source_cancel(provider->residency_timer);
+  dispatch_sync(provider->residency_queue, ^{
+                });
+  dispatch_release(provider->residency_timer);
+  dispatch_release(provider->residency_queue);
   iree_allocator_free(host_allocator, provider->entries);
   iree_slim_mutex_deinitialize(&provider->mutex);
   [provider->residency_set release];

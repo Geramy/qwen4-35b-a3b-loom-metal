@@ -49,6 +49,13 @@ void iree_hal_metal_slab_provider_make_resident(
 void iree_hal_metal_slab_provider_evict(iree_hal_slab_provider_t* provider,
                                         id<MTLBuffer> buffer);
 
+// Notes a submission that uses the residency set.
+//
+// macOS drops the residency of idle allocations after one to two seconds, and
+// the next submission waits while it is restored. The provider requests
+// residency at intervals until some minutes after the last submission.
+void iree_hal_metal_slab_provider_note_use(iree_hal_slab_provider_t* provider);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
