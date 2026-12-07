@@ -18,4 +18,4 @@ exec python3 make_pkg_metal.py "$SOURCE" "$OUT" \
   --metal-moe-mg-down-sb7 --metal-mtp-warm-dp3 --metal-draft-route --metal-head-up-bfly --metal-hc-up-live \
   --metal-vision-tops --metal-qsa-score-tops --metal-moe-mg-m16 --metal-moe-mg-inv --metal-hc-down-i16 \
   --isolate-requests --metal-mtp-project-tops --short-prompts --metal-q8-fine --metal-mtp-propose-dp3 \
-  --metal-mtp-head-rows --mtp-5-streams
+  --metal-mtp-head-rows --mtp-5-streams --metal-ffn-overlap

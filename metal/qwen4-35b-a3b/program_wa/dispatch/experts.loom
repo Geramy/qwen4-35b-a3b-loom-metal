@@ -373,6 +373,15 @@ command.def public @flash_next_experts_routed_wide(%workload_count: index, %laye
     kernel.launch @q4_expert_routes[%eff_rows](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
   }
   %is_q4_gate = index.cmp ult, %layer, %c24 : index
+  %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
+  command.concurrent {
+    command.serial {
+      scf.if %overlap {
+        command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+        command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+      }
+    }
+    command.serial {
   scf.if %is_q4_gate {
     %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x144xi8>
     %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x144xi8>
@@ -390,7 +399,8 @@ command.def public @flash_next_experts_routed_wide(%workload_count: index, %laye
     %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x210xi8>
     kernel.launch @q4_moe_down_q6k_prefill[%eff_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x210xi8>, buffer)
   }
-  %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
+    }
+  }
   %c_true = scalar.constant true : i1
   %run_shared = scalar.xori %overlap, %c_true : i1
   scf.if %run_shared {

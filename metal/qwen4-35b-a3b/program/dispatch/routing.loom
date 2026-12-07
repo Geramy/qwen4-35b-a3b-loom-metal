@@ -46,6 +46,7 @@ kernel.decl @q4_route_zero_counter(%enabled: i1) launch(%counter_arg: buffer)
 kernel.decl @q4_route_fused_top10(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer, %ids_arg: buffer, %weights_arg: buffer, %counter_arg: buffer)
 
 func.decl pure @flash_next_shared_overlap() -> (i1)
+config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
 command.decl @flash_next_shared_expert_gate_up(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %shared_hidden: buffer)
 
@@ -146,7 +147,10 @@ command.def public @flash_next_route_cnt(%workload_count: index, %layer: index) 
         command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
       }
     } else {
-      scf.if %overlap {
+      %wide_r = config.get @flash_next.wide_stage : index
+      %not_wide_r = index.cmp eq, %wide_r, %c0_r : index
+      %route_shared = scalar.andi %overlap, %not_wide_r : i1
+      scf.if %route_shared {
         command.concurrent {
           command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
           command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
@@ -157,7 +161,7 @@ command.def public @flash_next_route_cnt(%workload_count: index, %layer: index) 
       command.concurrent {
         kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
         command.serial {
-          scf.if %overlap {
+          scf.if %route_shared {
             command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
           }
         }
