@@ -50,7 +50,8 @@ func.def public pure inline @flash_next_q8_geometry(%capacity: index, %outputs: 
   %rows, %columns, %wave_rows, %wave_columns = scf.if %ok_256 -> (index, index, index, index) {
     %big_m = index.cmp uge, %capacity, %c128 : index
     %r_pf = scf.select %big_m, %c128, %c64 : index
-    scf.yield %r_pf, %c256, %c1, %c8 : index, index, index, index
+    %n_pf = scf.select %big_m, %c64, %c256 : index
+    scf.yield %r_pf, %n_pf, %c1, %c8 : index, index, index, index
   } else {
     %under32 = index.cmp ult, %capacity, %c32 : index
     %under64 = index.cmp ult, %capacity, %c64 : index

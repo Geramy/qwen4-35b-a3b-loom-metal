@@ -290,6 +290,9 @@ metal_variants/gen_moe_kinv.py). Prefill results change in the last bits.
 --metal-mtp-project-tops (opt-in, apple10 only): the predictor's prompt-stage
 input projections on the neural accelerators (metal_mtp_project_tops.py).
 
+--metal-q8-fine (opt-in, apple10 only): dense Q8_0 prefill in 128x64 panels
+(metal_q8_fine.py).
+
 --short-prompts (opt-in): lone prompt pieces of 17 to 127 tokens on the prefill
 stage (metal_short_prompts.py).
 
@@ -1427,7 +1430,7 @@ def main():
         | PLE_DEVICE_FLAGS | HC_DOWN_SPLITK_FLAGS | HC_UP_SPLITK_FLAGS | HC_UP_KLOOP_FLAGS | HC_UP_LIVE_FLAGS | SHARED_SPLITK_FLAGS \
         | ROUTE_TAIL_FLAGS | HEAD_R4_FLAGS | Q8_2X1_FLAGS | Q8_QX_FLAGS | Q8_ACC_FLAGS | MOE_STGF_FLAGS | RX1_FLAGS | GDN_CHUNK_FLAGS | GDN_CHUNK_TF32_FLAGS | GDN_CHUNK_2B_FLAGS \
         | DECODE_PORT_FLAGS | DEC_TOPS_PIPE_FLAGS | MOE_KINV_FLAGS | ROWS16_FLAGS | ROUTE_TOPS_FLAGS | VISION_TOPS_FLAGS | QSA_SCORE_TOPS_FLAGS | MOE_MG_FLAGS | PREFILL_PF2_FLAGS | HC_PREFILL_FLAGS | PREFILL_STAGE_FLAGS \
-        | ATTN_B256_FLAGS | {"--mtp-3-streams", "--prefill-8192", "--prefill-8192-alone", "--isolate-requests", "--metal-mtp-project-tops", "--short-prompts"} \
+        | ATTN_B256_FLAGS | {"--mtp-3-streams", "--prefill-8192", "--prefill-8192-alone", "--isolate-requests", "--metal-mtp-project-tops", "--short-prompts", "--metal-q8-fine"} \
         and len(args) == 2, __doc__
     if "--no-metal-m1-dot" not in flags:
         add_m1_dot()
@@ -1596,6 +1599,9 @@ def main():
     if "--metal-mtp-project-tops" in flags:
         import metal_mtp_project_tops
         VARIANT_FILES.update(metal_mtp_project_tops.mtp_project_tops_files(VARIANT_FILES))
+    if "--metal-q8-fine" in flags:
+        import metal_q8_fine
+        metal_q8_fine.add(VARIANT_EDITS, VARIANT_SOURCES)
     if "--short-prompts" in flags:
         import metal_short_prompts
         metal_short_prompts.add(VARIANT_EDITS)
