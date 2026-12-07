@@ -84,6 +84,16 @@ iree_status_t loom_kernel_target_legalize_subgroup_scan(
     loom_target_legalization_context_t* context, loom_op_t* op,
     loom_target_legalizer_result_t* out_result);
 
+// Computes BF16 payloads of a subgroup reduction, subgroup scan or workgroup
+// reduction in F32 and rounds the result once. Targets whose collectives carry
+// BF16 without arithmetic use this to reach their native F32 collective,
+// including its signed-zero and NaN policies. Sums and products that preserve
+// source precision are left unchanged.
+iree_status_t loom_kernel_target_legalize_bfloat_collective(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

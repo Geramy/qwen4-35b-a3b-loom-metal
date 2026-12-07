@@ -1,0 +1,218 @@
+// Sums, products and extrema of bf16 values over a SIMD-group, and of every float
+// type where some lanes are inactive, against a serial fold. Sums are of small integers and products of powers of two, so every
+// partial result is exact in bf16 and in any order.
+func.def inline @bfloat_term(%word: i32) -> (f32) {
+  %value = scalar.sitofp %word : i32 to f32
+  func.return %value : f32
+}
+
+func.def inline @bfloat_factor(%word: i32, %lane: i32) -> (f32) {
+  %c1 = scalar.constant 1 : i32
+  %half = scalar.constant 0.5 : f32
+  %two = scalar.constant 2.0 : f32
+  %lane_bit = scalar.andi %lane, %c1 : i32
+  %odd = scalar.cmpi eq, %lane_bit, %c1 : i32
+  %magnitude = scf.select %odd, %half, %two : f32
+  %sign_bit = scalar.andi %word, %c1 : i32
+  %negative = scalar.cmpi eq, %sign_bit, %c1 : i32
+  %zero = scalar.constant 0.0 : f32
+  %flipped = scalar.subf %zero, %magnitude : f32
+  %factor = scf.select %negative, %flipped, %magnitude : f32
+  func.return %factor : f32
+}
+
+kernel.def @float_collectives() {
+  %unit = index.constant 1 : index
+  %groups = index.constant 4 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %group_base = index.mul %group, %c64 : index
+  %wave_base = index.madd %wave, %c32, %group_base : index
+  %thread0 = index.add %wave_base, %lane : index
+  %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<256xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<15x256xi32>
+  %word = view.load %in[%thread] : view<256xi32> -> i32
+  %lane_i32 = index.cast %lane : index to i32
+  %term_wide = func.call @bfloat_term(%word) : (i32) -> (f32)
+  %term = scalar.fptrunc %term_wide : f32 to bf16
+  %factor_wide = func.call @bfloat_factor(%word, %lane_i32) : (i32, i32) -> (f32)
+  %factor = scalar.fptrunc %factor_wide : f32 to bf16
+
+  %sum = kernel.subgroup.reduce<addf> %term : bf16
+  %w0_wide = scalar.extf %sum : bf16 to f32
+  %w0 = scalar.bitcast %w0_wide : f32 to i32
+  view.store %w0, %out[0, %thread] : i32, view<15x256xi32>
+  %product = kernel.subgroup.reduce<mulf> %factor : bf16
+  %w1_wide = scalar.extf %product : bf16 to f32
+  %w1 = scalar.bitcast %w1_wide : f32 to i32
+  view.store %w1, %out[1, %thread] : i32, view<15x256xi32>
+  %minimum = kernel.subgroup.reduce<minnumf> %term : bf16
+  %w2_wide = scalar.extf %minimum : bf16 to f32
+  %w2 = scalar.bitcast %w2_wide : f32 to i32
+  view.store %w2, %out[2, %thread] : i32, view<15x256xi32>
+  %maximum = kernel.subgroup.reduce<maxnumf> %term : bf16
+  %w3_wide = scalar.extf %maximum : bf16 to f32
+  %w3 = scalar.bitcast %w3_wide : f32 to i32
+  view.store %w3, %out[3, %thread] : i32, view<15x256xi32>
+  %through = kernel.subgroup.scan<addf> %term {direction = forward, mode = inclusive} : bf16
+  %w4_wide = scalar.extf %through : bf16 to f32
+  %w4 = scalar.bitcast %w4_wide : f32 to i32
+  view.store %w4, %out[4, %thread] : i32, view<15x256xi32>
+  %before = kernel.subgroup.scan<addf> %term {direction = forward, mode = exclusive} : bf16
+  %w5_wide = scalar.extf %before : bf16 to f32
+  %w5 = scalar.bitcast %w5_wide : f32 to i32
+  view.store %w5, %out[5, %thread] : i32, view<15x256xi32>
+  %product_through = kernel.subgroup.scan<mulf> %factor {direction = forward, mode = inclusive} : bf16
+  %w6_wide = scalar.extf %product_through : bf16 to f32
+  %w6 = scalar.bitcast %w6_wide : f32 to i32
+  view.store %w6, %out[6, %thread] : i32, view<15x256xi32>
+
+  // Each lane of a vector reduces on its own.
+  %terms = vector.from_elements %factor, %factor, %factor, %term : vector<4xbf16>
+  %sums = kernel.subgroup.reduce<addf> %terms : vector<4xbf16>
+  %sums_last = vector.extract %sums[3] : vector<4xbf16> -> bf16
+  %w7_wide = scalar.extf %sums_last : bf16 to f32
+  %w7 = scalar.bitcast %w7_wide : f32 to i32
+  view.store %w7, %out[7, %thread] : i32, view<15x256xi32>
+
+  // Lanes outside the branch contribute nothing.
+  %c1 = scalar.constant 1 : i32
+  %bit = scalar.andi %word, %c1 : i32
+  %active = scalar.cmpi eq, %bit, %c1 : i32
+  %none = scalar.constant -1.0 : bf16
+  %partial = scf.if %active -> (bf16) {
+    %taken = kernel.subgroup.reduce<addf> %term : bf16
+    scf.yield %taken : bf16
+  } else {
+    scf.yield %none : bf16
+  }
+  %w8_wide = scalar.extf %partial : bf16 to f32
+  %w8 = scalar.bitcast %w8_wide : f32 to i32
+  view.store %w8, %out[8, %thread] : i32, view<15x256xi32>
+
+  // Apple's compiler moves float reductions out of such a branch.
+  %word_bits = scalar.sitofp %word : i32 to f32
+  %wide = scalar.fptrunc %word_bits : f32 to f16
+  %none_wide = scalar.constant -1.0 : f32
+  %outside = kernel.subgroup.reduce<addf> %word_bits : f32
+  %outside_word = scalar.bitcast %outside : f32 to i32
+  view.store %outside_word, %out[9, %thread] : i32, view<15x256xi32>
+  %single, %half, %least, %scan, %lanes = scf.if %active -> (f32, f32, f32, f32, f32) {
+    %single_sum = kernel.subgroup.reduce<addf> %word_bits : f32
+    %half_sum = kernel.subgroup.reduce<addf> %wide : f16
+    %half_wide = scalar.extf %half_sum : f16 to f32
+    %half_least = kernel.subgroup.reduce<minnumf> %wide : f16
+    %least_wide = scalar.extf %half_least : f16 to f32
+    %half_scan = kernel.subgroup.scan<addf> %wide {direction = forward, mode = inclusive} : f16
+    %scan_wide = scalar.extf %half_scan : f16 to f32
+    %pair = vector.from_elements %none_wide, %word_bits : vector<2xf32>
+    %pair_sum = kernel.subgroup.reduce<addf> %pair : vector<2xf32>
+    %pair_last = vector.extract %pair_sum[1] : vector<2xf32> -> f32
+    scf.yield %single_sum, %half_wide, %least_wide, %scan_wide, %pair_last : f32, f32, f32, f32, f32
+  } else {
+    scf.yield %none_wide, %none_wide, %none_wide, %none_wide, %none_wide : f32, f32, f32, f32, f32
+  }
+  %single_word = scalar.bitcast %single : f32 to i32
+  view.store %single_word, %out[10, %thread] : i32, view<15x256xi32>
+  %half_word = scalar.bitcast %half : f32 to i32
+  view.store %half_word, %out[11, %thread] : i32, view<15x256xi32>
+  %least_word = scalar.bitcast %least : f32 to i32
+  view.store %least_word, %out[12, %thread] : i32, view<15x256xi32>
+  %scan_word = scalar.bitcast %scan : f32 to i32
+  view.store %scan_word, %out[13, %thread] : i32, view<15x256xi32>
+  %lanes_word = scalar.bitcast %lanes : f32 to i32
+  view.store %lanes_word, %out[14, %thread] : i32, view<15x256xi32>
+  kernel.return
+}
+
+func.def @float_collectives_oracle(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %in = buffer.view %input[%origin] : buffer -> view<256xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<15x256xi32>
+  %i1 = scalar.constant 1 : i32
+  // The identity of a float sum is -0.
+  %f0 = scalar.constant -0.0 : f32
+  %f1 = scalar.constant 1.0 : f32
+  %none = scalar.constant -1.0 : f32
+  %low = scalar.constant -1000.0 : f32
+  %high = scalar.constant 1000.0 : f32
+  scf.for %wave = [%c0 to %c8 step %c1] {
+    %sum, %product, %minimum, %maximum, %partial, %least = scf.for %lane = [%c0 to %c32 step %c1](%s = %f0 : f32, %p = %f1 : f32, %n = %high : f32, %x = %low : f32, %q = %f0 : f32, %m = %high : f32) -> (f32, f32, f32, f32, f32, f32) {
+      %thread = index.madd %wave, %c32, %lane : index
+      %lane_i32 = index.cast %lane : index to i32
+      %word = view.load %in[%thread] : view<256xi32> -> i32
+      %term = func.call @bfloat_term(%word) : (i32) -> (f32)
+      %factor = func.call @bfloat_factor(%word, %lane_i32) : (i32, i32) -> (f32)
+      %s2 = scalar.addf %s, %term : f32
+      %p2 = scalar.mulf %p, %factor : f32
+      %n2 = scalar.minnumf %n, %term : f32
+      %x2 = scalar.maxnumf %x, %term : f32
+      %bit = scalar.andi %word, %i1 : i32
+      %active = scalar.cmpi eq, %bit, %i1 : i32
+      %taken = scalar.addf %q, %term : f32
+      %q2 = scf.select %active, %taken, %q : f32
+      %through = scalar.bitcast %s2 : f32 to i32
+      view.store %through, %out[4, %thread] : i32, view<15x256xi32>
+      %before = scalar.bitcast %s : f32 to i32
+      view.store %before, %out[5, %thread] : i32, view<15x256xi32>
+      %product_through = scalar.bitcast %p2 : f32 to i32
+      view.store %product_through, %out[6, %thread] : i32, view<15x256xi32>
+      %lower = scalar.minnumf %m, %term : f32
+      %m2 = scf.select %active, %lower, %m : f32
+      %scan = scf.select %active, %q2, %none : f32
+      %scan_word = scalar.bitcast %scan : f32 to i32
+      view.store %scan_word, %out[13, %thread] : i32, view<15x256xi32>
+      scf.yield %s2, %p2, %n2, %x2, %q2, %m2 : f32, f32, f32, f32, f32, f32
+    }
+    scf.for %lane = [%c0 to %c32 step %c1] {
+      %thread = index.madd %wave, %c32, %lane : index
+      %word = view.load %in[%thread] : view<256xi32> -> i32
+      %sum_word = scalar.bitcast %sum : f32 to i32
+      view.store %sum_word, %out[0, %thread] : i32, view<15x256xi32>
+      view.store %sum_word, %out[7, %thread] : i32, view<15x256xi32>
+      %product_word = scalar.bitcast %product : f32 to i32
+      view.store %product_word, %out[1, %thread] : i32, view<15x256xi32>
+      %minimum_word = scalar.bitcast %minimum : f32 to i32
+      view.store %minimum_word, %out[2, %thread] : i32, view<15x256xi32>
+      %maximum_word = scalar.bitcast %maximum : f32 to i32
+      view.store %maximum_word, %out[3, %thread] : i32, view<15x256xi32>
+      %bit = scalar.andi %word, %i1 : i32
+      %active = scalar.cmpi eq, %bit, %i1 : i32
+      %chosen = scf.select %active, %partial, %none : f32
+      %chosen_word = scalar.bitcast %chosen : f32 to i32
+      view.store %chosen_word, %out[8, %thread] : i32, view<15x256xi32>
+      view.store %sum_word, %out[9, %thread] : i32, view<15x256xi32>
+      view.store %chosen_word, %out[10, %thread] : i32, view<15x256xi32>
+      view.store %chosen_word, %out[11, %thread] : i32, view<15x256xi32>
+      %chosen_least = scf.select %active, %least, %none : f32
+      %chosen_least_word = scalar.bitcast %chosen_least : f32 to i32
+      view.store %chosen_least_word, %out[12, %thread] : i32, view<15x256xi32>
+      view.store %chosen_word, %out[14, %thread] : i32, view<15x256xi32>
+    }
+  }
+  func.return
+}
+
+check.scenario @float_collective_values {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-4 to 4) : tensor<256xi32>
+    %output = check.generate.fill value(-559038737) : tensor<15x256xi32>
+    check.compare<@float_collectives, @float_collectives_oracle>(%input, %output) : (tensor<256xi32>, tensor<15x256xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<15x256xi32>
+    }
+  }
+  check.return
+}

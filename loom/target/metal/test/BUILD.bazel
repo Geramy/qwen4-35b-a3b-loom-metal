@@ -38,6 +38,13 @@ loom_test(
 )
 
 loom_test(
+    name = "float_collectives_tests",
+    srcs = ["float_collectives.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "bfloat_conversion_tests",
     srcs = ["bfloat_conversion.loom"],
     benchmark_smoke = False,

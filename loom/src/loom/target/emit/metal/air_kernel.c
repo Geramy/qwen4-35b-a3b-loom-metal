@@ -2792,9 +2792,74 @@ static iree_status_t loom_metal_air_emit_atomic_store(
 }
 
 // SIMD-group reduction or scan: air.simd_<op>[.s|.u].<T>.
+// Calls the float reduction or scan air.simd_|operation| on the packet operand.
+//
+// Apple's compiler moves these calls out of the branch that selects their
+// lanes: an f16 call always, an f32 call when the same one dominates it. Where
+// some lanes may be inactive, the call therefore takes f32 operands that depend
+// on the active lanes. No running lane sees an empty mask, so the select always
+// yields the operand.
+static iree_status_t loom_metal_air_call_simd_float(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    const char* operation, loom_metal_air_value_t* out_value) {
+  char name[64];
+  snprintf(name, sizeof(name), "air.simd_%s", operation);
+  const loom_metal_air_block_t block = packet->block;
+  loom_metal_air_value_t value = packet->operands[0];
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, value);
+  if (state->is_kernel && block == state->body_entry) {
+    return loom_metal_air_call_overloaded(state, block, name, &value, 1,
+                                          LOOM_METAL_AIR_ATTRS_CONVERGENT,
+                                          out_value);
+  }
+  loom_metal_air_type_t float_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+      state->air, LOOM_METAL_AIR_TYPE_FLOAT, &float_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_like(state, type, float_type, &float_type));
+  if (type != float_type) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, block,
+                                                   LOOM_METAL_AIR_CAST_FPEXT,
+                                                   value, float_type, &value));
+  }
+  loom_metal_air_value_t active = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i1_type, 1, &active));
+  loom_metal_air_value_t mask = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_call(state, block, "air.simd_ballot.i64", state->i64_type,
+                          &active, 1, LOOM_METAL_AIR_ATTRS_CONVERGENT, &mask));
+  loom_metal_air_value_t empty = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, 0, &empty));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      state->air, block, LOOM_METAL_AIR_ICMP_EQ, 0, mask, empty, &empty));
+  loom_metal_air_value_t zero = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_null(state->air, float_type, &zero));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(state->air, block, 0, empty,
+                                                   zero, value, &value));
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+      state, block, name, &value, 1, LOOM_METAL_AIR_ATTRS_CONVERGENT, &value));
+  if (type != float_type) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+        state->air, block, LOOM_METAL_AIR_CAST_FPTRUNC, value, type, &value));
+  }
+  *out_value = value;
+  return iree_ok_status();
+}
+
 static iree_status_t loom_metal_air_emit_simd(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     const char* operation, bool is_signed) {
+  if (loom_metal_air_type_is_floating(
+          state, loom_metal_air_value_type(state->air, packet->operands[0]))) {
+    loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_call_simd_float(state, packet, operation, &value));
+    return loom_metal_air_finish(state, packet, value);
+  }
   char base[64];
   snprintf(base, sizeof(base), "air.simd_%s", operation);
   return loom_metal_air_emit_signed_overloaded(
@@ -2806,22 +2871,18 @@ static iree_status_t loom_metal_air_emit_simd(
 static iree_status_t loom_metal_air_emit_simd_extremum(
     loom_metal_air_kernel_state_t* state,
     const loom_metal_air_packet_t* packet) {
-  char name[64];
   const bool is_maximum = packet->ref == METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_MAX;
-  const loom_metal_air_type_t type =
-      loom_metal_air_value_type(state->air, packet->operands[0]);
   const loom_metal_air_type_kind_t kind = loom_metal_air_type_kind(
-      state->air, loom_metal_air_scalar_of(state, type));
+      state->air,
+      loom_metal_air_scalar_of(
+          state, loom_metal_air_value_type(state->air, packet->operands[0])));
   if (kind != LOOM_METAL_AIR_TYPE_HALF && kind != LOOM_METAL_AIR_TYPE_FLOAT) {
     return loom_metal_air_emit_simd(state, packet, is_maximum ? "max" : "min",
                                     true);
   }
-  loom_metal_air_prefix(state, is_maximum ? "air.simd_max" : "air.simd_min",
-                        type, /*is_signed=*/true, name, sizeof(name));
   loom_metal_air_value_t extremum = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
-      state, packet->block, name, packet->operands, 1,
-      LOOM_METAL_AIR_ATTRS_CONVERGENT, &extremum));
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_simd_float(
+      state, packet, is_maximum ? "max" : "min", &extremum));
   loom_metal_air_value_t value = extremum;
   IREE_RETURN_IF_ERROR(
       loom_metal_air_quiet_nan_result(state, packet, extremum, &value));

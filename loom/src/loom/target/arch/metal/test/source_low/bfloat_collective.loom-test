@@ -1,0 +1,42 @@
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+// SIMD-group arithmetic has no bfloat overloads: a bf16 sum is one f32 sum,
+// rounded once.
+kernel.def target(@target) @bfloat_sum() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<32xbf16>
+  %out = buffer.view %output[%origin] : buffer -> view<32xbf16>
+  %value = view.load %in[%lane] : view<32xbf16> -> bf16
+  %sum = kernel.subgroup.reduce<addf> %value : bf16
+  view.store %sum, %out[%lane] : bf16, view<32xbf16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @bfloat_sum() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_index_in_simdgroup : reg<metal.value : index>
+  %17 = sext %lane
+  %18 = const 1 : reg<metal.value : offset>
+  %19 = shl %17, %18
+  %20 = ptr.offset.device %input, %19
+  %value = load.device %20 {alignment = 2} : reg<metal.value : bf16>
+  %22 = fpext %value : reg<metal.value : f32>
+  %23 = simd.sum %22 : reg<metal.value : f32>
+  %sum = fptrunc %23 : reg<metal.value : bf16>
+  %25 = sext %lane
+  %26 = const 1 : reg<metal.value : offset>
+  %27 = shl %25, %26
+  %28 = ptr.offset.device %output, %27
+  store.device %28, %sum {alignment = 2}
+  return
+}

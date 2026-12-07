@@ -2290,8 +2290,8 @@ _SUBGROUP_SIZE = 32
 _XOR_CLUSTER_WIDTHS = (2, 4, 8, 16)
 
 # MSL SIMD-group reductions and scans accept 8- to 32-bit integers, half and
-# float; long and bfloat have no simd_* overloads. Wider and bf16 reductions
-# stay in shared legalization, which builds them from lane exchanges.
+# float; long and bfloat have no simd_* overloads. Legalization computes bf16 in
+# float and builds wider reductions from lane exchanges.
 _SIMD_INTEGER_ELEMENTS = ("i8", "i16", "i32")
 _SIMD_FLOAT_ELEMENTS = ("f16", "f32")
 _SUBGROUP_REDUCTIONS = (
