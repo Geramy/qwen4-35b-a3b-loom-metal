@@ -30,10 +30,10 @@ Tokens per second, all streams together (per stream in brackets):
 
 | Streams | MTP off | MTP always on | Automatic (default) |
 |---|---|---|---|
-| 1 | 98.7 | **143.1** | 141.5 |
-| 2 | 141.8 (71) | **160.7 (80)** | 159.4 (80) |
-| 4 | 208.1 (52) | 216.6 (54) | **220.8 (55)** |
-| 8 | 285.2 (36) | 80.1 (10) | **304.0 (38)** |
+| 1 | 99.4 | **145.4** | 143.7 |
+| 2 | 159.8 (80) | **160.9 (80)** | 154.3 (77) |
+| 4 | 213.0 (53) | 200.5 (50) | **214.1 (54)** |
+| 8 | **292.8 (37)** | 77.9 (10) | 287.9 (36) |
 
 MTP (multi-token prediction) drafts several tokens and checks them in one step. It helps with a few streams and hurts
 with many, so the default uses it for 1 to 3 streams and turns it off from 4.
@@ -49,11 +49,10 @@ Tokens per second for one request with no cached prefix:
 
 | Prompt length (tokens) | MTP off | Automatic (default) |
 |---|---|---|
-| 450 | 3,550 | 3,050 |
-| 1,800 | 5,930 | 4,980 |
-| 3,600 | **6,520** | **5,520** |
-| 7,200 | 6,370 | 5,330 |
-| 14,000 | 5,800 | not measured |
+| 450 | 3,560 | 3,060 |
+| 1,800 | 5,990 | 5,070 |
+| 3,600 | **6,590** | **5,560** |
+| 7,200 | 6,380 | 5,350 |
 
 With MTP, the draft head reads the prompt too, which makes prefill slower.
 
@@ -103,12 +102,17 @@ The tables above use `vision-mtp-32k` and `vision-metal`.
 
 To measure your own machine, run `python3 metal/bench.py` while the server is up.
 
+## Requests don't affect each other
+
+At temperature 0, a request gets exactly the same reply whether it runs alone or beside others. Tested at 1 to 8 streams
+with MTP off and automatic, with short and long prompts, images, and the prompt cache on and off.
+
+To make this work, each prompt is read by itself: when 8 short prompts arrive at once, the last one waits about 1.1 seconds
+for its first token. It doesn't hold when forcing MTP on for more than 4 streams, which no preset does.
+
 ## Known issues
 
-- **A reply can depend on other requests.** The expert kernels add numbers in an order that depends on how many tokens
-  share a batch, so tiny rounding differences can change the text. Even identical requests sometimes get different
-  replies at temperature 0. A fix is being tested.
-- **Copying long text is not perfect.** Asked to repeat a passage exactly, the model got 387 of 400 right. Four replies
+- **Copying long text is not perfect.** Asked to repeat a passage exactly, the model got 385 of 400 right. Three replies
   were garbage.
 
 ## What is where

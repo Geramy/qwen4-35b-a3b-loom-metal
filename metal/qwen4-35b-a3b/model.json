@@ -193,10 +193,10 @@
         "program/kernel/vision_tops.loom",
         "program/kernel/qsa_score_tops.loom",
         "program/kernel/hc_up_stage.loom",
-        "program/kernel/hc_down_one_pf.loom",
+        "program/kernel/hc_down_one_pf_i16.loom",
         "program/kernel/qsa_attention_prefill_b256.loom",
-        "program/kernel/qwen4_moe_mg_down_sb7.loom",
-        "program/kernel/qwen4_moe_mg_gate_sb.loom",
+        "program/kernel/qwen4_moe_mg_down_ci.loom",
+        "program/kernel/qwen4_moe_mg_gate_ci.loom",
         "program/kernel/route_tops.loom",
         "program/kernel/q8_matrix_tensor_ops_acc.loom",
         "program/kernel/q8_matrix_tensor_ops_qx.loom",
@@ -395,10 +395,10 @@
         "program/kernel/vision_tops.loom",
         "program/kernel/qsa_score_tops.loom",
         "program/kernel/hc_up_stage.loom",
-        "program/kernel/hc_down_one_pf.loom",
+        "program/kernel/hc_down_one_pf_i16.loom",
         "program/kernel/qsa_attention_prefill_b256.loom",
-        "program/kernel/qwen4_moe_mg_down_sb7.loom",
-        "program/kernel/qwen4_moe_mg_gate_sb.loom",
+        "program/kernel/qwen4_moe_mg_down_ci.loom",
+        "program/kernel/qwen4_moe_mg_gate_ci.loom",
         "program/kernel/route_tops.loom",
         "program/kernel/q8_matrix_tensor_ops_acc.loom",
         "program/kernel/q8_matrix_tensor_ops_qx.loom",
@@ -607,10 +607,10 @@
         "program_wa/kernel/vision_tops.loom",
         "program_wa/kernel/qsa_score_tops.loom",
         "program_wa/kernel/hc_up_stage.loom",
-        "program_wa/kernel/hc_down_one_pf.loom",
+        "program_wa/kernel/hc_down_one_pf_i16.loom",
         "program_wa/kernel/qsa_attention_prefill_b256.loom",
-        "program_wa/kernel/qwen4_moe_mg_down_sb7.loom",
-        "program_wa/kernel/qwen4_moe_mg_gate_sb.loom",
+        "program_wa/kernel/qwen4_moe_mg_down_ci.loom",
+        "program_wa/kernel/qwen4_moe_mg_gate_ci.loom",
         "program_wa/kernel/route_tops.loom",
         "program_wa/kernel/q8_matrix_tensor_ops_acc.loom",
         "program_wa/kernel/q8_matrix_tensor_ops_qx.loom",
@@ -802,7 +802,8 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3
+        "draft_stream_limit": 3,
+        "prompt_batch_limit": 1
       },
       "request": {
         "messages": [
@@ -839,7 +840,8 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3
+        "draft_stream_limit": 3,
+        "prompt_batch_limit": 1
       },
       "request": {
         "messages": [
@@ -876,7 +878,8 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3
+        "draft_stream_limit": 3,
+        "prompt_batch_limit": 1
       },
       "request": {
         "messages": [
@@ -913,7 +916,8 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3
+        "draft_stream_limit": 3,
+        "prompt_batch_limit": 1
       },
       "request": {
         "messages": [
@@ -950,7 +954,8 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 16384,
-        "draft_stream_limit": 3
+        "draft_stream_limit": 3,
+        "prompt_batch_limit": 1
       },
       "request": {
         "messages": [
@@ -986,7 +991,8 @@
         "draft_depth": 0,
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
-        "max_tokens": 8192
+        "max_tokens": 8192,
+        "prompt_batch_limit": 1
       }
     },
     "vision-metal-workaround": {
@@ -1007,7 +1013,8 @@
         "draft_depth": 0,
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
-        "max_tokens": 8192
+        "max_tokens": 8192,
+        "prompt_batch_limit": 1
       }
     }
   }

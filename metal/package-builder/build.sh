@@ -16,4 +16,5 @@ exec python3 make_pkg_metal.py "$SOURCE" "$OUT" \
   --metal-gemm-pf2 --metal-hc-up-pf2 --metal-qsa-pf2 --metal-shared-pf2 --metal-hc-up-kloop --mtp-3-streams \
   --metal-hc-down-one-pf --metal-moe-mg-gate-sb --metal-gdn-slab --metal-gemm-grp --metal-hc-up-stage-reg \
   --metal-moe-mg-down-sb7 --metal-mtp-warm-dp3 --metal-draft-route --metal-head-up-bfly --metal-hc-up-live \
-  --metal-vision-tops --metal-qsa-score-tops
+  --metal-vision-tops --metal-qsa-score-tops --metal-moe-mg-m16 --metal-moe-mg-inv --metal-hc-down-i16 \
+  --isolate-requests

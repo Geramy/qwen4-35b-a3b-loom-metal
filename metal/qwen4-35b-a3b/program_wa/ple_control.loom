@@ -65,7 +65,17 @@ template.def<@qwen38.epoch.target> @flash_next_ple_dispatch(%control_state: buff
   %single_recorded = scalar.cmpi ne, %single_target, %c0_i32_prefix : i32
   %single_selected = scalar.cmpi eq, %target_stage, %single_target : i32
   %one_row = scalar.andi %single_recorded, %single_selected : i1
-  %base_prefix = scf.select %one_row, %single_prefix, %layout_prefix : i32
+  %row_prefix = scf.select %one_row, %single_prefix, %layout_prefix : i32
+  // Provider bytes 96 and 116: the 2..16-row suffix and its prefix.
+  %plain_offset = index.constant 96 : offset
+  %plain_origin = index.add %provider_origin, %plain_offset : offset
+  %plain_words = buffer.view %control_state[%plain_origin] : buffer -> view<7xi32>
+  %plain_target = view.load %plain_words[0] : view<7xi32> -> i32
+  %plain_prefix = view.load %plain_words[5] : view<7xi32> -> i32
+  %plain_recorded = scalar.cmpi ne, %plain_prefix, %c0_i32_prefix : i32
+  %plain_selected = scalar.cmpi eq, %target_stage, %plain_target : i32
+  %use_plain_prefix = scalar.andi %plain_recorded, %plain_selected : i1
+  %base_prefix = scf.select %use_plain_prefix, %plain_prefix, %row_prefix : i32
   // Provider bytes 88..95 hold the optional lone-prompt wide_target & wide_prefix.
   %wide_offset = index.constant 88 : offset
   %wide_origin = index.add %provider_origin, %wide_offset : offset

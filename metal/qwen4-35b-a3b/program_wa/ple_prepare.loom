@@ -87,6 +87,21 @@ func.def @flash_next_ple_prepare(%tokens: i64, %spans: i64, %context: i64, %pool
   view.store %request_ordinal, %provider[5] : i32, view<8xi32>
   view.store %c0_i32, %provider[6] : i32, view<8xi32>
   view.store %single_prefix, %provider[7] : i32, view<8xi32>
+  // The 2..16-row suffix pairs with a layer-zero prefix of the same kernels.
+  scf.if %direct {
+    %pp_roots = scalar.constant 1 : i32
+    %pp_limit = scalar.constant 16 : i64
+    %pp_spans = scalar.minui %spans, %pp_limit : i64
+    %pp_root = buffer.constant utf8("flash_next_ple_prefix") : buffer
+    %pp_stage = func.call @declare_stage(%pp_root, %tokens, %pp_spans, %context, %pool, %model_source, %c0_i32, %c0_i32, %pp_roots, %c0_i64, %packet_capacity, %c0_i64) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+    %pp_key = buffer.constant utf8("flash_next.dot_packet") : buffer
+    %pp_dot = scalar.constant 3 : i64
+    func.call @config_i64(%pp_stage, %pp_key, %pp_dot) : (i32, buffer, i64)
+    %pp_offset = index.constant 116 : offset
+    %pp_origin = index.add %provider_origin, %pp_offset : offset
+    %pp_words = buffer.view %state[%pp_origin] : buffer -> view<1xi32>
+    view.store %pp_stage, %pp_words[0] : i32, view<1xi32>
+  }
   // Lone-prompt wide layer-0 prefix (spans=1, wide_stage=1) stored at provider byte 92.
   scf.if %wide_enabled {
     %c1_i32 = scalar.constant 1 : i32
