@@ -2,6 +2,7 @@
 kernels at one to four rows to the row kernels the package already links
 (make_pkg_metal.py, opt-in, not device-validated yet). No new kernels.
 
+--metal-mtp-propose-dp3 records the draft stage of 2 to 4 streams with dot_packet 3
 --metal-mtp-warm-dp3   records the four-row MTP warm stage with dot_packet 3
                        instead of 1 (prepare.loom), so its hyper-connection,
                        indexer and K/V projections take the launch sites of
@@ -20,7 +21,7 @@ last_layer.loom's route), where it selects the router the MTP verify stage
 already uses. --metal-head-up-bfly feeds the target logits in both modes.
 """
 
-FLAGS = ("--metal-mtp-warm-dp3", "--metal-draft-route", "--metal-head-up-bfly")
+FLAGS = ("--metal-mtp-warm-dp3", "--metal-mtp-propose-dp3", "--metal-draft-route", "--metal-head-up-bfly")
 
 WARM = "        func.call @config_i64(%wl4_stage, %sv_key, %c1_i64) : (i32, buffer, i64)\n"
 
@@ -44,10 +45,15 @@ UP_NEW = """  %dp_hm = config.get @flash_next.dot_packet : index
 """ + "  " + UP + "  }\n"
 
 
+PROPOSE = "func.call @config_i64(%pl4_s, %sv_key, %c1_i64)"
+
+
 def decode_port_variant(flags):
     edits = {}
     if "--metal-mtp-warm-dp3" in flags:
         edits["prepare.loom"] = [(WARM, WARM.replace("%c1_i64", "%c3_dot"), 1)]
+    if "--metal-mtp-propose-dp3" in flags:
+        edits.setdefault("prepare.loom", []).append((PROPOSE, PROPOSE.replace("%c1_i64", "%c3_dot"), 1))
     if "--metal-draft-route" in flags:
         edits["dispatch/routing.loom"] = [(ROUTE, "kernel.launch @route_project_single[", 1)]
     if "--metal-head-up-bfly" in flags:

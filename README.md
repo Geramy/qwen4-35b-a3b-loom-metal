@@ -14,7 +14,7 @@ here. We plan to send the Metal backend upstream later.
 
 ## Performance
 
-Measured on December 6, 2026 on a MacBook Pro with an M5 Max (40 GPU cores, 128 GB), macOS 26.6.
+Measured on December 7, 2026 on a MacBook Pro with an M5 Max (40 GPU cores, 128 GB), macOS 26.6.
 
 | | |
 |---|---|
@@ -29,18 +29,18 @@ Tokens per second, all streams together (per stream in brackets):
 
 | Streams | MTP off | MTP always on | Automatic (default) |
 |---|---|---|---|
-| 1 | 99.7 | **145.9** | 144.5 |
-| 2 | 163.5 (82) | **164.4 (82)** | **164.4 (82)** |
-| 4 | **244.3 (61)** | 220.3 (55) | 240.3 (60) |
-| 8 | **339.5 (42)** | 86.7 (11) | 298.3 (37) |
+| 1 | 100.0 | 145.9 | **146.5** |
+| 2 | 163.6 (82) | **205.7 (103)** | **205.7 (103)** |
+| 4 | 244.1 (61) | 247.3 (62) | **249.2 (62)** |
+| 8 | **338.1 (42)** | 331.1 (41) | 321.2 (40) |
 
-MTP (multi-token prediction) drafts several tokens and checks them in one step. It helps with a few streams and hurts
-with many, so the default uses it for 1 to 3 streams and turns it off from 4.
+MTP (multi-token prediction) drafts several tokens and checks them in one step. It helps most with a few streams, so
+the default uses it for 1 to 5 streams and turns it off from 6.
 
 Each request writes about 400 tokens of ordinary text at temperature 0. Figures are the average of two benchmark runs,
 taken in turn with a minute of rest before each; a single run repeats each stream count three times. At 1 stream they
 are the median over eight prompts, and speed with MTP depends on how predictable the text is. "MTP off" uses a 64k
-context and the other two columns 32k, so at 4 and 8 streams "Automatic" and "MTP off" are not the same setup.
+context and the other two columns 32k, so at 8 streams "Automatic" and "MTP off" are not the same setup.
 
 ### Prefill
 
@@ -48,10 +48,10 @@ Tokens per second for one request with no cached prefix:
 
 | Prompt length (tokens) | MTP off | Automatic (default) |
 |---|---|---|
-| 450 | 3,850 | 3,760 |
-| 1,800 | 6,220 | 6,020 |
-| 3,600 | **6,800** | **6,570** |
-| 7,200 | 6,640 | 6,420 |
+| 450 | 3,840 | 3,760 |
+| 1,800 | 6,210 | 6,020 |
+| 3,600 | **6,800** | **6,580** |
+| 7,200 | 6,670 | 6,310 |
 
 With MTP, the draft head reads the prompt too, which makes prefill slightly slower.
 
@@ -61,7 +61,7 @@ Short prompts, time to the first token:
 |---|---|---|
 | 28 | 47 ms | 48 ms |
 | 64 | 61 ms | 62 ms |
-| 122 | 71 ms | 73 ms |
+| 122 | 72 ms | 73 ms |
 
 ### Images
 
@@ -115,7 +115,7 @@ At temperature 0, a request gets exactly the same reply whether it runs alone or
 with MTP off and automatic, with short and long prompts, images, and the prompt cache on and off.
 
 To make this work, each prompt is read by itself: when 8 short prompts arrive at once, the last one waits about 0.4 seconds
-for its first token. It doesn't hold when forcing MTP on for more than 4 streams, which no preset does.
+for its first token. It doesn't hold when forcing MTP on for more than 8 streams, which no preset does.
 
 ## What is where
 

@@ -805,7 +805,7 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3,
+        "draft_stream_limit": 5,
         "prompt_batch_limit": 1
       },
       "request": {
@@ -843,7 +843,7 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3,
+        "draft_stream_limit": 5,
         "prompt_batch_limit": 1
       },
       "request": {
@@ -881,7 +881,7 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3,
+        "draft_stream_limit": 5,
         "prompt_batch_limit": 1
       },
       "request": {
@@ -919,7 +919,7 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 65536,
-        "draft_stream_limit": 3,
+        "draft_stream_limit": 5,
         "prompt_batch_limit": 1
       },
       "request": {
@@ -957,7 +957,7 @@
         "continuation_epochs": 1,
         "checkpoint_capacity": 4,
         "max_tokens": 16384,
-        "draft_stream_limit": 3,
+        "draft_stream_limit": 5,
         "prompt_batch_limit": 1
       },
       "request": {
