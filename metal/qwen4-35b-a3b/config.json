@@ -1,0 +1,5 @@
+{
+  "library": "hrx-loom",
+  "format": "loom-package",
+  "note": "Marker so the Hugging Face Hub counts downloads; Loom does not read it."
+}

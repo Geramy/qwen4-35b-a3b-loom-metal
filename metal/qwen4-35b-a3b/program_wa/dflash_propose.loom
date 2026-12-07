@@ -1,0 +1,278 @@
+// DFlash2 block-diffusion proposal stage for Qwen3.8-Flash-Next
+// (incoai/Qwen3.8-Flash-Next-DFlash2, Apache-2.0).
+//
+// Runs 1 prompt-lookup pass first (verbatim >2k copy hits finish at zero neural cost!),
+// then executes the 5-layer DFlash2 backbone at full trained block_size=8 ([anchor, 248077 x 7]),
+// per-KV-head cooperative-LDS split-K SWA-2048 ring attention, batched 7-row draft lm_head,
+// top-16 bilinear selector with coupled Philox4x32 Gumbel-Max + EVICT gsurv10 verify width,
+// and target packet prefix compaction.
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.epoch_capacity : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.context_capacity : %value: index where [range(%value, 64, 262144), multiple_of(%value, 64)]
+
+func.decl readonly @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @qwen38_proposal_origin_bytes(%capacity: index) -> (offset)
+
+func.decl pure @flash_next_draft_mode_origin(%capacity: index) -> (offset)
+
+kernel.decl @qwen38_mtp_proposal_prepare() launch(%mixed_inputs: index, %target_capacity: index, %draft_capacity: index, %epoch: buffer, %target_tokens: buffer, %draft: buffer, %origins: buffer, %draft_tokens: buffer)
+
+kernel.decl @flash_next_lookup_parameters(%round_owners: index) launch(%round_value: index, %epoch: buffer, %draft: buffer, %origins: buffer, %target_tokens: buffer, %parameters: buffer)
+
+kernel.decl @flash_next_lookup_query(%round_owners: index) launch(%maps: buffer, %history: buffer, %parameters: buffer, %query: buffer)
+
+kernel.decl @flash_next_lookup_scan(%round_owners: index) launch(%maps: buffer, %history: buffer, %parameters: buffer, %query: buffer, %matches: buffer, %summaries: buffer)
+
+kernel.decl @flash_next_lookup_select(%round_owners: index) launch(%maps: buffer, %history: buffer, %parameters: buffer, %query: buffer, %matches: buffer, %summaries: buffer, %output: buffer)
+
+kernel.decl @flash_next_lookup_publish(%round: index) launch(%round_value: index, %epoch: buffer, %rows: buffer, %cache: buffer, %parameters: buffer, %selected: buffer, %draft: buffer, %origins: buffer, %ids: buffer, %plan: buffer, %target_tokens: buffer, %moves: buffer, %count_buffer: buffer)
+
+kernel.decl @dflash_prepare_blocks() launch(%draft: buffer, %draft_ids: buffer, %block_epoch: buffer, %block_ids: buffer, %block_info: buffer, %span_meta: buffer)
+
+kernel.decl @dflash_embed_q8(%max_rows: index) launch(%capacity: index, %epoch: buffer, %ids: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @dflash_rmsnorm_f32(%max_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @dflash_conv(%max_rows: index) launch(%capacity: index, %branch: index, %add_residual: i1, %epoch: buffer, %input: buffer, %dyn: buffer, %base: buffer, %output: buffer)
+
+kernel.decl @dflash_swiglu(%max_rows: index) launch(%capacity: index, %epoch: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+kernel.decl @dflash_swiglu_q8(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
+
+kernel.decl @dflash_qk_prep(%max_rows: index, %heads_grid: index) launch(%capacity: index, %heads: index, %epoch: buffer, %info: buffer, %in: buffer, %norm: buffer, %out: buffer)
+
+kernel.decl @dflash_attn_lds_split(%live_spans: index) launch(%layer: index, %block_epoch: buffer, %span_meta: buffer, %q: buffer, %bk: buffer, %bv: buffer, %carry: buffer, %pacc: buffer, %pml: buffer)
+
+kernel.decl @dflash_attn_lds_combine(%live_tokens: index) launch(%block_epoch: buffer, %pacc: buffer, %pml: buffer, %out: buffer)
+
+kernel.decl @dflash_extract_masked(%max_spans: index) launch(%block_epoch: buffer, %normed: buffer, %masked_epoch: buffer, %masked: buffer)
+
+kernel.decl @dflash_head_plan() launch(%block_epoch: buffer, %span_meta: buffer, %carry: buffer, %plan: buffer)
+
+kernel.decl @dflash_lm_head_common_wmma(%live_spans: index) launch(%block_epoch: buffer, %masked: buffer, %weight: buffer, %logits: buffer)
+
+kernel.decl @dflash_lm_head(%live_spans: index) launch(%block_epoch: buffer, %span_meta: buffer, %plan: buffer, %carry: buffer, %masked: buffer, %weight: buffer, %logits: buffer)
+
+kernel.decl @dflash_topk16(%live_spans: index) launch(%epoch: buffer, %origins: buffer, %block_epoch: buffer, %span_meta: buffer, %plan: buffer, %carry: buffer, %logits: buffer, %top_ids: buffer, %top_scores: buffer)
+
+kernel.decl @dflash_chain_publish(%live_spans: index) launch(%epoch: buffer, %origins: buffer, %block_epoch: buffer, %span_meta: buffer, %top_ids: buffer, %top_scores: buffer, %sel_hidden: buffer, %pred: buffer, %succ: buffer, %target_tokens: buffer, %results: buffer)
+
+kernel.decl @dflash_compact_target() launch(%epoch: buffer, %target_tokens: buffer)
+
+command.decl @dflash_project_q8(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_ctx: buffer, %embedding_parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %target_tokens: buffer, %rows: buffer, %cache: buffer, %carry: buffer, %results: buffer) {
+  %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
+  %max_spans = config.get @flash_next.token_count : index
+  %target_capacity = config.get @flash_next.epoch_capacity : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c5 = index.constant 5 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %max_blocks = index.mul %max_spans, %c8 : index
+  %max_masked = index.mul %max_spans, %c7 : index
+  // 1. Prepare proposing spans + 1-pass prompt lookup (verbatim >2k recall copy)
+  %header_bytes = index.constant 12 : offset
+  %desc_stride = index.constant 24 : offset
+  %desc_bytes = index.scale %max_spans, %desc_stride : index, offset -> offset
+  %control_bytes = index.add %header_bytes, %desc_bytes : offset
+  %word_stride = index.constant 4 : offset
+  %span_word_bytes = index.scale %max_spans, %word_stride : index, offset -> offset
+  %origin_bytes = func.call pure @qwen38_proposal_origin_bytes(%max_spans) : (index) -> (offset)
+  %mode_origin = func.call pure @flash_next_draft_mode_origin(%max_spans) : (index) -> (offset)
+  %lookup_plan_bytes = index.add %mode_origin, %span_word_bytes : offset
+  %draft = buffer.alloca<global> align(16) %control_bytes : buffer
+  %origins = buffer.alloca<global> align(16) %origin_bytes : buffer
+  %ids = buffer.alloca<global> align(16) %span_word_bytes : buffer
+  %lookup_plan = buffer.alloca<global> align(16) %lookup_plan_bytes : buffer
+  %lookup_gate = buffer.alloca<global> align(16) %word_stride : buffer
+  %lookup_moves = buffer.alloca<global> align(16) %span_word_bytes : buffer
+  %lp_stride = index.constant 64 : offset
+  %lq_stride = index.constant 260 : offset
+  %ls_stride = index.constant 8 : offset
+  %lp_bytes = index.scale %max_spans, %lp_stride : index, offset -> offset
+  %lq_bytes = index.scale %max_spans, %lq_stride : index, offset -> offset
+  %ls_bytes = index.scale %max_spans, %ls_stride : index, offset -> offset
+  %lookup_context = config.get @flash_next.context_capacity : index
+  %lookup_block = index.constant 1024 : index
+  %lookup_tail = index.constant 1023 : index
+  %lookup_rounded = index.add %lookup_context, %lookup_tail : index
+  %lookup_groups = index.div %lookup_rounded, %lookup_block : index
+  %lg_words = index.constant 128 : offset
+  %ls_word = index.constant 4 : offset
+  %lb_stride = index.scale %lookup_groups, %lg_words : index, offset -> offset
+  %lsum_stride = index.scale %lookup_groups, %ls_word : index, offset -> offset
+  %lb_bytes = index.scale %max_spans, %lb_stride : index, offset -> offset
+  %lsum_bytes = index.scale %max_spans, %lsum_stride : index, offset -> offset
+  %lookup_params = buffer.alloca<global> align(16) %lp_bytes : buffer
+  %lookup_query = buffer.alloca<global> align(16) %lq_bytes : buffer
+  %lookup_bits = buffer.alloca<global> align(16) %lb_bytes : buffer
+  %lookup_summaries = buffer.alloca<global> align(16) %lsum_bytes : buffer
+  %lookup_selected = buffer.alloca<global> align(16) %ls_bytes : buffer
+  kernel.launch @qwen38_mtp_proposal_prepare(%mixed_inputs, %target_capacity, %max_spans, %epoch, %target_tokens, %draft, %origins, %ids) : (index, index, index, buffer, buffer, buffer, buffer, buffer)
+  %init_owners = func.call readonly @flash_next_span_count(%draft) : (buffer) -> (index)
+  kernel.launch @flash_next_lookup_parameters[%init_owners](%c0, %epoch, %draft, %origins, %target_tokens, %lookup_params) : [index](index, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_lookup_query[%init_owners](%rows, %cache, %lookup_params, %lookup_query) : [index](buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_lookup_scan[%init_owners](%rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_lookup_select[%init_owners](%rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries, %lookup_selected) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_lookup_publish[%c0](%c0, %epoch, %rows, %cache, %lookup_params, %lookup_selected, %draft, %origins, %ids, %lookup_plan, %target_tokens, %lookup_moves, %lookup_gate) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  // One GPU readback of remaining neural spans after prompt lookup
+  %zero_off = index.constant 0 : offset
+  %gate_v = buffer.view %lookup_gate[%zero_off] : buffer -> view<1xi32>
+  %live_spans_i32 = view.load %gate_v[0] : view<1xi32> -> i32
+  %live_spans_v = index.cast %live_spans_i32 : i32 to index
+  %live_spans = index.assume %live_spans_v [range(%live_spans_v, 0, %max_spans)] : index
+  %live_blocks = index.mul %live_spans, %c8 : index
+  %live_masked = index.mul %live_spans, %c7 : index
+  // 2. Pack fixed block_size=8 inputs [anchor, 248077 x 7] & embed via target's token_embd.weight
+  %block_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
+  %block_id_bytes = index.scale %max_blocks, %word_stride : index, offset -> offset
+  %info_stride = index.constant 16 : offset
+  %block_info_bytes = index.scale %max_blocks, %info_stride : index, offset -> offset
+  %span_meta_bytes = index.scale %max_spans, %info_stride : index, offset -> offset
+  %block_ids = buffer.alloca<global> align(16) %block_id_bytes : buffer
+  %block_info = buffer.alloca<global> align(16) %block_info_bytes : buffer
+  %span_meta = buffer.alloca<global> align(16) %span_meta_bytes : buffer
+  kernel.launch @dflash_prepare_blocks(%draft, %ids, %block_epoch, %block_ids, %block_info, %span_meta) : (buffer, buffer, buffer, buffer, buffer, buffer)
+  // Backbone transient scratch
+  %x_f32_stride = index.constant 10240 : offset
+  %h_bf_stride = index.constant 5120 : offset
+  %conv_dyn_stride = index.constant 1280 : offset
+  %q_bf_stride = index.constant 8192 : offset
+  %q_f32_stride = index.constant 16384 : offset
+  %kv_bf_stride = index.constant 2048 : offset
+  %k_f32_stride = index.constant 4096 : offset
+  %ffn_bf_stride = index.constant 15360 : offset
+  %pacc_stride = index.constant 262144 : offset
+  %pml_stride = index.constant 4096 : offset
+  %x_f32_bytes = index.scale %max_blocks, %x_f32_stride : index, offset -> offset
+  %h_bf_bytes = index.scale %max_blocks, %h_bf_stride : index, offset -> offset
+  %conv_dyn_bytes = index.scale %max_blocks, %conv_dyn_stride : index, offset -> offset
+  %q_bf_bytes = index.scale %max_blocks, %q_bf_stride : index, offset -> offset
+  %q_f32_bytes = index.scale %max_blocks, %q_f32_stride : index, offset -> offset
+  %kv_bf_bytes = index.scale %max_blocks, %kv_bf_stride : index, offset -> offset
+  %k_f32_bytes = index.scale %max_blocks, %k_f32_stride : index, offset -> offset
+  %ffn_bf_bytes = index.scale %max_blocks, %ffn_bf_stride : index, offset -> offset
+  %pacc_bytes = index.scale %max_blocks, %pacc_stride : index, offset -> offset
+  %pml_bytes = index.scale %max_blocks, %pml_stride : index, offset -> offset
+  %x_res = buffer.alloca<global> align(256) %x_f32_bytes : buffer
+  %h_norm = buffer.alloca<global> align(256) %h_bf_bytes : buffer
+  %h_conv = buffer.alloca<global> align(256) %h_bf_bytes : buffer
+  %conv_dyn = buffer.alloca<global> align(256) %conv_dyn_bytes : buffer
+  %q_bf = buffer.alloca<global> align(256) %q_bf_bytes : buffer
+  %k_bf = buffer.alloca<global> align(256) %kv_bf_bytes : buffer
+  %v_bf = buffer.alloca<global> align(256) %kv_bf_bytes : buffer
+  %q_f32 = buffer.alloca<global> align(256) %q_f32_bytes : buffer
+  %k_f32 = buffer.alloca<global> align(256) %k_f32_bytes : buffer
+  %attn_out = buffer.alloca<global> align(256) %q_bf_bytes : buffer
+  %o_proj = buffer.alloca<global> align(256) %h_bf_bytes : buffer
+  %ffn_gate = buffer.alloca<global> align(256) %ffn_bf_bytes : buffer
+  %ffn_up = buffer.alloca<global> align(256) %ffn_bf_bytes : buffer
+  %ffn_mid = buffer.alloca<global> align(256) %ffn_bf_bytes : buffer
+  %pacc = buffer.alloca<global> align(256) %pacc_bytes : buffer
+  %pml = buffer.alloca<global> align(256) %pml_bytes : buffer
+  %w_embd = command.parameter %embedding_parameters, "token_embd.weight" : view<675430400xi8>
+  kernel.launch @dflash_embed_q8[%live_blocks](%max_blocks, %block_epoch, %block_ids, %w_embd, %x_res) : [index](index, buffer, buffer, view<675430400xi8>, buffer)
+  // 3. 5-layer DFlash2 backbone (dynamic conv + cooperative-LDS SWA-2048 ring attention + SwiGLU FFN)
+  %d_hid = index.constant 2560 : index
+  %d_conv = index.constant 640 : index
+  %d_q = index.constant 4096 : index
+  %d_kv = index.constant 1024 : index
+  %d_ffn = index.constant 7680 : index
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  scf.for %layer = [%c0 to %c5 step %c1] unroll {
+    %w_an = command.parameter %parameters, "blk.{}.attn_norm.weight"[%layer] : view<2560xf32>
+    %w_acp = command.parameter %parameters, "blk.{}.attn_conv_proj.weight"[%layer] : view<640x80x34xi8>
+    %w_acb = command.parameter %parameters, "blk.{}.attn_conv_base"[%layer] : view<2x2x2560xf32>
+    %w_q = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<4096x80x34xi8>
+    %w_k = command.parameter %w_ctx, "blk.{}.attn_k.weight"[%layer] : view<1024x80x34xi8>
+    %w_v = command.parameter %w_ctx, "blk.{}.attn_v.weight"[%layer] : view<1024x80x34xi8>
+    %w_kn = command.parameter %w_ctx, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %w_qn = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
+    %w_o = command.parameter %parameters, "blk.{}.attn_output.weight"[%layer] : view<2560x128x34xi8>
+    %w_fn = command.parameter %parameters, "blk.{}.ffn_norm.weight"[%layer] : view<2560xf32>
+    %w_fcp = command.parameter %parameters, "blk.{}.ffn_conv_proj.weight"[%layer] : view<640x80x34xi8>
+    %w_fcb = command.parameter %parameters, "blk.{}.ffn_conv_base"[%layer] : view<2x2x2560xf32>
+    %w_fg = command.parameter %parameters, "blk.{}.ffn_gate.weight"[%layer] : view<7680x80x34xi8>
+    %w_fu = command.parameter %parameters, "blk.{}.ffn_up.weight"[%layer] : view<7680x80x34xi8>
+    %w_fd = command.parameter %parameters, "blk.{}.ffn_down.weight"[%layer] : view<2560x240x34xi8>
+    // Attention sublayer (disjoint Q/K/V and Q/K prep run concurrently)
+    kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_an, %h_norm) : [index](index, buffer, buffer, view<2560xf32>, buffer)
+    command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_acp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<640x80x34xi8>, buffer)
+    kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_acb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2560xf32>, buffer)
+    command.concurrent {
+      command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_q](%block_epoch, %h_conv, %w_q, %q_bf) : [index, index, index, index](buffer, buffer, view<4096x80x34xi8>, buffer)
+      command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_kv](%block_epoch, %h_conv, %w_k, %k_bf) : [index, index, index, index](buffer, buffer, view<1024x80x34xi8>, buffer)
+      command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_kv](%block_epoch, %h_conv, %w_v, %v_bf) : [index, index, index, index](buffer, buffer, view<1024x80x34xi8>, buffer)
+    }
+    command.concurrent {
+      kernel.launch @dflash_qk_prep[%live_blocks, %c32](%max_blocks, %c32, %block_epoch, %block_info, %q_bf, %w_qn, %q_f32) : [index, index](index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @dflash_qk_prep[%live_blocks, %c8](%max_blocks, %c8, %block_epoch, %block_info, %k_bf, %w_kn, %k_f32) : [index, index](index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+    }
+    kernel.launch @dflash_attn_lds_split[%live_spans](%layer, %block_epoch, %span_meta, %q_f32, %k_f32, %v_bf, %carry, %pacc, %pml) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_attn_lds_combine[%live_blocks](%block_epoch, %pacc, %pml, %attn_out) : [index](buffer, buffer, buffer, buffer)
+    command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_q, %d_hid](%block_epoch, %attn_out, %w_o, %o_proj) : [index, index, index, index](buffer, buffer, view<2560x128x34xi8>, buffer)
+    kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_acb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2560xf32>, buffer)
+    // FFN sublayer: fused Q8_0 gate+up+SwiGLU for <16 rows (M=8 single-stream decode);
+    // concurrent WMMA gate+up + SwiGLU for >=16 rows (multi-stream cohorts).
+    kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_fn, %h_norm) : [index](index, buffer, buffer, view<2560xf32>, buffer)
+    command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_fcp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<640x80x34xi8>, buffer)
+    kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_fcb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2560xf32>, buffer)
+    %c16_ffn = index.constant 16 : index
+    %use_mat_ffn = index.cmp uge, %live_blocks, %c16_ffn : index
+    %fused_ffn_rows = scf.select %use_mat_ffn, %c0, %live_blocks : index
+    %mat_ffn_rows = scf.select %use_mat_ffn, %live_blocks, %c0 : index
+    kernel.launch @dflash_swiglu_q8[%fused_ffn_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<7680x80x34xi8>, view<7680x80x34xi8>, buffer)
+    command.concurrent {
+      command.launch @dflash_project_q8[%mat_ffn_rows, %max_blocks, %d_hid, %d_ffn](%block_epoch, %h_conv, %w_fg, %ffn_gate) : [index, index, index, index](buffer, buffer, view<7680x80x34xi8>, buffer)
+      command.launch @dflash_project_q8[%mat_ffn_rows, %max_blocks, %d_hid, %d_ffn](%block_epoch, %h_conv, %w_fu, %ffn_up) : [index, index, index, index](buffer, buffer, view<7680x80x34xi8>, buffer)
+    }
+    kernel.launch @dflash_swiglu[%mat_ffn_rows](%max_blocks, %block_epoch, %ffn_gate, %ffn_up, %ffn_mid) : [index](index, buffer, buffer, buffer, buffer)
+    command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_ffn, %d_hid](%block_epoch, %ffn_mid, %w_fd, %o_proj) : [index, index, index, index](buffer, buffer, view<2560x240x34xi8>, buffer)
+    kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_fcb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2560xf32>, buffer)
+  }
+  // 4. Final output_norm + extract masked positions 1..7 + selector_hidden + batched lm_head + top-16 + coupled chain
+  %w_out_norm = command.parameter %parameters, "output_norm.weight" : view<2560xf32>
+  %w_sel_h = command.parameter %parameters, "selector_hidden.weight" : view<256x80x34xi8>
+  %w_sel_pred = command.parameter %parameters, "selector_predecessor.weight" : view<248320x8x34xi8>
+  %w_sel_succ = command.parameter %parameters, "selector_successor.weight" : view<248320x8x34xi8>
+  %w_lm_head = command.parameter %vocabulary_parameters, "output.weight" : view<675430400xi8>
+  kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_out_norm, %h_norm) : [index](index, buffer, buffer, view<2560xf32>, buffer)
+  %masked_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
+  %masked_bytes = index.scale %max_masked, %h_bf_stride : index, offset -> offset
+  %sel_h_stride = index.constant 512 : offset
+  %sel_h_bytes = index.scale %max_masked, %sel_h_stride : index, offset -> offset
+  %d_sel = index.constant 256 : index
+  %masked = buffer.alloca<global> align(256) %masked_bytes : buffer
+  %sel_h = buffer.alloca<global> align(256) %sel_h_bytes : buffer
+  kernel.launch @dflash_extract_masked[%live_spans](%block_epoch, %h_norm, %masked_epoch, %masked) : [index](buffer, buffer, buffer, buffer)
+  command.launch @dflash_project_q8[%live_masked, %max_masked, %d_hid, %d_sel](%masked_epoch, %masked, %w_sel_h, %sel_h) : [index, index, index, index](buffer, buffer, view<256x80x34xi8>, buffer)
+  %head_plan_stride = index.constant 8 : offset
+  %head_plan_bytes = index.scale %max_spans, %head_plan_stride : index, offset -> offset
+  %logit_row_bytes = index.constant 496384 : offset
+  %logits_bytes = index.scale %max_masked, %logit_row_bytes : index, offset -> offset
+  %top_stride = index.constant 64 : offset
+  %top_bytes = index.scale %max_masked, %top_stride : index, offset -> offset
+  %head_plan = buffer.alloca<global> align(16) %head_plan_bytes : buffer
+  %logits = buffer.alloca<global> align(256) %logits_bytes : buffer
+  %top_ids = buffer.alloca<global> align(16) %top_bytes : buffer
+  %top_scores = buffer.alloca<global> align(16) %top_bytes : buffer
+  kernel.launch @dflash_head_plan(%block_epoch, %span_meta, %carry, %head_plan) : (buffer, buffer, buffer, buffer)
+  command.concurrent {
+    kernel.launch @dflash_lm_head_common_wmma[%live_spans](%block_epoch, %masked, %w_lm_head, %logits) : [index](buffer, buffer, view<675430400xi8>, buffer)
+    kernel.launch @dflash_lm_head[%live_spans](%block_epoch, %span_meta, %head_plan, %carry, %masked, %w_lm_head, %logits) : [index](buffer, buffer, buffer, buffer, buffer, view<675430400xi8>, buffer)
+  }
+  kernel.launch @dflash_topk16[%live_spans](%epoch, %origins, %block_epoch, %span_meta, %head_plan, %carry, %logits, %top_ids, %top_scores) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @dflash_chain_publish[%live_spans](%epoch, %origins, %block_epoch, %span_meta, %top_ids, %top_scores, %sel_h, %w_sel_pred, %w_sel_succ, %target_tokens, %results) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<248320x8x34xi8>, view<248320x8x34xi8>, buffer, buffer)
+  kernel.launch @dflash_compact_target(%epoch, %target_tokens) : (buffer, buffer)
+  command.return
+}

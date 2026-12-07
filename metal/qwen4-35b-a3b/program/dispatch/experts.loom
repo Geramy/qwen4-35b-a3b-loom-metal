@@ -1,0 +1,401 @@
+// Flash-Next experts command composition (Qwen4-35B-A3B UD-Q4_K_XL).
+// 256 experts, top-8, H=2048, ffn=512, shared_ffn=512.
+// Exact UD-Q4_K_XL per-layer quant map (unsloth/Qwen4-35B-A3B-GGUF@0813a7b):
+//   ffn_gate_exps & ffn_up_exps: Q4_K (L 0..23), Q5_K (L 24..39), Q8_0 (L 40 MTP)
+//   ffn_down_exps:               Q5_K (L 0..15), Q6_K (L 16..39), Q8_0 (L 40 MTP)
+//   ffn_*_shexp:                 Q8_0 (L 0..40)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.ffn_shared_overlap : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 4)]
+
+template.decl @flash_next.project_dense_q8(%split_scales: i1, %workload_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer)
+
+kernel.decl @q4_expert_gate_up_q4k(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_expert_gate_up_q5k(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_expert_gate_up_q8(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+
+kernel.decl @q4_expert_down_q5k(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_expert_down_q6k(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_expert_down_q8(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_down_q6k_r4(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_down_q6k_r4x(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_down_q6k_r8(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_down_q6k_r8x(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_down_q5k_r4(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_down_q5k_r4x(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_gate_up_q4k_r1(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_gate_up_q4k_r2(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_gate_up_q4k_r2x(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_gate_up_q5k_r2(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_gate_up_q5k_r2x(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4v_shared_gate_up_q8(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @shsk_r2(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+
+kernel.decl @q4_shared_bf16_g1_m1_2w(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_gate_up_q8(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_bf16_g2_le4_2w(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_bf16_g2_le8_2w(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_bf16_le15(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_bf16_m9_16(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_bf16_64x128(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+
+func.decl pure @q4_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
+kernel.decl @q4_expert_routes(%active_rows: index) launch(%span_arg: buffer, %ids_arg: buffer, %tasks_arg: buffer)
+kernel.decl @q4_fast_routes_le15(%active_rows: index) launch(%span_arg: buffer, %ids_arg: buffer, %tasks_arg: buffer)
+kernel.decl @q4_moe_gate_q4k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_gate_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_cvt_bf16_to_f16(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_gate_f16_q4k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_gate_bf16_q4k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_gate_f16_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_gate_bf16_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_down_q5k_prefill(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_moe_down_q6k_prefill(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @q4_gate_coal_m1_q4k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_coal_m1_q5k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_coal_q4k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_coal_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_coal_m1_q5k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_coal_m1_q6k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_coal_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_coal_q6k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_0ulp_m1_q4k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_0ulp_m1_q5k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_0ulp_le15_q4k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_gate_0ulp_le15_q5k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_0ulp_m1_q5k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_0ulp_m1_q6k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_0ulp_le15_q5k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_down_0ulp_le15_q6k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @q4_fast_routes_le16(%active_rows: index) launch(%span_arg: buffer, %ids_arg: buffer, %tasks_arg: buffer)
+kernel.decl @q4_s4_gate_0ulp_q4k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_s4_gate_0ulp_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_s4_down_0ulp_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_s4_down_0ulp_q6k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @experts_combine(%workload_count: index) launch(%span_arg: buffer, %experts_arg: buffer, %weights_arg: buffer, %shared_arg: buffer, %gate_arg: buffer, %output_arg: buffer)
+
+func.def public pure inline @flash_next_shared_overlap() -> (i1) {
+  %c0 = index.constant 0 : index
+  %overlap = config.get @flash_next.ffn_shared_overlap : index
+  %on = index.cmp ne, %overlap, %c0 : index
+  func.return %on : i1
+}
+
+command.def public @flash_next_shared_expert_gate_up(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %shared_hidden: buffer) {
+  %shared_gate_weight = command.parameter %parameters, "blk.{}.ffn_gate_shexp.weight"[%layer] : view<512x64x34xi8>
+  %shared_up_weight = command.parameter %parameters, "blk.{}.ffn_up_shexp.weight"[%layer] : view<512x64x34xi8>
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %dp_sh = config.get @flash_next.dot_packet : index
+  %dp_sh_narrow = index.cmp ne, %dp_sh, %c0 : index
+  scf.if %dp_sh_narrow {
+    %dp_le4 = index.cmp ule, %dp_sh, %c3 : index
+    scf.if %dp_le4 {
+      %cap_sh = config.get @flash_next.token_count : index
+      %c1_sh = index.constant 1 : index
+      %c2_sh = index.constant 2 : index
+      %c4_sh = index.constant 4 : index
+      %dp_is1 = index.cmp eq, %dp_sh, %c1_sh : index
+      %dp_is2 = index.cmp eq, %dp_sh, %c2_sh : index
+      %dp_is3 = index.cmp eq, %dp_sh, %c3 : index
+      %cap_eq1 = index.cmp eq, %cap_sh, %c1_sh : index
+      %cap_le4 = index.cmp ule, %cap_sh, %c4_sh : index
+      %dp1_m1 = scalar.andi %dp_is1, %cap_eq1 : i1
+      %use_g1_m1_dp2 = scalar.ori %dp_is2, %dp1_m1 : i1
+      %use_g1_m1 = scalar.ori %use_g1_m1_dp2, %dp_is3 : i1
+      %dp1_le4 = scalar.andi %dp_is1, %cap_le4 : i1
+      %use_g2_le4 = scalar.ori %dp_is3, %dp1_le4 : i1
+      scf.if %use_g1_m1 {
+        kernel.launch @shsk_r2[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+      } else {
+        scf.if %use_g2_le4 {
+          kernel.launch @q4_shared_bf16_g2_le4_2w[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+        } else {
+          kernel.launch @q4_shared_bf16_le15[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+        }
+      }
+    } else {
+      // dot_packet == 4 (verify_m16, M=16 streams4; @q4_shared_bf16_m9_16 is 0-ULP for all M=0..16):
+      // compile-time erase 40 dead @q4_shared_bf16_g2_le8_2w launches/pass!
+      kernel.launch @q4_shared_bf16_m9_16[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+    }
+  } else {
+    %is_le16 = index.cmp ule, %workload_count, %c16 : index
+    %le16_rows = scf.select %is_le16, %workload_count, %c0 : index
+    %mat_rows = scf.select %is_le16, %c0, %workload_count : index
+    command.concurrent {
+      kernel.launch @q4_shared_bf16_le15[%le16_rows](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+      kernel.launch @q4_shared_bf16_64x128[%mat_rows](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+    }
+  }
+  command.return
+}
+
+command.def public @flash_next_shared_expert_down(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %shared_hidden: buffer, %shared: buffer) {
+  %hidden = index.constant 2048 : index
+  %expert_width = index.constant 512 : index
+  %blocks = index.constant 16 : index
+  %shared_down_weight = command.parameter %parameters, "blk.{}.ffn_down_shexp.weight"[%layer] : view<2048x16x34xi8>
+  %shaped = view.refine %shared_down_weight : view<2048x16x34xi8> -> view<[%hidden]x[%blocks]x34xi8>
+  %dense_layout = scalar.constant true : i1
+  template.apply<@flash_next.project_dense_q8>(%dense_layout, %workload_count, %expert_width, %hidden, %blocks, %span, %shared_hidden, %shaped, %shared) : (i1, index, index, index, index, buffer, buffer, view<[%hidden]x[%blocks]x34xi8>, buffer)
+  command.return
+}
+
+command.def public @flash_next_experts_routed(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %routed_down: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c40 = index.constant 40 : index
+  // Routed scratch: [tokens, 8, 512] bf16 (8,192 B/tok) & [tokens, 8, 2048] bf16 (32,768 B/tok)
+  %hidden_row_bytes = index.constant 8192 : offset
+  %down_row_bytes = index.constant 32768 : offset
+  %hidden_bytes = index.scale %tokens, %hidden_row_bytes : index, offset -> offset
+  %down_bytes = index.scale %tokens, %down_row_bytes : index, offset -> offset
+  %routed_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+
+  %is_mtp = index.cmp eq, %layer, %c40 : index
+  %gu_is_q4k = index.cmp ult, %layer, %c24 : index
+  %dn_is_q5k = index.cmp ult, %layer, %c16 : index
+
+  // 0.000-ULP compile-time dot_packet-specialized MoE dispatch (credit @qwen-deckern, @qwen-pfmoe, @qwen4-prep):
+  //   dot_packet == 2 (single_row, M==1):   direct m1 only (0 le15/s4/pf dead launches, 0 %tasks!)
+  //   dot_packet == 3 (verify_le4, 0..4):   direct le15 only (0-ULP for M=1..4; erases 80 dead m1/pass + %tasks!)
+  //   dot_packet == 4 (verify_m16, 0..16):  le15 (1..7) + O(1) fast_routes_le16/s4 (8..16); erases 80 dead m1 + pf/pass!
+  //   dot_packet == 0/1 (general/short):    full 4-way split (m1 / le15 / s4 / prefill)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2_dp = index.constant 2 : index
+  %c3_dp = index.constant 3 : index
+  %c4_dp = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c17 = index.constant 17 : index
+  %c128 = index.constant 128 : index
+  %dp_exp = config.get @flash_next.dot_packet : index
+  %dp_is_m1 = index.cmp eq, %dp_exp, %c2_dp : index
+  %dp_is_le4 = index.cmp eq, %dp_exp, %c3_dp : index
+  %dp_is_m16 = index.cmp eq, %dp_exp, %c4_dp : index
+  %dp_is_narrow = index.cmp ne, %dp_exp, %c0 : index
+  %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
+  %defer_shared_down = scalar.andi %overlap, %dp_is_narrow : i1
+
+  // Stage-2 FFN pipeline (dot_packet != 0 && overlap): run shared_expert_down
+  // concurrently alongside routed MoE (0.000-ULP disjoint outputs: %shared vs
+  // %routed_down), eliminating 40 serial barriers/pass before routed MoE!
+  command.concurrent {
+    command.serial {
+      scf.if %defer_shared_down {
+        command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+      }
+    }
+    command.serial {
+      scf.if %is_mtp {
+        %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x64x34xi8>
+        %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x64x34xi8>
+        kernel.launch @q4_expert_gate_up_q8[%workload_count](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x64x34xi8>, view<256x512x64x34xi8>, buffer)
+        %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x16x34xi8>
+        kernel.launch @q4_expert_down_q8[%workload_count](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x16x34xi8>, buffer)
+      } else {
+        scf.if %dp_is_m1 {
+          scf.if %gu_is_q4k {
+            %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x144xi8>
+            %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x144xi8>
+            kernel.launch @q4_expert_gate_up_q4k[%workload_count](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+          } else {
+            %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x176xi8>
+            %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x176xi8>
+            kernel.launch @q4_expert_gate_up_q5k[%workload_count](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+          }
+          scf.if %dn_is_q5k {
+            %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x176xi8>
+            kernel.launch @q4_expert_down_q5k[%workload_count](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x176xi8>, buffer)
+          } else {
+            %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x210xi8>
+            kernel.launch @q4v_down_q6k_r4x[%workload_count](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x210xi8>, buffer)
+          }
+        } else {
+          scf.if %dp_is_le4 {
+            scf.if %gu_is_q4k {
+              %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x144xi8>
+              %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x144xi8>
+              kernel.launch @q4_expert_gate_up_q4k[%workload_count](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+            } else {
+              %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x176xi8>
+              %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x176xi8>
+              kernel.launch @q4_expert_gate_up_q5k[%workload_count](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+            }
+            scf.if %dn_is_q5k {
+              %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x176xi8>
+              kernel.launch @q4_expert_down_q5k[%workload_count](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x176xi8>, buffer)
+            } else {
+              %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x210xi8>
+              kernel.launch @q4v_down_q6k_r4x[%workload_count](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x210xi8>, buffer)
+            }
+          } else {
+            %rcap, %_rf, %rbytes = func.call pure @q4_record_extent(%tokens, %c128) : (index, index) -> (index, index, offset)
+            %hdr_b = index.constant 4 : offset
+            %rec_total = index.scale %rcap, %rbytes : index, offset -> offset
+            %tasks_bytes = index.add %hdr_b, %rec_total : offset
+            %tasks = buffer.alloca<global> align(256) %tasks_bytes : buffer
+            %c7_s4 = index.constant 7 : index
+            %le8 = index.cmp ule, %workload_count, %c7_s4 : index
+            %gt8 = index.cmp ugt, %workload_count, %c7_s4 : index
+            scf.if %dp_is_m16 {
+              // dot_packet == 4 (verify_m16, M=16 streams4; @q4_s4_* is 0-ULP for all M=0..16):
+              // compile-time erase 80 dead le15 gate/down launches/pass!
+              kernel.launch @q4_fast_routes_le16[%workload_count](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+              scf.if %gu_is_q4k {
+                %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x144xi8>
+                %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x144xi8>
+                kernel.launch @q4_s4_gate_0ulp_q4k[%workload_count](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+              } else {
+                %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x176xi8>
+                %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x176xi8>
+                kernel.launch @q4_s4_gate_0ulp_q5k[%workload_count](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+              }
+              scf.if %dn_is_q5k {
+                %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x176xi8>
+                kernel.launch @q4_s4_down_0ulp_q5k[%workload_count](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x176xi8>, buffer)
+              } else {
+                %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x210xi8>
+                kernel.launch @q4_s4_down_0ulp_q6k[%workload_count](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x210xi8>, buffer)
+              }
+            } else {
+              %is_m1 = index.cmp eq, %workload_count, %c1 : index
+              %gt1 = index.cmp ugt, %workload_count, %c1 : index
+              %use_le8 = scalar.andi %gt1, %le8 : i1
+              %le16 = index.cmp ule, %workload_count, %c16 : index
+              %use_s4 = scalar.andi %gt8, %le16 : i1
+              %use_pf = index.cmp uge, %workload_count, %c17 : index
+              %m1_rows = scf.select %is_m1, %workload_count, %c0 : index
+              %le8_rows = scf.select %use_le8, %workload_count, %c0 : index
+              %s4_rows = scf.select %use_s4, %workload_count, %c0 : index
+              %pf_rows = scf.select %use_pf, %workload_count, %c0 : index
+              command.concurrent {
+                kernel.launch @q4_fast_routes_le16[%s4_rows](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+                kernel.launch @q4_expert_routes[%pf_rows](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+              }
+              scf.if %gu_is_q4k {
+                %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x144xi8>
+                %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x144xi8>
+                command.concurrent {
+                  kernel.launch @q4_gate_0ulp_m1_q4k[%m1_rows](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+                  kernel.launch @q4_gate_0ulp_le15_q4k[%le8_rows](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+                  kernel.launch @q4_s4_gate_0ulp_q4k[%s4_rows](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+                  kernel.launch @q4_moe_gate_bf16_q4k[%pf_rows](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+                }
+              } else {
+                %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x176xi8>
+                %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x176xi8>
+                command.concurrent {
+                  kernel.launch @q4_gate_0ulp_m1_q5k[%m1_rows](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+                  kernel.launch @q4_gate_0ulp_le15_q5k[%le8_rows](%span, %input, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+                  kernel.launch @q4_s4_gate_0ulp_q5k[%s4_rows](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+                  kernel.launch @q4_moe_gate_bf16_q5k[%pf_rows](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+                }
+              }
+              scf.if %dn_is_q5k {
+                %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x176xi8>
+                command.concurrent {
+                  kernel.launch @q4_down_0ulp_m1_q5k[%m1_rows](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x176xi8>, buffer)
+                  kernel.launch @q4_down_0ulp_le15_q5k[%le8_rows](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x176xi8>, buffer)
+                  kernel.launch @q4_s4_down_0ulp_q5k[%s4_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x176xi8>, buffer)
+                  kernel.launch @q4_moe_down_q5k_prefill[%pf_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x176xi8>, buffer)
+                }
+              } else {
+                %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x210xi8>
+                command.concurrent {
+                  kernel.launch @q4_down_0ulp_m1_q6k[%m1_rows](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x210xi8>, buffer)
+                  kernel.launch @q4_down_0ulp_le15_q6k[%le8_rows](%span, %routed_hidden, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<256x2048x2x210xi8>, buffer)
+                  kernel.launch @q4_s4_down_0ulp_q6k[%s4_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x210xi8>, buffer)
+                  kernel.launch @q4_moe_down_q6k_prefill[%pf_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x210xi8>, buffer)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  %c_true = scalar.constant true : i1
+  %run_shared = scalar.xori %overlap, %c_true : i1
+  scf.if %run_shared {
+    command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+    command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+  }
+
+  command.return
+}
+
+// @flash_next_experts_routed followed by @experts_combine (--metal-hc-moe-combine).
+command.def public @flash_next_experts(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %output: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %down_row_bytes = index.constant 32768 : offset
+  %down_bytes = index.scale %tokens, %down_row_bytes : index, offset -> offset
+  %routed_down = buffer.alloca<global> align(256) %down_bytes : buffer
+  command.launch @flash_next_experts_routed[%workload_count, %layer](%parameters, %span, %input, %ids, %weights, %shared_gate, %shared_hidden, %shared, %routed_down) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @experts_combine[%workload_count](%span, %routed_down, %weights, %shared, %shared_gate, %output) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+
+// Wide-prefill (wide_stage == 1, M >= 128) routed+shared expert execution returning %routed_down
+// directly for @q4_hc_combine_invrms_moe_wide / @q4_hc_combine_moe_wide (Gufo PR #1614 Item #3).
+command.def public @flash_next_experts_routed_wide(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %shared_hidden: buffer, %shared: buffer, %routed_down: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c16 = index.constant 16 : index %c24 = index.constant 24 : index
+  %c127 = index.constant 127 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
+  %c8 = index.constant 8 : index
+  %eff_rows = index.min %workload_count, %tokens : index
+  %routed_hidden_row_bytes = index.constant 8192 : offset
+  %routed_hidden_bytes = index.scale %tokens, %routed_hidden_row_bytes : index, offset -> offset
+  %routed_hidden = buffer.alloca<global> align(256) %routed_hidden_bytes : buffer
+  %routes = index.mul %tokens, %c8 : index
+  %r127 = index.add %routes, %c127 : index
+  %full_r = index.div %r127, %c128 : index
+  %upper_r = index.add %c256, %full_r : index
+  %lt_r = index.cmp ult, %routes, %upper_r : index
+  %mrecs = scf.select %lt_r, %routes, %upper_r : index
+  %rec_bytes = index.constant 520 : offset
+  %t_body = index.scale %mrecs, %rec_bytes : index, offset -> offset
+  %hdr_b = index.constant 4 : offset
+  %t_bytes = index.add %hdr_b, %t_body : offset
+  %tasks = buffer.alloca<global> align(256) %t_bytes : buffer
+  command.concurrent {
+    kernel.launch @q4_expert_routes[%eff_rows](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+  }
+  %is_q4_gate = index.cmp ult, %layer, %c24 : index
+  scf.if %is_q4_gate {
+    %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x144xi8>
+    %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x144xi8>
+    kernel.launch @q4_moe_gate_bf16_q4k[%eff_rows](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x144xi8>, view<256x512x8x144xi8>, buffer)
+  } else {
+    %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x512x8x176xi8>
+    %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x512x8x176xi8>
+    kernel.launch @q4_moe_gate_bf16_q5k[%eff_rows](%input, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, view<256x512x8x176xi8>, view<256x512x8x176xi8>, buffer)
+  }
+  %is_q5_down = index.cmp ult, %layer, %c16 : index
+  scf.if %is_q5_down {
+    %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x176xi8>
+    kernel.launch @q4_moe_down_q5k_prefill[%eff_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x176xi8>, buffer)
+  } else {
+    %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x2048x2x210xi8>
+    kernel.launch @q4_moe_down_q6k_prefill[%eff_rows](%routed_hidden, %tasks, %down_w, %routed_down) : [index](buffer, buffer, view<256x2048x2x210xi8>, buffer)
+  }
+  %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
+  %c_true = scalar.constant true : i1
+  %run_shared = scalar.xori %overlap, %c_true : i1
+  scf.if %run_shared {
+    command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+    command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

@@ -1,0 +1,69 @@
+// Load-time weight policy for the compact Q4_0 MTP proposal head.
+// Credit: adapted from loom-fun/Qwen-Qwen4-35B-A3B-loom @ 9b00167 (Apache-2.0)
+// head_weights.loom + @g_prep_q6_k_q4_0.
+//
+// Converts ONLY output.weight (Q6_K, 417,177,600 B, [248320, 2048]) from the
+// primary Shard-1 checkpoint into a 75,815,424 B (75.8 MB) split-scale 16B-aligned
+// Q4_0 proposal head covering:
+//   - rows [0 .. 65,535]       (65,536 common BPE tokens)
+//   - rows [248,044 .. 248,319] (276 special/control tokens, skip = 182,508 rows)
+// Total: 65,812 rows x 64 Q4_0 blocks/row = 4,211,968 blocks x 18 B = 75,815,424 B.
+//
+// Target verification continues to use the untouched 417.18 MB Q6_K output.weight
+// from weights.loom -> 0-ULP verify path and exact drafted == undrafted.
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+
+func.def @same_key(%key: buffer, %name: buffer) -> (i1) {
+  %a = buffer.length %key
+  %b = buffer.length %name
+  %sized = index.cmp eq, %a, %b : offset
+  %result = scf.if %sized -> (i1) {
+    %o = index.constant 0 : offset
+    %order = buffer.compare %key[%o], %name[%o], %b
+    %z = scalar.constant 0 : i32
+    %same = scalar.cmpi eq, %order, %z : i32
+    scf.yield %same : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
+  func.return %result : i1
+}
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %zero = scalar.constant 0 : i64
+  %target_name = buffer.constant utf8("output.weight") : buffer
+  %is_head = func.call @same_key(%key, %target_name) : (buffer, buffer) -> (i1)
+  %bytes = scf.if %is_head -> (i64) {
+    %source = scalar.constant 0 : i32
+    %align = scalar.constant 256 : i64
+    %q6k_length = scalar.constant 417177600 : i64
+    %key_bytes = buffer.length %key
+    %key_length = index.cast %key_bytes : offset to i64
+    %input_offset = func.call @input(%source, %key, %zero, %key_length, %zero, %q6k_length, %align) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+    %root = buffer.constant utf8("flash_next_prepare_mtp_q4_0_head") : buffer
+    %stage = func.call @stage(%root, %zero) : (buffer, i64) -> (i32)
+    %blocks = scalar.constant 4211968 : i64
+    %split = scalar.constant 4194304 : i64
+    %skip = scalar.constant 11680512 : i64
+    %blocks_key = buffer.constant utf8("flash_next.mtp_q4_0_blocks") : buffer
+    %input_key = buffer.constant utf8("flash_next.mtp_q4_0_input") : buffer
+    %split_key = buffer.constant utf8("flash_next.mtp_q4_0_split") : buffer
+    %skip_key = buffer.constant utf8("flash_next.mtp_q4_0_skip") : buffer
+    func.call @config_i64(%stage, %blocks_key, %blocks) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %input_key, %input_offset) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %split_key, %split) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %skip_key, %skip) : (i32, buffer, i64)
+    %block_bytes = scalar.constant 18 : i64
+    %prepared = scalar.muli %blocks, %block_bytes : i64
+    scf.yield %prepared : i64
+  } else {
+    scf.yield %zero : i64
+  }
+  func.return %bytes : i64
+}

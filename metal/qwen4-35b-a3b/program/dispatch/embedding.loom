@@ -1,0 +1,10 @@
+// Flash-Next embedding command composition (Qwen4-35B-A3B UD-Q4_K_XL).
+// token_embd.weight is IQ4_NL [2048, 248320] = 64 blocks * 18 B = 1152 B/row = 286,064,640 B.
+
+kernel.decl @flash_next_embedding_q8_0() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
+
+command.def public @flash_next_embed() launch(%parameters: buffer, %span: buffer, %token_ids: buffer, %residual: buffer) {
+  %embedding = command.parameter %parameters, "token_embd.weight" : view<286064640xi8>
+  kernel.launch @flash_next_embedding_q8_0(%span, %token_ids, %embedding, %residual) : (buffer, buffer, view<286064640xi8>, buffer)
+  command.return
+}

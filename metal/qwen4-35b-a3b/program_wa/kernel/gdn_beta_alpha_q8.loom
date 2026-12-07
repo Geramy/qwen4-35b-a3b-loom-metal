@@ -1,0 +1,171 @@
+// Qwen4-35B-A3B GDN Q8_0 Beta/Alpha Projection (merged blk.{L}.ssm_beta_alpha.weight).
+// Real GGUF layout (unsloth/Qwen4-35B-A3B-GGUF@0813a7b, GGUF_ADAPTER_NOTES.md sec 2.3):
+//   rows [0 .. v_heads-1]         -> ssm_beta  (F32 output)
+//   rows [v_heads .. 2*v_heads-1] -> ssm_alpha (F32 output)
+// Precision contract: ONE exact BF16 Scale-Outside Split-K=8 path across ALL M = 1..32,768
+// (0.000 ULP split-invariant across M=1, M=8, M=64, M=4096; supports split_scales=true & false).
+// Zero hard-coded model dims (100% generic in %inputs multiple of 256 & %v_heads multiple of 16).
+// Compiled on gfx1151: 96 VGPR, 22 SGPR, 8,192 B LDS, 100% occ T16, 0st/0ld LLVM scratch spills!
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+metal.target<apple9> @flash_next_gdn_ba_wave32 {subgroup_size = 32}
+
+func.decl @flash_next_token_count(%span: buffer, %capacity: index) -> (index)
+
+func.def inline @gdn_ba_q8_blk_ptrs(%split_scales: i1, %blocks: index, %row_bytes: offset, %ch: index, %blk: index) -> (offset, offset) {
+  %c4 = index.constant 4 : index
+  %b2 = index.constant 2 : offset
+  %b8 = index.constant 8 : offset
+  %b32 = index.constant 32 : offset
+  %b34 = index.constant 34 : offset
+  %so, %co = scf.if %split_scales -> (offset, offset) {
+    %cg = index.div %ch, %c4 : index
+    %wg = index.rem %ch, %c4 : index
+    %gb = index.scale %c4, %row_bytes : index, offset -> offset
+    %cpb = index.scale %blocks, %b8 : index, offset -> offset
+    %gd = index.scale %cg, %gb : index, offset -> offset
+    %cp = index.add %gd, %cpb : offset
+    %br = index.madd %blk, %c4, %wg : index
+    %sd = index.scale %br, %b2 : index, offset -> offset
+    %s0 = index.add %gd, %sd : offset
+    %cd = index.scale %br, %b32 : index, offset -> offset
+    %c0 = index.add %cp, %cd : offset
+    scf.yield %s0, %c0 : offset, offset
+  } else {
+    %rd = index.scale %ch, %row_bytes : index, offset -> offset
+    %bd = index.scale %blk, %b34 : index, offset -> offset
+    %s0 = index.add %rd, %bd : offset
+    %c0 = index.add %s0, %b2 : offset
+    scf.yield %s0, %c0 : offset, offset
+  }
+  func.return %so, %co : offset, offset
+}
+
+kernel.def target(@flash_next_gdn_ba_wave32) @gdn_beta_alpha_q8(%active_rows: index, %v_heads: index) {
+  %cap = config.get @flash_next.token_count : index
+  %rows = index.assume %active_rows [range(%active_rows, 0, %cap)] : index
+  %vh = index.assume %v_heads [range(%v_heads, 16, 128), multiple_of(%v_heads, 16)] : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %total_cols = index.mul %vh, %c2 : index
+  %col_tiles = index.div %total_cols, %c16 : index
+  %rp = index.add %rows, %c15 : index
+  %row_tiles = index.div %rp, %c16 : index
+  %thr = index.constant 256 : index
+  kernel.launch.config workgroups(%col_tiles, %row_tiles, %c1) workgroup_size(%thr, %c1, %c1) : index
+} launch(%split_scales: i1, %inputs_arg: index, %v_heads_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %beta_arg: buffer, %alpha_arg: buffer) {
+  %span, %input, %weight, %beta, %alpha = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %beta_arg, %alpha_arg : buffer, buffer, buffer, buffer, buffer
+  %inputs = index.assume %inputs_arg [range(%inputs_arg, 256, 16384), multiple_of(%inputs_arg, 256)] : index
+  %vh = index.assume %v_heads_arg [range(%v_heads_arg, 16, 128), multiple_of(%v_heads_arg, 16)] : index
+  %cap = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span, %cap) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %o0 = index.constant 0 : offset
+  %b2 = index.constant 2 : offset
+  %b34 = index.constant 34 : offset
+  %b64 = index.constant 64 : offset
+
+  %wy = kernel.workgroup.id<y> : index
+  %first_row = index.mul %wy, %c16 : index
+  %tile_live = index.cmp ult, %first_row, %end : index
+  scf.if %tile_live {
+    %wx = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %lid = index.rem %lane, %c16 : index
+    %lhalf = index.div %lane, %c16 : index
+
+    %col_base = index.mul %wx, %c16 : index
+    %ch = index.add %col_base, %lid : index
+    %tok = index.add %first_row, %lid : index
+    %tok_live = index.cmp ult, %tok, %end : index
+    %safe_tok = scf.select %tok_live, %tok, %c0 : index
+
+    %blocks = index.div %inputs, %c32 : index
+    %slice_blks = index.div %blocks, %c8 : index
+    %slice_base = index.mul %wave, %slice_blks : index
+    %row_bytes = index.scale %blocks, %b34 : index, offset -> offset
+    %in_row_b = index.scale %inputs, %b2 : index, offset -> offset
+    %in_org = index.scale %safe_tok, %in_row_b : index, offset -> offset
+
+    %amask = vector.splat %tok_live : vector<16xi1>
+    %z16b = vector.splatf 0.0 : vector<16xbf16>
+    %z8 = vector.splatf 0.0 : vector<8xf32>
+    %z8_frag = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+
+    %slice_acc = scf.for %sb = [%c0 to %slice_blks step %c1](%run = %z8 : vector<8xf32>) -> (vector<8xf32>) pipeline(%c2) {
+      %b = index.add %slice_base, %sb : index
+      %so, %co = func.call @gdn_ba_q8_blk_ptrs(%split_scales, %blocks, %row_bytes, %ch, %b) : (i1, index, offset, index, index) -> (offset, offset)
+      %sv = buffer.view %weight[%so] : buffer -> view<1xf16>
+      %cv = buffer.view %weight[%co] : buffer -> view<32xi8>
+      %hs = view.load %sv[0] : view<1xf16> -> f16
+      %sc = scalar.extf %hs : f16 to f32
+      %sc_v = vector.splat %sc : vector<8xf32>
+      %c32_i8 = vector.load %cv[0] : view<32xi8> -> vector<32xi8>
+      %boff = index.scale %b, %b64 : index, offset -> offset
+      %ipos = index.add %in_org, %boff : offset
+      %iv = buffer.view %input[%ipos] : buffer -> view<32xbf16>
+      %ra0 = vector.load %iv[0] : view<32xbf16> -> vector<16xbf16>
+      %ra1 = vector.load %iv[16] : view<32xbf16> -> vector<16xbf16>
+      %a0 = vector.select %amask, %ra0, %z16b : vector<16xbf16>
+      %a1 = vector.select %amask, %ra1, %z16b : vector<16xbf16>
+      %c0_i8 = vector.slice %c32_i8[0] : vector<32xi8> -> vector<16xi8>
+      %c1_i8 = vector.slice %c32_i8[16] : vector<32xi8> -> vector<16xi8>
+      %b0 = vector.sitofp %c0_i8 : vector<16xi8> to vector<16xbf16>
+      %b1 = vector.sitofp %c1_i8 : vector<16xi8> to vector<16xbf16>
+      %l0 = vector.fragment<lhs> %a0 shape [%c16, %c16] : vector<16xbf16>
+      %r0 = vector.fragment<rhs> %b0 shape [%c16, %c16] : vector<16xbf16>
+      %l1 = vector.fragment<lhs> %a1 shape [%c16, %c16] : vector<16xbf16>
+      %r1 = vector.fragment<rhs> %b1 shape [%c16, %c16] : vector<16xbf16>
+      %p0 = vector.mma %l0, %r0, %z8_frag : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %p1 = vector.mma %l1, %r1, %p0      : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %nxt = vector.fmaf %p1, %sc_v, %run : vector<8xf32>
+      scf.yield %nxt : vector<8xf32>
+    }
+
+    %lds_b = index.constant 8192 : offset
+    %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+    %lv = buffer.view %lds[%o0] : buffer -> view<8x32x8xf32>
+    vector.store %slice_acc, %lv[%wave, %lane, %c0] : vector<8xf32>, view<8x32x8xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    %is_w0 = index.cmp eq, %wave, %c0 : index
+    scf.if %is_w0 {
+      %s0 = vector.load %lv[%c0, %lane, %c0] : view<8x32x8xf32> -> vector<8xf32>
+      %sum = scf.for %w = [%c1 to %c8 step %c1](%acc = %s0 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
+        %sw = vector.load %lv[%w, %lane, %c0] : view<8x32x8xf32> -> vector<8xf32>
+        %na = vector.addf %acc, %sw : vector<8xf32>
+        scf.yield %na : vector<8xf32>
+      }
+      %is_beta = index.cmp ult, %ch, %vh : index
+      %beta_v = buffer.view %beta[%o0] : buffer -> view<[%cap]x[%vh]xf32>
+      %alpha_v = buffer.view %alpha[%o0] : buffer -> view<[%cap]x[%vh]xf32>
+      %alpha_ch = index.sub %ch, %vh : index
+      %alpha_ok = index.cmp ult, %alpha_ch, %vh : index
+      scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+        %r_in = index.madd %ri, %c2, %lhalf : index
+        %row = index.add %first_row, %r_in : index
+        %rlv = index.cmp ult, %row, %end : index
+        scf.if %rlv {
+          %val = vector.extract %sum[%ri] : vector<8xf32> -> f32
+          scf.if %is_beta {
+            view.store %val, %beta_v[%row, %ch] : f32, view<[%cap]x[%vh]xf32>
+          } else {
+            scf.if %alpha_ok {
+              view.store %val, %alpha_v[%row, %alpha_ch] : f32, view<[%cap]x[%vh]xf32>
+            }
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}

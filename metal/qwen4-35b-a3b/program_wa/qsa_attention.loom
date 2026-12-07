@@ -1,0 +1,517 @@
+// Sparse-attention cache append and query composition. Paged K/V and
+// compressed index blocks share physical page ownership, while partial-block
+// history publishes to the retained writer. The cache arena and working-state
+// buffer may alias; their row-directory offsets are relative to their own root.
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+command.decl @qsa_split_attention(%query_count: index, %maximum_queries: index, %key_origin: offset, %value_origin: offset) launch(%span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+
+command.decl @qsa_prefill_attention(%workload_count: index, %key_origin: offset, %value_origin: offset) launch(%span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 4)]
+
+config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
+
+kernel.decl @flash_next_prefetch(%chunks: index) launch(%first: index, %weight: buffer, %sink: buffer)
+
+func.decl pure @flash_next_decode_prefetch(%workload_count: index, %chunks: index) -> (index)
+
+config.decl @flash_next.context_capacity : %value: index where [range(%value, 64, 1048576), multiple_of(%value, 64)]
+
+func.decl pure @qsa_score_layout(%tokens: index, %context: index) -> (index, offset, offset) where [range(%tokens, 1, 32768), range(%context, 64, 1048576), multiple_of(%context, 64)]
+
+command.decl @flash_next_capture_inputs(%neural_enabled: i1, %prefix_bytes: offset, %row_bytes: offset) launch(%epoch: buffer, %input: buffer, %capture: buffer)
+
+func.decl pure @qsa_index_projection_rows(%count: index) -> (index, index)
+
+kernel.decl @qsa_index_dot(%count: index, %width: index) launch(%width_arg: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qsa_index_dot_coal_dyn(%count: index, %width: index) launch(%width_arg: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @qsa_index_rowdot(%count: index, %width: index) launch(%width_arg: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qsa_index_matrix(%count: index, %width: index) launch(%width_arg: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+command.def public @qsa_index_projection(%count: index, %width: index) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %wide_mode = config.get @flash_next.wide_stage : index
+  %dot_packet = config.get @flash_next.dot_packet : index
+  %c0 = index.constant 0 : index
+  %is_wide = index.cmp ne, %wide_mode, %c0 : index
+  scf.if %is_wide {
+    kernel.launch @qsa_index_dot[%count, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+  } else {
+    %is_dot_stage = index.cmp ne, %dot_packet, %c0 : index
+    scf.if %is_dot_stage {
+      %c2_rd = index.constant 2 : index
+      %c3_rd = index.constant 3 : index
+      %is_dp2_rd = index.cmp eq, %dot_packet, %c2_rd : index
+      %is_dp3_rd = index.cmp eq, %dot_packet, %c3_rd : index
+      %is_rowdot_rd = scalar.ori %is_dp2_rd, %is_dp3_rd : i1
+      scf.if %is_rowdot_rd {
+        kernel.launch @qsa_index_rowdot[%count, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+      } else {
+        kernel.launch @qsa_index_dot_coal_dyn[%count, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+      }
+    } else {
+      %dots = index.add %count, %c0 : index
+      %c16 = index.constant 16 : index
+      %dots_live = index.cmp ugt, %dots, %c0 : index
+      %dots_le16 = index.cmp ule, %dots, %c16 : index
+      %use_coal = scalar.andi %dots_live, %dots_le16 : i1
+      %coal_rows = scf.select %use_coal, %dots, %c0 : index
+      %wmma_rows = scf.select %use_coal, %c0, %dots : index
+      command.concurrent {
+        kernel.launch @qsa_index_dot_coal_dyn[%coal_rows, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+        kernel.launch @qsa_index_dot[%wmma_rows, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+      }
+    }
+  }
+  command.return
+}
+
+kernel.decl @qsa_prepare_queries(%neural_enabled: i1, %head_capacity: index) launch(%width: index, %heads: index, %head_stride: index, %span: buffer, %mapping: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qsa_prepare_queries_mixed(%neural_enabled: i1, %head_capacity: index) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %width: index, %heads: index, %head_stride: index, %span: buffer, %mapping: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qsa_prepare_queries_remapped(%neural_enabled: i1, %head_capacity: index) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %width: index, %heads: index, %head_stride: index, %span: buffer, %mapping: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qsa_pool_prepare_blocks(%workload_count: index) launch(%tail_origin: offset, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %raw: buffer, %weight: buffer, %arena: buffer, %working: buffer)
+
+kernel.decl @qsa_pool_prepare_blocks_mixed(%workload_count: index) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %tail_origin: offset, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %raw: buffer, %weight: buffer, %arena: buffer, %working: buffer)
+
+kernel.decl @qsa_pool_prepare_blocks_remapped(%workload_count: index) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %tail_origin: offset, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %raw: buffer, %weight: buffer, %arena: buffer, %working: buffer)
+
+kernel.decl @qsa_prepare_blocks(%neural_enabled: i1) launch(%coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %pooled: buffer, %weight: buffer, %arena: buffer, %working: buffer)
+
+kernel.decl @qsa_prepare_blocks_mixed(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %pooled: buffer, %weight: buffer, %arena: buffer, %working: buffer)
+
+kernel.decl @qsa_prepare_blocks_remapped(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %pooled: buffer, %weight: buffer, %arena: buffer, %working: buffer)
+
+kernel.decl @qsa_publish_tail(%neural_enabled: i1) launch(%tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_coordinates_text(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %coordinate_origin: offset, %inputs: buffer, %origins: buffer, %tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_coordinates_mixed(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %coordinate_origin: offset, %inputs: buffer, %origins: buffer, %tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_coordinates_remapped(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %coordinate_origin: offset, %inputs: buffer, %origins: buffer, %tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+kernel.decl @qsa_append_kv(%neural_enabled: i1) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %keys: buffer, %values: buffer, %weight: buffer, %arena: buffer)
+
+kernel.decl @qsa_append_kv_mixed(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %keys: buffer, %values: buffer, %weight: buffer, %arena: buffer)
+
+kernel.decl @qsa_append_kv_remapped(%neural_enabled: i1) launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %keys: buffer, %values: buffer, %weight: buffer, %arena: buffer)
+
+kernel.decl @qsa_fused_attn_q_norm_rope(%workload_count: index) launch(%span: buffer, %mapping: buffer, %input: buffer, %weight: buffer, %norm: buffer, %query: buffer, %gate: buffer)
+
+kernel.decl @qsa_fused_attn_k_append(%workload_count: index) launch(%key_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %k_weight: buffer, %k_norm: buffer, %arena: buffer)
+
+kernel.decl @qsa_fused_attn_v_append(%workload_count: index) launch(%value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %v_weight: buffer, %arena: buffer)
+
+kernel.decl @qsa_attention_prefill(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %gates: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+kernel.decl @qsa_attention_prefill_b256(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %gates: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+
+func.decl pure @qsa_tile_rows(%end: index, %begin: index, %capacity: index) -> (index)
+
+kernel.decl @qsa_score_blocks(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @qsa_score_tiled(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @qsa_score_tiled_tops(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @qsa_score_tiled_short(%tile_rows: index) launch(%tile_rows_in: index, %query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @qsa_score_tiled_short_tops(%tile_rows: index) launch(%tile_rows_in: index, %query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer)
+
+kernel.decl @qsa_score_regq(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer, %gmax: buffer)
+
+kernel.decl @qsa_select_blocks(%tile_rows: index) launch(%query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %selected: buffer)
+
+kernel.decl @qsa_select_blocks_short(%tile_rows: index) launch(%tile_rows_in: index, %query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %selected: buffer)
+
+kernel.decl @qsa_select_blocks_narrow(%tile_rows: index) launch(%query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %gmax: buffer, %selected: buffer)
+
+kernel.decl @qsa_score_fused_sample(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %epoch: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %workspace: buffer)
+
+kernel.decl @qsa_select_fused_thresh(%tile_rows: index) launch(%query_begin_arg: index, %epoch: buffer, %mapping: buffer, %workspace: buffer)
+
+kernel.decl @qsa_score_fused_filter(%tile_rows: index) launch(%query_begin_arg: index, %index_origin: offset, %epoch: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %workspace: buffer)
+
+kernel.decl @qsa_select_fused_survivors(%tile_rows: index) launch(%query_begin_arg: index, %epoch: buffer, %mapping: buffer, %workspace: buffer, %selected: buffer)
+
+kernel.decl @qsa_select_fused_fallback(%tile_rows: index) launch(%index_origin: offset, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %workspace: buffer, %selected: buffer)
+
+template.decl @flash_next.project_dense_q8(%split_scales: i1, %workload_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer)
+
+// Append publishes the same paged K/V, complete index blocks, and partial tail
+// for ordinary attention and predictor catch-up. No query or MoE work is needed
+// when target acceptance supplies the hidden rows being caught up.
+command.def public @flash_next_qsa_append(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %mixed_inputs: index, %remapped: i1, %origin_capacity: index) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %arena: buffer, %working: buffer, %capture: buffer, %inputs: buffer, %origins: buffer) {
+  %empty_count = index.constant 0 : index
+  %neural_enabled = index.cmp ne, %workload_count, %empty_count : index
+  %plain = index.constant 0 : index
+  %mixed = index.cmp ne, %mixed_inputs, %plain : index
+  %last_target = index.constant 39 : index
+  %predictor_layer = index.constant 40 : index
+  %predictor = index.cmp eq, %layer, %predictor_layer : index
+  %publishes_coordinates = index.cmp uge, %layer, %last_target : index
+  %target_coordinate = index.constant 64544512 : offset
+  %predictor_coordinate = index.constant 768 : offset
+  %coordinate_origin = scf.select %predictor, %predictor_coordinate, %target_coordinate : offset
+  %tokens = config.get @flash_next.token_count : index
+  %c4 = index.constant 4 : index
+  %index_width = index.constant 128 : index
+  %small_width = index.constant 512 : index
+  %hidden_width = index.constant 2048 : index
+  %index_key_bytes = index.constant 256 : offset
+  %small_row_bytes = index.constant 1024 : offset
+  %small_bytes = index.scale %tokens, %small_row_bytes : index, offset -> offset
+  %raw_bytes = index.scale %tokens, %index_key_bytes : index, offset -> offset
+  %index_key_raw = buffer.alloca<global> align(256) %raw_bytes : buffer
+  %keys = buffer.alloca<global> align(256) %small_bytes : buffer
+  %values = buffer.alloca<global> align(256) %small_bytes : buffer
+  %index_key_weight = command.parameter %parameters, "blk.{}.indexer.k_proj.weight"[%layer] : view<128x2048xbf16>
+  %index_key_norm = command.parameter %parameters, "blk.{}.indexer.k_norm.weight"[%layer] : view<128xf32>
+  %key_weight = command.parameter %parameters, "blk.{}.attn_k.weight"[%layer] : view<512x64x34xi8>
+  %value_weight = command.parameter %parameters, "blk.{}.attn_v.weight"[%layer] : view<512x64x34xi8>
+  %key_norm = command.parameter %parameters, "blk.{}.attn_k_norm.weight"[%layer] : view<256xf32>
+  // Decode warm-up (decode_prefetch): the latency-bound pool, prepare and
+  // publish launches warm the attn_k weight (21 of its 64 KiB chunks), and the
+  // append warms the indexer query weight that the query command reads first.
+  %index_query_weight = command.parameter %parameters, "blk.{}.indexer.q_proj.weight"[%layer] : view<512x2048xbf16>
+  %c0_chunk = index.constant 0 : index
+  %c8_chunk = index.constant 8 : index
+  %c5_chunk = index.constant 5 : index
+  %c16_chunk = index.constant 16 : index
+  %pool_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c8_chunk) : (index, index) -> (index)
+  %prepare_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c8_chunk) : (index, index) -> (index)
+  %publish_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c5_chunk) : (index, index) -> (index)
+  %append_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c16_chunk) : (index, index) -> (index)
+  %sink_bytes = index.constant 16 : offset
+  %sink = buffer.alloca<global> align(16) %sink_bytes : buffer
+  %capture_base = index.constant 515584 : offset
+  %ordinal = index.div %layer, %c4 : index
+  %capture_relative = index.scale %ordinal, %index_key_bytes : index, offset -> offset
+  %capture_prefix = index.add %capture_base, %capture_relative : offset
+  %key_weight_block_size = index.constant 32 : index
+  %key_weight_blocks = index.div %hidden_width, %key_weight_block_size : index
+  %key_weight_shaped = view.refine %key_weight : view<512x64x34xi8> -> view<[%small_width]x[%key_weight_blocks]x34xi8>
+  %dense_weight_layout0 = scalar.constant true : i1
+  %value_weight_block_size = index.constant 32 : index
+  %value_weight_blocks = index.div %hidden_width, %value_weight_block_size : index
+  %value_weight_shaped = view.refine %value_weight : view<512x64x34xi8> -> view<[%small_width]x[%value_weight_blocks]x34xi8>
+  %dense_weight_layout1 = scalar.constant true : i1
+  %wide_app_cfg = config.get @flash_next.wide_stage : index
+  %is_wide_app = index.cmp ne, %wide_app_cfg, %plain : index
+  %true_app = scalar.constant true : i1
+  %not_mixed_app = scalar.xori %mixed, %true_app : i1
+  %c128_app = index.constant 128 : index
+  %tok_ge128_app = index.cmp uge, %tokens, %c128_app : index
+  %fuse_kv_0 = scalar.andi %is_wide_app, %not_mixed_app : i1
+  %use_fused_kv = scalar.andi %fuse_kv_0, %tok_ge128_app : i1
+  scf.if %use_fused_kv {
+    // Gufo PR #1614 (MIT) fused attn_k_append + attn_v_append: writes paged K/V directly to arena,
+    // eliminating @qsa_append_kv and intermediate %keys/%values DRAM round-trip (0-ULP!).
+    command.concurrent {
+      command.serial {
+        command.launch @qsa_index_projection[%workload_count, %index_width](%span, %input, %index_key_weight, %index_key_raw) : [index, index](buffer, buffer, view<128x2048xbf16>, buffer)
+        kernel.launch @qsa_pool_prepare_blocks[%workload_count](%tail_origin, %coordinate_origin, %index_origin, %span, %mapping, %rows, %index_key_raw, %index_key_norm, %arena, %working) : [index](offset, offset, offset, buffer, buffer, buffer, buffer, view<128xf32>, buffer, buffer)
+        scf.if %publishes_coordinates {
+          kernel.launch @qsa_publish_coordinates_text[%neural_enabled](%tokens, %origin_capacity, %coordinate_origin, %inputs, %origins, %tail_origin, %span, %rows, %index_key_raw, %working) : [i1](index, index, offset, buffer, buffer, offset, buffer, buffer, buffer, buffer)
+        } else {
+          kernel.launch @qsa_publish_tail[%neural_enabled](%tail_origin, %span, %rows, %index_key_raw, %working) : [i1](offset, buffer, buffer, buffer, buffer)
+        }
+      }
+      kernel.launch @qsa_fused_attn_k_append[%workload_count](%key_origin, %span, %mapping, %rows, %input, %key_weight, %key_norm, %arena) : [index](offset, buffer, buffer, buffer, buffer, view<512x64x34xi8>, view<256xf32>, buffer)
+      kernel.launch @qsa_fused_attn_v_append[%workload_count](%value_origin, %span, %mapping, %rows, %input, %value_weight, %arena) : [index](offset, buffer, buffer, buffer, buffer, view<512x64x34xi8>, buffer)
+    }
+  } else {
+  // 3-way command.concurrent (Gufo 7.3/7.4 MIT; 100% disjoint outputs: index_key_raw, keys, values):
+  command.concurrent {
+    command.launch @qsa_index_projection[%workload_count, %index_width](%span, %input, %index_key_weight, %index_key_raw) : [index, index](buffer, buffer, view<128x2048xbf16>, buffer)
+    template.apply<@flash_next.project_dense_q8>(%dense_weight_layout0, %workload_count, %hidden_width, %small_width, %key_weight_blocks, %span, %input, %key_weight_shaped, %keys) : (i1, index, index, index, index, buffer, buffer, view<[%small_width]x[%key_weight_blocks]x34xi8>, buffer)
+    template.apply<@flash_next.project_dense_q8>(%dense_weight_layout1, %workload_count, %hidden_width, %small_width, %value_weight_blocks, %span, %input, %value_weight_shaped, %values) : (i1, index, index, index, index, buffer, buffer, view<[%small_width]x[%value_weight_blocks]x34xi8>, buffer)
+  }
+  // Concurrent publish/pool + KV append + index_query prefetch (100% disjoint arena planes):
+  command.concurrent {
+    command.launch @flash_next_capture_inputs[%neural_enabled, %capture_prefix, %index_key_bytes](%span, %index_key_raw, %capture) : [i1, offset, offset](buffer, buffer, buffer)
+    kernel.launch @flash_next_prefetch[%append_chunks](%c0_chunk, %index_query_weight, %sink) : [index](index, view<512x2048xbf16>, buffer)
+    command.serial {
+      scf.if %mixed {
+        scf.if %remapped {
+          kernel.launch @qsa_pool_prepare_blocks_remapped[%workload_count](%tokens, %origin_capacity, %inputs, %origins, %tail_origin, %coordinate_origin, %index_origin, %span, %mapping, %rows, %index_key_raw, %index_key_norm, %arena, %working) : [index](index, index, buffer, buffer, offset, offset, offset, buffer, buffer, buffer, buffer, view<128xf32>, buffer, buffer)
+        } else {
+          kernel.launch @qsa_pool_prepare_blocks_mixed[%workload_count](%tokens, %origin_capacity, %inputs, %origins, %tail_origin, %coordinate_origin, %index_origin, %span, %mapping, %rows, %index_key_raw, %index_key_norm, %arena, %working) : [index](index, index, buffer, buffer, offset, offset, offset, buffer, buffer, buffer, buffer, view<128xf32>, buffer, buffer)
+        }
+      } else {
+        kernel.launch @qsa_pool_prepare_blocks[%workload_count](%tail_origin, %coordinate_origin, %index_origin, %span, %mapping, %rows, %index_key_raw, %index_key_norm, %arena, %working) : [index](offset, offset, offset, buffer, buffer, buffer, buffer, view<128xf32>, buffer, buffer)
+      }
+      scf.if %publishes_coordinates {
+        scf.if %mixed {
+          scf.if %remapped {
+            kernel.launch @qsa_publish_coordinates_remapped[%neural_enabled](%tokens, %origin_capacity, %coordinate_origin, %inputs, %origins, %tail_origin, %span, %rows, %index_key_raw, %working) : [i1](index, index, offset, buffer, buffer, offset, buffer, buffer, buffer, buffer)
+          } else {
+            kernel.launch @qsa_publish_coordinates_mixed[%neural_enabled](%tokens, %origin_capacity, %coordinate_origin, %inputs, %origins, %tail_origin, %span, %rows, %index_key_raw, %working) : [i1](index, index, offset, buffer, buffer, offset, buffer, buffer, buffer, buffer)
+          }
+        } else {
+          kernel.launch @qsa_publish_coordinates_text[%neural_enabled](%tokens, %origin_capacity, %coordinate_origin, %inputs, %origins, %tail_origin, %span, %rows, %index_key_raw, %working) : [i1](index, index, offset, buffer, buffer, offset, buffer, buffer, buffer, buffer)
+        }
+      } else {
+        kernel.launch @qsa_publish_tail[%neural_enabled](%tail_origin, %span, %rows, %index_key_raw, %working) : [i1](offset, buffer, buffer, buffer, buffer)
+      }
+    }
+    command.serial {
+      scf.if %mixed {
+        scf.if %remapped {
+          kernel.launch @qsa_append_kv_remapped[%neural_enabled](%tokens, %origin_capacity, %inputs, %origins, %key_origin, %value_origin, %span, %mapping, %rows, %keys, %values, %key_norm, %arena) : [i1](index, index, buffer, buffer, offset, offset, buffer, buffer, buffer, buffer, buffer, view<256xf32>, buffer)
+        } else {
+          kernel.launch @qsa_append_kv_mixed[%neural_enabled](%tokens, %origin_capacity, %inputs, %origins, %key_origin, %value_origin, %span, %mapping, %rows, %keys, %values, %key_norm, %arena) : [i1](index, index, buffer, buffer, offset, offset, buffer, buffer, buffer, buffer, buffer, view<256xf32>, buffer)
+        }
+      } else {
+        kernel.launch @qsa_append_kv[%neural_enabled](%key_origin, %value_origin, %span, %mapping, %rows, %keys, %values, %key_norm, %arena) : [i1](offset, offset, buffer, buffer, buffer, buffer, buffer, view<256xf32>, buffer)
+      }
+    }
+  }
+  }
+  command.return
+}
+
+command.def public @flash_next_qsa_attention(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %mixed_inputs: index) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %arena: buffer, %working: buffer, %output: buffer, %capture: buffer, %inputs: buffer) {
+  %remapped = scalar.constant false : i1
+  %capacity = config.get @flash_next.token_count : index
+  command.launch @flash_next_qsa_append[%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin, %mixed_inputs, %remapped, %capacity](%parameters, %span, %mapping, %rows, %input, %arena, %working, %capture, %inputs, %span) : [index, index, offset, offset, offset, offset, index, i1, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @flash_next_qsa_queries[%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin, %mixed_inputs, %remapped, %capacity](%parameters, %span, %mapping, %rows, %input, %arena, %output, %capture, %inputs, %span) : [index, index, offset, offset, offset, offset, index, i1, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %mixed_inputs: index, %remapped: i1, %origin_capacity: index) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %arena: buffer, %output: buffer, %capture: buffer, %inputs: buffer, %origins: buffer) {
+  %empty_count = index.constant 0 : index
+  %neural_enabled = index.cmp ne, %workload_count, %empty_count : index
+  %plain = index.constant 0 : index
+  %mixed = index.cmp ne, %mixed_inputs, %plain : index
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %c4 = index.constant 4 : index
+  %c24 = index.constant 16 : index
+  %index_width = index.constant 128 : index
+  %head_width = index.constant 256 : index
+  %small_width = index.constant 512 : index
+  %hidden_width = index.constant 2048 : index
+  %output_width = index.constant 4096 : index
+  %query_gate_width = index.constant 8192 : index
+  %small_row_bytes = index.constant 1024 : offset
+  %query_row_bytes = index.constant 16384 : offset
+  %small_bytes = index.scale %tokens, %small_row_bytes : index, offset -> offset
+  %query_bytes = index.scale %tokens, %query_row_bytes : index, offset -> offset
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %index_query_raw = buffer.alloca<global> align(256) %small_bytes : buffer
+  %index_query = buffer.alloca<global> align(256) %small_bytes : buffer
+  %query_gate = buffer.alloca<global> align(256) %query_bytes : buffer
+  %query = buffer.alloca<global> align(256) %output_bytes : buffer
+  // Selection consumes every score before attention writes its first output.
+  %workspace = buffer.alloca<global> align(256) %workspace_bytes : buffer
+  %selection_row_bytes = index.constant 2048 : offset
+  %selection_bytes = index.scale %tokens, %selection_row_bytes : index, offset -> offset
+  %selected = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %index_query_weight = command.parameter %parameters, "blk.{}.indexer.q_proj.weight"[%layer] : view<512x2048xbf16>
+  %index_query_norm = command.parameter %parameters, "blk.{}.indexer.q_norm.weight"[%layer] : view<128xf32>
+  %query_weight = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<8192x64x34xi8>
+  %query_norm = command.parameter %parameters, "blk.{}.attn_q_norm.weight"[%layer] : view<256xf32>
+  %output_weight = command.parameter %parameters, "blk.{}.attn_output.weight"[%layer] : view<2048x128x34xi8>
+  // Decode warm-up (decode_prefetch): the index-query preparation warms the
+  // attn_q head; the query preparation, scoring, selection and attention warm
+  // the first 64 of attn_output's 255 chunks for the output projection.
+  %c0_chunk = index.constant 0 : index
+  %c8_chunk = index.constant 8 : index
+  %c12_chunk = index.constant 12 : index
+  %c24_chunk = index.constant 24 : index
+  %c32_chunk = index.constant 32 : index
+  %index_prepare_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c12_chunk) : (index, index) -> (index)
+  %query_prepare_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c12_chunk) : (index, index) -> (index)
+  %score_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c12_chunk) : (index, index) -> (index)
+  %select_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c8_chunk) : (index, index) -> (index)
+  %attention_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %c32_chunk) : (index, index) -> (index)
+  %sink_bytes = index.constant 16 : offset
+  %sink = buffer.alloca<global> align(16) %sink_bytes : buffer
+  %dot_packet = config.get @flash_next.dot_packet : index
+  %is_dot_stage = index.cmp ne, %dot_packet, %empty_count : index
+  %narrow_score_limit = index.constant 31 : index
+  %small_cap = index.cmp ule, %tokens, %narrow_score_limit : index
+  %stage_is_narrow = scalar.ori %is_dot_stage, %small_cap : i1
+  // 8-block group-max scratch for narrow decode/verify (<=31 rows):
+  // 32 rows * (context_capacity / 32) * 4 B = 4 * context_capacity B (1 MiB @ 256k).
+  %gmax_row_bytes = index.constant 4 : offset
+  %gmax_bytes = index.scale %capacity, %gmax_row_bytes : index, offset -> offset
+  %gmax_buf = buffer.alloca<global> align(256) %gmax_bytes : buffer
+  %query_zero = index.constant 0 : index
+  %matrix_threshold = index.constant 32 : index
+  %matrix_cohort = index.cmp uge, %workload_count, %matrix_threshold : index
+  %query_weight_block_size = index.constant 32 : index
+  %query_weight_blocks = index.div %hidden_width, %query_weight_block_size : index
+  %query_weight_shaped = view.refine %query_weight : view<8192x64x34xi8> -> view<[%query_gate_width]x[%query_weight_blocks]x34xi8>
+  %dense_weight_layout2 = scalar.constant true : i1
+  // Compile-time stage_is_narrow (dot_packet != 0: single/short_verify 1..31 rows):
+  // overlap disjoint (index_q + prepare_queries + regq + select_narrow pruned8)
+  // concurrently with (attn_q + prepare_queries) — 2 score/select launches/layer
+  // instead of 36, 0-ULP identical to wide pflong scoring!
+  scf.if %stage_is_narrow {
+    command.concurrent {
+      command.serial {
+        command.launch @qsa_index_projection[%workload_count, %small_width](%span, %input, %index_query_weight, %index_query_raw) : [index, index](buffer, buffer, view<512x2048xbf16>, buffer)
+        scf.if %mixed {
+          scf.if %remapped {
+            kernel.launch @qsa_prepare_queries_remapped[%neural_enabled, %c4](%tokens, %origin_capacity, %inputs, %origins, %index_width, %c4, %index_width, %span, %mapping, %index_query_raw, %index_query_norm, %index_query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+          } else {
+            kernel.launch @qsa_prepare_queries_mixed[%neural_enabled, %c4](%tokens, %origin_capacity, %inputs, %origins, %index_width, %c4, %index_width, %span, %mapping, %index_query_raw, %index_query_norm, %index_query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+          }
+        } else {
+          kernel.launch @qsa_prepare_queries[%neural_enabled, %c4](%index_width, %c4, %index_width, %span, %mapping, %index_query_raw, %index_query_norm, %index_query) : [i1, index](index, index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+        }
+        kernel.launch @qsa_score_regq[%workload_count](%query_zero, %index_origin, %span, %mapping, %rows, %index_query, %arena, %workspace, %gmax_buf) : [index](index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+        kernel.launch @qsa_select_blocks_narrow[%workload_count](%query_zero, %span, %mapping, %workspace, %gmax_buf, %selected) : [index](index, buffer, buffer, buffer, buffer, buffer)
+      }
+      command.serial {
+        template.apply<@flash_next.project_dense_q8>(%dense_weight_layout2, %workload_count, %hidden_width, %query_gate_width, %query_weight_blocks, %span, %input, %query_weight_shaped, %query_gate) : (i1, index, index, index, index, buffer, buffer, view<[%query_gate_width]x[%query_weight_blocks]x34xi8>, buffer)
+        scf.if %mixed {
+          scf.if %remapped {
+            kernel.launch @qsa_prepare_queries_remapped[%neural_enabled, %c24](%tokens, %origin_capacity, %inputs, %origins, %head_width, %c24, %small_width, %span, %mapping, %query_gate, %query_norm, %query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<256xf32>, buffer)
+          } else {
+            kernel.launch @qsa_prepare_queries_mixed[%neural_enabled, %c24](%tokens, %origin_capacity, %inputs, %origins, %head_width, %c24, %small_width, %span, %mapping, %query_gate, %query_norm, %query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<256xf32>, buffer)
+          }
+        } else {
+          kernel.launch @qsa_prepare_queries[%neural_enabled, %c24](%head_width, %c24, %small_width, %span, %mapping, %query_gate, %query_norm, %query) : [i1, index](index, index, index, buffer, buffer, buffer, view<256xf32>, buffer)
+        }
+      }
+    }
+  } else {
+    command.launch @qsa_index_projection[%workload_count, %small_width](%span, %input, %index_query_weight, %index_query_raw) : [index, index](buffer, buffer, view<512x2048xbf16>, buffer)
+    command.concurrent {
+      kernel.launch @flash_next_prefetch[%index_prepare_chunks](%c0_chunk, %query_weight, %sink) : [index](index, view<8192x64x34xi8>, buffer)
+      command.serial {
+        scf.if %mixed {
+          scf.if %remapped {
+            kernel.launch @qsa_prepare_queries_remapped[%neural_enabled, %c4](%tokens, %origin_capacity, %inputs, %origins, %index_width, %c4, %index_width, %span, %mapping, %index_query_raw, %index_query_norm, %index_query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+          } else {
+            kernel.launch @qsa_prepare_queries_mixed[%neural_enabled, %c4](%tokens, %origin_capacity, %inputs, %origins, %index_width, %c4, %index_width, %span, %mapping, %index_query_raw, %index_query_norm, %index_query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+          }
+        } else {
+          kernel.launch @qsa_prepare_queries[%neural_enabled, %c4](%index_width, %c4, %index_width, %span, %mapping, %index_query_raw, %index_query_norm, %index_query) : [i1, index](index, index, index, buffer, buffer, buffer, view<128xf32>, buffer)
+        }
+      }
+    }
+    %wide_q_cfg = config.get @flash_next.wide_stage : index
+    %is_wide_q = index.cmp ne, %wide_q_cfg, %plain : index
+    %true_q = scalar.constant true : i1
+    %not_mixed_q = scalar.xori %mixed, %true_q : i1
+    %c128_q = index.constant 128 : index
+    %tok_ge128_q = index.cmp uge, %tokens, %c128_q : index
+    %fuse_q_0 = scalar.andi %is_wide_q, %not_mixed_q : i1
+    %use_fused_q = scalar.andi %fuse_q_0, %tok_ge128_q : i1
+    scf.if %use_fused_q {
+      // Gufo PR #1614 (MIT) fused attn_q + inline RMSNorm-256 + RoPE-64 -> %query + %query_gate (1 launch, 0-ULP!).
+      kernel.launch @qsa_fused_attn_q_norm_rope[%workload_count](%span, %mapping, %input, %query_weight, %query_norm, %query, %query_gate) : [index](buffer, buffer, buffer, view<8192x64x34xi8>, view<256xf32>, buffer, buffer)
+    } else {
+    template.apply<@flash_next.project_dense_q8>(%dense_weight_layout2, %workload_count, %hidden_width, %query_gate_width, %query_weight_blocks, %span, %input, %query_weight_shaped, %query_gate) : (i1, index, index, index, index, buffer, buffer, view<[%query_gate_width]x[%query_weight_blocks]x34xi8>, buffer)
+    command.concurrent {
+      kernel.launch @flash_next_prefetch[%query_prepare_chunks](%c0_chunk, %output_weight, %sink) : [index](index, view<2048x128x34xi8>, buffer)
+      command.serial {
+        scf.if %mixed {
+          scf.if %remapped {
+            kernel.launch @qsa_prepare_queries_remapped[%neural_enabled, %c24](%tokens, %origin_capacity, %inputs, %origins, %head_width, %c24, %small_width, %span, %mapping, %query_gate, %query_norm, %query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<256xf32>, buffer)
+          } else {
+            kernel.launch @qsa_prepare_queries_mixed[%neural_enabled, %c24](%tokens, %origin_capacity, %inputs, %origins, %head_width, %c24, %small_width, %span, %mapping, %query_gate, %query_norm, %query) : [i1, index](index, index, buffer, buffer, index, index, index, buffer, buffer, buffer, view<256xf32>, buffer)
+          }
+        } else {
+          kernel.launch @qsa_prepare_queries[%neural_enabled, %c24](%head_width, %c24, %small_width, %span, %mapping, %query_gate, %query_norm, %query) : [i1, index](index, index, index, buffer, buffer, buffer, view<256xf32>, buffer)
+        }
+      }
+    }
+    }
+    %c512_fused = index.constant 512 : index
+    %c65536_fused = index.constant 131072 : index
+    %fused_tok_ok = index.cmp uge, %tokens, %c512_fused : index
+    %fused_cap_ok = index.cmp uge, %capacity, %c65536_fused : index
+    %fused_capable = scalar.andi %fused_tok_ok, %fused_cap_ok : i1
+    %narrow_packet = index.cmp ule, %workload_count, %narrow_score_limit : index
+    %narrow_rows = scf.select %narrow_packet, %workload_count, %query_zero : index
+    %wide_workload = scf.select %narrow_packet, %query_zero, %workload_count : index
+    kernel.launch @qsa_score_regq[%narrow_rows](%query_zero, %index_origin, %span, %mapping, %rows, %index_query, %arena, %workspace, %gmax_buf) : [index](index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qsa_select_blocks_narrow[%narrow_rows](%query_zero, %span, %mapping, %workspace, %gmax_buf, %selected) : [index](index, buffer, buffer, buffer, buffer, buffer)
+    scf.if %fused_capable {
+      %c8192_st = index.constant 8192 : index
+      %c512_st = index.constant 512 : index
+      %c1024_st = index.constant 1024 : index
+      %wide_tok_st = index.cmp ugt, %tokens, %c8192_st : index
+      %short_cap_pref = scf.select %wide_tok_st, %c1024_st, %c512_st : index
+      %c65536_st = index.constant 65536 : index
+      %ws_i_qa = index.cast %workspace_bytes : offset to index
+      %short_max_ws = index.div %ws_i_qa, %c65536_st : index
+      %short_cap_ws = index.min %short_cap_pref, %short_max_ws : index
+      %short_tile = index.min %tokens, %short_cap_ws : index
+      scf.for %query_begin = [%query_zero to %tokens step %short_tile] unroll {
+        %tile_rows = func.call pure @qsa_tile_rows(%wide_workload, %query_begin, %short_tile) : (index, index, index) -> (index)
+        command.concurrent {
+          kernel.launch @flash_next_prefetch[%score_chunks](%c12_chunk, %output_weight, %sink) : [index](index, view<2048x128x34xi8>, buffer)
+          kernel.launch @qsa_score_tiled_short_tops[%tile_rows](%short_tile, %query_begin, %index_origin, %span, %mapping, %rows, %index_query, %arena, %workspace) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+        }
+        command.concurrent {
+          kernel.launch @flash_next_prefetch[%select_chunks](%c24_chunk, %output_weight, %sink) : [index](index, view<2048x128x34xi8>, buffer)
+          kernel.launch @qsa_select_blocks_short[%tile_rows](%short_tile, %query_begin, %span, %mapping, %workspace, %selected) : [index](index, index, buffer, buffer, buffer, buffer)
+        }
+      }
+      %fused_tile = index.constant 1024 : index
+      scf.for %f_begin = [%query_zero to %tokens step %fused_tile] unroll {
+        %f_rows = func.call pure @qsa_tile_rows(%wide_workload, %f_begin, %fused_tile) : (index, index, index) -> (index)
+        kernel.launch @qsa_score_fused_sample[%f_rows](%f_begin, %index_origin, %span, %rows, %index_query, %arena, %workspace) : [index](index, offset, buffer, buffer, buffer, buffer, buffer)
+        kernel.launch @qsa_select_fused_thresh[%f_rows](%f_begin, %span, %mapping, %workspace) : [index](index, buffer, buffer, buffer)
+        kernel.launch @qsa_score_fused_filter[%f_rows](%f_begin, %index_origin, %span, %rows, %index_query, %arena, %workspace) : [index](index, offset, buffer, buffer, buffer, buffer, buffer)
+        kernel.launch @qsa_select_fused_survivors[%f_rows](%f_begin, %span, %mapping, %workspace, %selected) : [index](index, buffer, buffer, buffer, buffer)
+        kernel.launch @qsa_select_fused_fallback[%f_rows](%index_origin, %mapping, %rows, %index_query, %arena, %workspace, %selected) : [index](offset, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
+    } else {
+      scf.for %query_begin = [%query_zero to %tokens step %query_capacity] unroll {
+        %tile_rows = func.call pure @qsa_tile_rows(%wide_workload, %query_begin, %query_capacity) : (index, index, index) -> (index)
+        command.concurrent {
+          kernel.launch @flash_next_prefetch[%score_chunks](%c12_chunk, %output_weight, %sink) : [index](index, view<2048x128x34xi8>, buffer)
+          kernel.launch @qsa_score_tiled_tops[%tile_rows](%query_begin, %index_origin, %span, %mapping, %rows, %index_query, %arena, %workspace) : [index](index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+        }
+        command.concurrent {
+          kernel.launch @flash_next_prefetch[%select_chunks](%c24_chunk, %output_weight, %sink) : [index](index, view<2048x128x34xi8>, buffer)
+          kernel.launch @qsa_select_blocks[%tile_rows](%query_begin, %span, %mapping, %workspace, %selected) : [index](index, buffer, buffer, buffer, buffer)
+        }
+      }
+    }
+  }
+  // Unified fixed-16-partition per-token 12-head WMMA QSA attention.
+  // Both >=32 (@qsa_attention_prefill) and <32 (@qsa_split_attention) run the
+  // exact same 4-wave WMMA K*Q, hi/lo BF16 P*V, 4-block chunking, and 0..15
+  // partition merge order for 0-ULP split invariance across all packet sizes.
+  %prefill_tokens = scf.select %matrix_cohort, %workload_count, %query_zero : index
+  %split_tokens = scf.select %matrix_cohort, %query_zero, %workload_count : index
+  %one_query = index.constant 1 : index
+  %split_limit = index.sub %matrix_threshold, %one_query : index
+  %maximum_split = index.min %tokens, %split_limit : index
+  %can_prefill = index.cmp uge, %tokens, %matrix_threshold : index
+  %wide_mode_a = config.get @flash_next.wide_stage : index
+  %is_wide_a = index.cmp ne, %wide_mode_a, %query_zero : index
+  scf.if %is_wide_a {
+    command.launch @qsa_prefill_attention[%workload_count, %key_origin, %value_origin](%span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    command.concurrent {
+      kernel.launch @flash_next_prefetch[%attention_chunks](%c32_chunk, %output_weight, %sink) : [index](index, view<2048x128x34xi8>, buffer)
+      command.serial {
+        scf.if %can_prefill {
+          kernel.launch @qsa_attention_prefill_b256[%prefill_tokens](%key_origin, %value_origin, %span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+        }
+      }
+      command.launch @qsa_split_attention[%split_tokens, %maximum_split, %key_origin, %value_origin](%span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  }
+  %output_weight_block_size = index.constant 32 : index
+  %output_weight_blocks = index.div %output_width, %output_weight_block_size : index
+  %output_weight_shaped = view.refine %output_weight : view<2048x128x34xi8> -> view<[%hidden_width]x[%output_weight_blocks]x34xi8>
+  %dense_weight_layout3 = scalar.constant true : i1
+  template.apply<@flash_next.project_dense_q8>(%dense_weight_layout3, %workload_count, %output_width, %hidden_width, %output_weight_blocks, %span, %workspace, %output_weight_shaped, %output) : (i1, index, index, index, index, buffer, buffer, view<[%hidden_width]x[%output_weight_blocks]x34xi8>, buffer)
+  command.return
+}

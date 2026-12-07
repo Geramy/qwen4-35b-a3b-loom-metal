@@ -1,0 +1,585 @@
+// GDN QKV projections from the prepared K2560 code/scale planes.
+// Unified F16 WMMA across ALL M = 1..32768 (0.000 ULP bitwise identical across
+// @flash_next_project_qkv_le8, @flash_next_project_qkv, and @gdn_fused_projection
+// @gdn_register_contract; NMSE = 4.3e-8 vs F64, zero F16 saturation on RMSNorm
+// activations & Q8_0 weights).
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+func.decl @flash_next_gdn_decode_clear(%counter_words: index, %thread: index, %counters: buffer)
+
+metal.target<apple9> @flash_next_qkv_wave32 {subgroup_size = 32}
+
+func.def inline @flash_next_qkv_f16_1w_m4(%tokens: index, %outputs: index, %first: index, %end: index, %ch_base: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c80 = index.constant 64 : index
+  %cnr = index.constant 4 : index
+  %lane = kernel.subgroup.lane.id : index
+  %lid = index.rem %lane, %c16 : index
+  %lhalf = index.div %lane, %c16 : index
+  %is_hi = index.cmp ne, %lhalf, %c0 : index
+  %is_lo = index.cmp eq, %lhalf, %c0 : index
+  %ch_raw = index.add %ch_base, %lid : index
+  %ch_live = index.cmp ult, %ch_raw, %outputs : index
+  %channel = scf.select %ch_live, %ch_raw, %c0 : index
+  %parity = index.rem %lid, %c2 : index
+  %want_p = scf.select %is_hi, %c1, %c0 : index
+  %p_ok = index.cmp eq, %parity, %want_p : index
+  %row_l = index.div %lid, %c2 : index
+  %row_in_m = index.cmp ult, %row_l, %cnr : index
+  %tok = index.add %first, %row_l : index
+  %tok_lv = index.cmp ult, %tok, %end : index
+  %a_live0 = scalar.andi %p_ok, %row_in_m : i1
+  %a_live = scalar.andi %a_live0, %tok_lv : i1
+  %safe_tok = scf.select %a_live, %tok, %c0 : index
+  %in_row_bytes = index.constant 4096 : offset
+  %in_org = index.scale %safe_tok, %in_row_bytes : index, offset -> offset
+  %ch_grp = index.div %channel, %c4 : index
+  %in_grp = index.rem %channel, %c4 : index
+  %group_bytes = index.constant 8704 : offset
+  %code_plane_bytes = index.constant 512 : offset
+  %scale_bytes = index.constant 2 : offset
+  %code_row_bytes = index.constant 32 : offset
+  %half_code_bytes = index.constant 16 : offset
+  %blk_in_bytes = index.constant 64 : offset
+  %grp_delta = index.scale %ch_grp, %group_bytes : index, offset -> offset
+  %code_plane = index.add %grp_delta, %code_plane_bytes : offset
+  %k_half = scf.select %is_hi, %c16, %c0 : index
+  %z16b = vector.splatf 0.0 : vector<16xbf16>
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %z8_frag = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+  %amask = vector.splat %a_live : vector<16xi1>
+  %x16 = scalar.constant 16 : i32
+  %w32 = scalar.constant 32 : i32
+  %acc = scf.for %b = [%c0 to %c80 step %c1](%run = %z8 : vector<8xf32>) -> (vector<8xf32>) pipeline(%c2) {
+    %block_row = index.madd %b, %c4, %in_grp : index
+    %sd = index.scale %block_row, %scale_bytes : index, offset -> offset
+    %cd = index.scale %block_row, %code_row_bytes : index, offset -> offset
+    %so = index.add %grp_delta, %sd : offset
+    %cb = index.add %code_plane, %cd : offset
+    %ch_hi = index.add %cb, %half_code_bytes : offset
+    %co = scf.select %is_hi, %ch_hi, %cb : offset
+    %sv = buffer.view %weight[%so] : buffer -> view<1xf16>
+    %cv = buffer.view %weight[%co] : buffer -> view<16xi8>
+    %hs = view.load %sv[0] : view<1xf16> -> f16
+    %sc = scalar.extf %hs : f16 to f32
+    %scv = vector.splat %sc : vector<8xf32>
+    %c16_i8 = vector.load %cv[0] : view<16xi8> -> vector<16xi8>
+    %b16 = vector.sitofp %c16_i8 : vector<16xi8> to vector<16xbf16>
+    %b_in_off = index.scale %b, %blk_in_bytes : index, offset -> offset
+    %in_blk_org = index.add %in_org, %b_in_off : offset
+    %in_blk_v = buffer.view %input[%in_blk_org] : buffer -> view<32xbf16>
+    %ra_bf = vector.load %in_blk_v[%k_half] : view<32xbf16> -> vector<16xbf16>
+    %a16 = vector.select %amask, %ra_bf, %z16b : vector<16xbf16>
+    %la = vector.fragment<lhs> %a16 shape [%c16, %c16] : vector<16xbf16>
+    %rb = vector.fragment<rhs> %b16 shape [%c16, %c16] : vector<16xbf16>
+    %d0 = vector.mma %la, %rb, %z8_frag : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %dl_0 = vector.extract %d0[0] : vector<8xf32> -> f32
+    %dp_0, %_p1_0 = kernel.subgroup.shuffle<xor> %dl_0, %x16, %w32 : f32, i32, i32
+    %v1_0 = vector.insert %dp_0 into %z8[0] : f32, vector<8xf32>
+    %dl_1 = vector.extract %d0[1] : vector<8xf32> -> f32
+    %dp_1, %_p1_1 = kernel.subgroup.shuffle<xor> %dl_1, %x16, %w32 : f32, i32, i32
+    %v1_1 = vector.insert %dp_1 into %v1_0[1] : f32, vector<8xf32>
+    %dl_2 = vector.extract %d0[2] : vector<8xf32> -> f32
+    %dp_2, %_p1_2 = kernel.subgroup.shuffle<xor> %dl_2, %x16, %w32 : f32, i32, i32
+    %v1_2 = vector.insert %dp_2 into %v1_1[2] : f32, vector<8xf32>
+    %dl_3 = vector.extract %d0[3] : vector<8xf32> -> f32
+    %dp_3, %_p1_3 = kernel.subgroup.shuffle<xor> %dl_3, %x16, %w32 : f32, i32, i32
+    %v1_3 = vector.insert %dp_3 into %v1_2[3] : f32, vector<8xf32>
+    %init1 = vector.fragment<init> %v1_3 shape [%c16, %c16] : vector<8xf32>
+    %d1 = vector.mma %la, %rb, %init1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %dh_0 = vector.extract %d1[0] : vector<8xf32> -> f32
+    %dq_0, %_p2_0 = kernel.subgroup.shuffle<xor> %dh_0, %x16, %w32 : f32, i32, i32
+    %v2_0 = vector.insert %dq_0 into %z8[0] : f32, vector<8xf32>
+    %dh_1 = vector.extract %d1[1] : vector<8xf32> -> f32
+    %dq_1, %_p2_1 = kernel.subgroup.shuffle<xor> %dh_1, %x16, %w32 : f32, i32, i32
+    %v2_1 = vector.insert %dq_1 into %v2_0[1] : f32, vector<8xf32>
+    %dh_2 = vector.extract %d1[2] : vector<8xf32> -> f32
+    %dq_2, %_p2_2 = kernel.subgroup.shuffle<xor> %dh_2, %x16, %w32 : f32, i32, i32
+    %v2_2 = vector.insert %dq_2 into %v2_1[2] : f32, vector<8xf32>
+    %dh_3 = vector.extract %d1[3] : vector<8xf32> -> f32
+    %dq_3, %_p2_3 = kernel.subgroup.shuffle<xor> %dh_3, %x16, %w32 : f32, i32, i32
+    %v2_3 = vector.insert %dq_3 into %v2_2[3] : f32, vector<8xf32>
+    %nrun = vector.fmaf %v2_3, %scv, %run : vector<8xf32>
+    scf.yield %nrun : vector<8xf32>
+  }
+  %pub = scalar.andi %is_lo, %ch_live : i1
+  scf.if %pub {
+    %out_v = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%outputs]xbf16>
+    %cr_0 = index.constant 0 : index
+    %tok_0 = index.add %first, %cr_0 : index
+    %lv_0 = index.cmp ult, %tok_0, %end : index
+    scf.if %lv_0 {
+      %val_0 = vector.extract %acc[0] : vector<8xf32> -> f32
+      %bf_0 = scalar.fptrunc %val_0 : f32 to bf16
+      view.store %bf_0, %out_v[%tok_0, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_1 = index.constant 1 : index
+    %tok_1 = index.add %first, %cr_1 : index
+    %lv_1 = index.cmp ult, %tok_1, %end : index
+    scf.if %lv_1 {
+      %val_1 = vector.extract %acc[1] : vector<8xf32> -> f32
+      %bf_1 = scalar.fptrunc %val_1 : f32 to bf16
+      view.store %bf_1, %out_v[%tok_1, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_2 = index.constant 2 : index
+    %tok_2 = index.add %first, %cr_2 : index
+    %lv_2 = index.cmp ult, %tok_2, %end : index
+    scf.if %lv_2 {
+      %val_2 = vector.extract %acc[2] : vector<8xf32> -> f32
+      %bf_2 = scalar.fptrunc %val_2 : f32 to bf16
+      view.store %bf_2, %out_v[%tok_2, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_3 = index.constant 3 : index
+    %tok_3 = index.add %first, %cr_3 : index
+    %lv_3 = index.cmp ult, %tok_3, %end : index
+    scf.if %lv_3 {
+      %val_3 = vector.extract %acc[3] : vector<8xf32> -> f32
+      %bf_3 = scalar.fptrunc %val_3 : f32 to bf16
+      view.store %bf_3, %out_v[%tok_3, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+  }
+  func.return
+}
+
+func.def inline @flash_next_qkv_f16_1w_m8(%tokens: index, %outputs: index, %first: index, %end: index, %ch_base: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c80 = index.constant 64 : index
+  %cnr = index.constant 8 : index
+  %lane = kernel.subgroup.lane.id : index
+  %lid = index.rem %lane, %c16 : index
+  %lhalf = index.div %lane, %c16 : index
+  %is_hi = index.cmp ne, %lhalf, %c0 : index
+  %is_lo = index.cmp eq, %lhalf, %c0 : index
+  %ch_raw = index.add %ch_base, %lid : index
+  %ch_live = index.cmp ult, %ch_raw, %outputs : index
+  %channel = scf.select %ch_live, %ch_raw, %c0 : index
+  %parity = index.rem %lid, %c2 : index
+  %want_p = scf.select %is_hi, %c1, %c0 : index
+  %p_ok = index.cmp eq, %parity, %want_p : index
+  %row_l = index.div %lid, %c2 : index
+  %row_in_m = index.cmp ult, %row_l, %cnr : index
+  %tok = index.add %first, %row_l : index
+  %tok_lv = index.cmp ult, %tok, %end : index
+  %a_live0 = scalar.andi %p_ok, %row_in_m : i1
+  %a_live = scalar.andi %a_live0, %tok_lv : i1
+  %safe_tok = scf.select %a_live, %tok, %c0 : index
+  %in_row_bytes = index.constant 4096 : offset
+  %in_org = index.scale %safe_tok, %in_row_bytes : index, offset -> offset
+  %ch_grp = index.div %channel, %c4 : index
+  %in_grp = index.rem %channel, %c4 : index
+  %group_bytes = index.constant 8704 : offset
+  %code_plane_bytes = index.constant 512 : offset
+  %scale_bytes = index.constant 2 : offset
+  %code_row_bytes = index.constant 32 : offset
+  %half_code_bytes = index.constant 16 : offset
+  %blk_in_bytes = index.constant 64 : offset
+  %grp_delta = index.scale %ch_grp, %group_bytes : index, offset -> offset
+  %code_plane = index.add %grp_delta, %code_plane_bytes : offset
+  %k_half = scf.select %is_hi, %c16, %c0 : index
+  %z16b = vector.splatf 0.0 : vector<16xbf16>
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %z8_frag = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+  %amask = vector.splat %a_live : vector<16xi1>
+  %x16 = scalar.constant 16 : i32
+  %w32 = scalar.constant 32 : i32
+  %acc = scf.for %b = [%c0 to %c80 step %c1](%run = %z8 : vector<8xf32>) -> (vector<8xf32>) pipeline(%c2) {
+    %block_row = index.madd %b, %c4, %in_grp : index
+    %sd = index.scale %block_row, %scale_bytes : index, offset -> offset
+    %cd = index.scale %block_row, %code_row_bytes : index, offset -> offset
+    %so = index.add %grp_delta, %sd : offset
+    %cb = index.add %code_plane, %cd : offset
+    %ch_hi = index.add %cb, %half_code_bytes : offset
+    %co = scf.select %is_hi, %ch_hi, %cb : offset
+    %sv = buffer.view %weight[%so] : buffer -> view<1xf16>
+    %cv = buffer.view %weight[%co] : buffer -> view<16xi8>
+    %hs = view.load %sv[0] : view<1xf16> -> f16
+    %sc = scalar.extf %hs : f16 to f32
+    %scv = vector.splat %sc : vector<8xf32>
+    %c16_i8 = vector.load %cv[0] : view<16xi8> -> vector<16xi8>
+    %b16 = vector.sitofp %c16_i8 : vector<16xi8> to vector<16xbf16>
+    %b_in_off = index.scale %b, %blk_in_bytes : index, offset -> offset
+    %in_blk_org = index.add %in_org, %b_in_off : offset
+    %in_blk_v = buffer.view %input[%in_blk_org] : buffer -> view<32xbf16>
+    %ra_bf = vector.load %in_blk_v[%k_half] : view<32xbf16> -> vector<16xbf16>
+    %a16 = vector.select %amask, %ra_bf, %z16b : vector<16xbf16>
+    %la = vector.fragment<lhs> %a16 shape [%c16, %c16] : vector<16xbf16>
+    %rb = vector.fragment<rhs> %b16 shape [%c16, %c16] : vector<16xbf16>
+    %d0 = vector.mma %la, %rb, %z8_frag : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %dl_0 = vector.extract %d0[0] : vector<8xf32> -> f32
+    %dp_0, %_p1_0 = kernel.subgroup.shuffle<xor> %dl_0, %x16, %w32 : f32, i32, i32
+    %v1_0 = vector.insert %dp_0 into %z8[0] : f32, vector<8xf32>
+    %dl_1 = vector.extract %d0[1] : vector<8xf32> -> f32
+    %dp_1, %_p1_1 = kernel.subgroup.shuffle<xor> %dl_1, %x16, %w32 : f32, i32, i32
+    %v1_1 = vector.insert %dp_1 into %v1_0[1] : f32, vector<8xf32>
+    %dl_2 = vector.extract %d0[2] : vector<8xf32> -> f32
+    %dp_2, %_p1_2 = kernel.subgroup.shuffle<xor> %dl_2, %x16, %w32 : f32, i32, i32
+    %v1_2 = vector.insert %dp_2 into %v1_1[2] : f32, vector<8xf32>
+    %dl_3 = vector.extract %d0[3] : vector<8xf32> -> f32
+    %dp_3, %_p1_3 = kernel.subgroup.shuffle<xor> %dl_3, %x16, %w32 : f32, i32, i32
+    %v1_3 = vector.insert %dp_3 into %v1_2[3] : f32, vector<8xf32>
+    %dl_4 = vector.extract %d0[4] : vector<8xf32> -> f32
+    %dp_4, %_p1_4 = kernel.subgroup.shuffle<xor> %dl_4, %x16, %w32 : f32, i32, i32
+    %v1_4 = vector.insert %dp_4 into %v1_3[4] : f32, vector<8xf32>
+    %dl_5 = vector.extract %d0[5] : vector<8xf32> -> f32
+    %dp_5, %_p1_5 = kernel.subgroup.shuffle<xor> %dl_5, %x16, %w32 : f32, i32, i32
+    %v1_5 = vector.insert %dp_5 into %v1_4[5] : f32, vector<8xf32>
+    %dl_6 = vector.extract %d0[6] : vector<8xf32> -> f32
+    %dp_6, %_p1_6 = kernel.subgroup.shuffle<xor> %dl_6, %x16, %w32 : f32, i32, i32
+    %v1_6 = vector.insert %dp_6 into %v1_5[6] : f32, vector<8xf32>
+    %dl_7 = vector.extract %d0[7] : vector<8xf32> -> f32
+    %dp_7, %_p1_7 = kernel.subgroup.shuffle<xor> %dl_7, %x16, %w32 : f32, i32, i32
+    %v1_7 = vector.insert %dp_7 into %v1_6[7] : f32, vector<8xf32>
+    %init1 = vector.fragment<init> %v1_7 shape [%c16, %c16] : vector<8xf32>
+    %d1 = vector.mma %la, %rb, %init1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %dh_0 = vector.extract %d1[0] : vector<8xf32> -> f32
+    %dq_0, %_p2_0 = kernel.subgroup.shuffle<xor> %dh_0, %x16, %w32 : f32, i32, i32
+    %v2_0 = vector.insert %dq_0 into %z8[0] : f32, vector<8xf32>
+    %dh_1 = vector.extract %d1[1] : vector<8xf32> -> f32
+    %dq_1, %_p2_1 = kernel.subgroup.shuffle<xor> %dh_1, %x16, %w32 : f32, i32, i32
+    %v2_1 = vector.insert %dq_1 into %v2_0[1] : f32, vector<8xf32>
+    %dh_2 = vector.extract %d1[2] : vector<8xf32> -> f32
+    %dq_2, %_p2_2 = kernel.subgroup.shuffle<xor> %dh_2, %x16, %w32 : f32, i32, i32
+    %v2_2 = vector.insert %dq_2 into %v2_1[2] : f32, vector<8xf32>
+    %dh_3 = vector.extract %d1[3] : vector<8xf32> -> f32
+    %dq_3, %_p2_3 = kernel.subgroup.shuffle<xor> %dh_3, %x16, %w32 : f32, i32, i32
+    %v2_3 = vector.insert %dq_3 into %v2_2[3] : f32, vector<8xf32>
+    %dh_4 = vector.extract %d1[4] : vector<8xf32> -> f32
+    %dq_4, %_p2_4 = kernel.subgroup.shuffle<xor> %dh_4, %x16, %w32 : f32, i32, i32
+    %v2_4 = vector.insert %dq_4 into %v2_3[4] : f32, vector<8xf32>
+    %dh_5 = vector.extract %d1[5] : vector<8xf32> -> f32
+    %dq_5, %_p2_5 = kernel.subgroup.shuffle<xor> %dh_5, %x16, %w32 : f32, i32, i32
+    %v2_5 = vector.insert %dq_5 into %v2_4[5] : f32, vector<8xf32>
+    %dh_6 = vector.extract %d1[6] : vector<8xf32> -> f32
+    %dq_6, %_p2_6 = kernel.subgroup.shuffle<xor> %dh_6, %x16, %w32 : f32, i32, i32
+    %v2_6 = vector.insert %dq_6 into %v2_5[6] : f32, vector<8xf32>
+    %dh_7 = vector.extract %d1[7] : vector<8xf32> -> f32
+    %dq_7, %_p2_7 = kernel.subgroup.shuffle<xor> %dh_7, %x16, %w32 : f32, i32, i32
+    %v2_7 = vector.insert %dq_7 into %v2_6[7] : f32, vector<8xf32>
+    %nrun = vector.fmaf %v2_7, %scv, %run : vector<8xf32>
+    scf.yield %nrun : vector<8xf32>
+  }
+  %pub = scalar.andi %is_lo, %ch_live : i1
+  scf.if %pub {
+    %out_v = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%outputs]xbf16>
+    %cr_0 = index.constant 0 : index
+    %tok_0 = index.add %first, %cr_0 : index
+    %lv_0 = index.cmp ult, %tok_0, %end : index
+    scf.if %lv_0 {
+      %val_0 = vector.extract %acc[0] : vector<8xf32> -> f32
+      %bf_0 = scalar.fptrunc %val_0 : f32 to bf16
+      view.store %bf_0, %out_v[%tok_0, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_1 = index.constant 1 : index
+    %tok_1 = index.add %first, %cr_1 : index
+    %lv_1 = index.cmp ult, %tok_1, %end : index
+    scf.if %lv_1 {
+      %val_1 = vector.extract %acc[1] : vector<8xf32> -> f32
+      %bf_1 = scalar.fptrunc %val_1 : f32 to bf16
+      view.store %bf_1, %out_v[%tok_1, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_2 = index.constant 2 : index
+    %tok_2 = index.add %first, %cr_2 : index
+    %lv_2 = index.cmp ult, %tok_2, %end : index
+    scf.if %lv_2 {
+      %val_2 = vector.extract %acc[2] : vector<8xf32> -> f32
+      %bf_2 = scalar.fptrunc %val_2 : f32 to bf16
+      view.store %bf_2, %out_v[%tok_2, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_3 = index.constant 3 : index
+    %tok_3 = index.add %first, %cr_3 : index
+    %lv_3 = index.cmp ult, %tok_3, %end : index
+    scf.if %lv_3 {
+      %val_3 = vector.extract %acc[3] : vector<8xf32> -> f32
+      %bf_3 = scalar.fptrunc %val_3 : f32 to bf16
+      view.store %bf_3, %out_v[%tok_3, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_4 = index.constant 4 : index
+    %tok_4 = index.add %first, %cr_4 : index
+    %lv_4 = index.cmp ult, %tok_4, %end : index
+    scf.if %lv_4 {
+      %val_4 = vector.extract %acc[4] : vector<8xf32> -> f32
+      %bf_4 = scalar.fptrunc %val_4 : f32 to bf16
+      view.store %bf_4, %out_v[%tok_4, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_5 = index.constant 5 : index
+    %tok_5 = index.add %first, %cr_5 : index
+    %lv_5 = index.cmp ult, %tok_5, %end : index
+    scf.if %lv_5 {
+      %val_5 = vector.extract %acc[5] : vector<8xf32> -> f32
+      %bf_5 = scalar.fptrunc %val_5 : f32 to bf16
+      view.store %bf_5, %out_v[%tok_5, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_6 = index.constant 6 : index
+    %tok_6 = index.add %first, %cr_6 : index
+    %lv_6 = index.cmp ult, %tok_6, %end : index
+    scf.if %lv_6 {
+      %val_6 = vector.extract %acc[6] : vector<8xf32> -> f32
+      %bf_6 = scalar.fptrunc %val_6 : f32 to bf16
+      view.store %bf_6, %out_v[%tok_6, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+    %cr_7 = index.constant 7 : index
+    %tok_7 = index.add %first, %cr_7 : index
+    %lv_7 = index.cmp ult, %tok_7, %end : index
+    scf.if %lv_7 {
+      %val_7 = vector.extract %acc[7] : vector<8xf32> -> f32
+      %bf_7 = scalar.fptrunc %val_7 : f32 to bf16
+      view.store %bf_7, %out_v[%tok_7, %ch_raw] : bf16, view<[%tokens]x[%outputs]xbf16>
+    }
+  }
+  func.return
+}
+
+// Fast unified F16 M=1..8 GDN QKV projection (0 LDS, 0 barriers, 64-72 VGPR /
+// 100% occ Tier 16, 0-ULP identical to @gdn_register_contract 128x256 F16).
+kernel.def target(@flash_next_qkv_wave32) @flash_next_project_qkv_le8(%active_rows: index, %output_width: index) {
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %threads = index.constant 256 : index
+  %padded_channels = index.add %outputs, %c127 : index
+  %channels = index.div %padded_channels, %c128 : index
+  %padded = index.add %active_rows, %c7 : index
+  %batches = index.div %padded, %c8 : index
+  kernel.launch.config workgroups(%channels, %batches, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%row_capacity: index, %output_width: index, %counter_words: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer, %counter_arg: buffer) {
+  %span, %input, %weight, %output, %counters = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg, %counter_arg : buffer, buffer, buffer, buffer, buffer
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %tokens = index.assume %row_capacity [range(%row_capacity, 1, 32768)] : index
+  %header_origin = index.constant 0 : offset
+  %header = buffer.view %span[%header_origin] : buffer -> view<3xi32>
+  %count_word = view.load %header[0] : view<3xi32> -> i32
+  %count_value = index.cast %count_word : i32 to index
+  %end = index.assume %count_value [range(%count_value, 0, %tokens)] : index
+  %group = kernel.workgroup.id<x> : index
+  %batch = kernel.workgroup.id<y> : index
+  %c0_clear = index.constant 0 : index
+  %workitem = kernel.workitem.id<x> : index
+  %first_group = index.cmp eq, %group, %c0_clear : index
+  %first_batch = index.cmp eq, %batch, %c0_clear : index
+  %clears = scalar.andi %first_group, %first_batch : i1
+  scf.if %clears {
+    func.call @flash_next_gdn_decode_clear(%counter_words, %workitem, %counters) : (index, index, buffer)
+  }
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %first = index.mul %batch, %c8 : index
+  %active = index.cmp ult, %first, %end : index
+  scf.if %active {
+    %rem = index.sub %end, %first : index
+    %wave = kernel.subgroup.id : index
+    %wcol = index.madd %group, %c8, %wave : index
+    %ch_base = index.mul %wcol, %c16 : index
+    %valid = index.cmp ult, %ch_base, %outputs : index
+    scf.if %valid {
+      %le4 = index.cmp ule, %rem, %c4 : index
+      scf.if %le4 {
+        func.call @flash_next_qkv_f16_1w_m4(%tokens, %outputs, %first, %end, %ch_base, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+      } else {
+        func.call @flash_next_qkv_f16_1w_m8(%tokens, %outputs, %first, %end, %ch_base, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+      }
+    }
+  }
+  kernel.return
+}
+
+// Unified F16 M=9..127 GDN QKV projection: 64-channel x 32-token F16 WMMA tile
+// (0-ULP identical to @gdn_register_contract & @flash_next_project_qkv_le8).
+kernel.def target(@flash_next_qkv_wave32) @flash_next_project_qkv(%active_rows: index, %output_width: index) {
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %c32 = index.constant 32 : index
+  %c31 = index.constant 31 : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %c64 = index.constant 64 : index
+  %c63 = index.constant 63 : index
+  %padded_channels = index.add %outputs, %c63 : index
+  %channels = index.div %padded_channels, %c64 : index
+  %padded = index.add %active_rows, %c31 : index
+  %batches = index.div %padded, %c32 : index
+  kernel.launch.config workgroups(%channels, %batches, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%row_capacity: index, %output_width: index, %counter_words: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer, %counter_arg: buffer) {
+  %span, %input, %weight, %output, %counters = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg, %counter_arg : buffer, buffer, buffer, buffer, buffer
+  %inputs = index.constant 2048 : index
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %tokens = index.assume %row_capacity [range(%row_capacity, 1, 32768)] : index
+  %header_origin = index.constant 0 : offset
+  %header = buffer.view %span[%header_origin] : buffer -> view<3xi32>
+  %count_word = view.load %header[0] : view<3xi32> -> i32
+  %count_value = index.cast %count_word : i32 to index
+  %end = index.assume %count_value [range(%count_value, 0, %tokens)] : index
+  %group = kernel.workgroup.id<x> : index
+  %batch = kernel.workgroup.id<y> : index
+  %c0_clear = index.constant 0 : index
+  %workitem = kernel.workitem.id<x> : index
+  %first_group = index.cmp eq, %group, %c0_clear : index
+  %first_batch = index.cmp eq, %batch, %c0_clear : index
+  %clears = scalar.andi %first_group, %first_batch : i1
+  scf.if %clears {
+    func.call @flash_next_gdn_decode_clear(%counter_words, %workitem, %counters) : (index, index, buffer)
+  }
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c40 = index.constant 40 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %first = index.mul %batch, %c32 : index
+  %active = index.cmp ult, %first, %end : index
+  scf.if %active {
+    %live_rows = index.sub %end, %first : index
+    %short_tail = index.cmp ult, %live_rows, %c4 : index
+    %small_bucket = index.cmp ule, %end, %c4 : index
+    %small = scalar.ori %short_tail, %small_bucket : i1
+    scf.if %small {
+      %w_lt4 = index.cmp ult, %wave, %c4 : index
+      scf.if %w_lt4 {
+        %wave_col = index.madd %group, %c4, %wave : index
+        %channel_base = index.mul %wave_col, %c16 : index
+        %valid = index.cmp ult, %channel_base, %outputs : index
+        scf.if %valid {
+          func.call @flash_next_qkv_f16_1w_m4(%tokens, %outputs, %first, %end, %channel_base, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+        }
+      }
+    } else {
+      %matrix_first = index.mul %group, %c64 : index
+      %matrix_active = index.cmp ult, %matrix_first, %outputs : index
+      scf.if %matrix_active {
+        %origin = index.constant 0 : offset
+        %scale_bytes = index.constant 2 : offset
+        %weight_stage_bytes = index.constant 5120 : offset
+        %input_stage_bytes = index.constant 2560 : offset
+        %result_bytes = index.constant 8192 : offset
+        %wave_result_bytes = index.constant 1024 : offset
+        %blocks = index.div %inputs, %c32 : index
+        %channel_base = index.mul %group, %c64 : index
+        %wave_column = index.rem %wave, %c4 : index
+        %wave_channel = index.mul %wave_column, %c16 : index
+        %wave_row = index.div %wave, %c4 : index
+        %wave_token = index.mul %wave_row, %c16 : index
+        %scale_stage_bytes = index.constant 256 : offset
+        %weight_stage = buffer.alloca<workgroup> align(16) %weight_stage_bytes : buffer
+        %scale_stage = buffer.alloca<workgroup> align(16) %scale_stage_bytes : buffer
+        %input_stage = buffer.alloca<workgroup> align(16) %input_stage_bytes : buffer
+        %result_stage = buffer.alloca<workgroup> align(16) %result_bytes : buffer
+        %weight_view = buffer.view %weight_stage[%origin] : buffer -> view<64x40xbf16>
+        %scale_stage_view = buffer.view %scale_stage[%origin] : buffer -> view<64xf32>
+        %input_view = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%inputs]xbf16>
+        %input_stage_view = buffer.view %input_stage[%origin] : buffer -> view<32x40xbf16>
+        %weight_layout = encoding.layout.strided [1, %c40] : encoding<layout>
+        %weight_fragment = buffer.view %weight_stage[%origin] : buffer -> view<32x64xbf16, %weight_layout>
+        %wave_result_origin = index.scale %wave, %wave_result_bytes : index, offset -> offset
+        %result_fragment = buffer.view %result_stage[%wave_result_origin] : buffer -> view<16x16xf32>
+        %result_view = buffer.view %result_stage[%wave_result_origin] : buffer -> view<16x16xf32>
+        %output_view = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%outputs]xbf16>
+        %accumulator_zero = vector.splatf 0.0 : vector<8xf32>
+        %zero_codes = vector.splatf 0.0 : vector<4xbf16>
+        %sum = scf.for %block = [%c0 to %blocks step %c1](%acc = %accumulator_zero : vector<8xf32>) -> (vector<8xf32>) pipeline(%c2) {
+          %input_k = index.mul %block, %c32 : index
+          scf.for %packet_ordinal = [%c0 to %c2 step %c1] unroll {
+            %task = index.madd %packet_ordinal, %c256, %workitem : index
+            %row_group = index.div %task, %c64 : index
+            %within_group_row = index.rem %task, %c8 : index
+            %local_channel = index.madd %row_group, %c8, %within_group_row : index
+            %packet_group = index.div %task, %c8 : index
+            %packet = index.rem %packet_group, %c8 : index
+            %local_k = index.mul %packet, %c4 : index
+            %channel0 = index.add %channel_base, %local_channel : index
+            %valid_channel = index.cmp ult, %channel0, %outputs : index
+            %channel = scf.select %valid_channel, %channel0, %c0 : index
+            %channel_group = index.div %channel, %c4 : index
+            %within_group = index.rem %channel, %c4 : index
+            %group_block_bytes = index.constant 136 : offset
+            %group_bytes = index.scale %blocks, %group_block_bytes : index, offset -> offset
+            %group_scale_bytes = index.constant 8 : offset
+            %code_plane_bytes = index.scale %blocks, %group_scale_bytes : index, offset -> offset
+            %group_origin = index.scale %channel_group, %group_bytes : index, offset -> offset
+            %code_plane = index.add %group_origin, %code_plane_bytes : offset
+            %block_row = index.madd %block, %c4, %within_group : index
+            %scale_delta = index.scale %block_row, %scale_bytes : index, offset -> offset
+            %block_origin = index.add %group_origin, %scale_delta : offset
+            %code_row_bytes = index.constant 32 : offset
+            %code_delta = index.scale %block_row, %code_row_bytes : index, offset -> offset
+            %payload = index.add %code_plane, %code_delta : offset
+            %codes_view = buffer.view %weight[%payload] : buffer -> view<32xi8>
+            %codes = vector.load %codes_view[%local_k] : view<32xi8> -> vector<4xi8>
+            %bf_codes = vector.sitofp %codes : vector<4xi8> to vector<4xbf16>
+            vector.store %bf_codes, %weight_view[%local_channel, %local_k] : vector<4xbf16>, view<64x40xbf16>
+            %scale_view = buffer.view %weight[%block_origin] : buffer -> view<1xf16>
+            %half_scale = view.load %scale_view[%c0] : view<1xf16> -> f16
+            %f32_scale = scalar.extf %half_scale : f16 to f32
+            view.store %f32_scale, %scale_stage_view[%local_channel] : f32, view<64xf32>
+          }
+          %token_group = index.div %workitem, %c64 : index
+          %within_group_token = index.rem %workitem, %c8 : index
+          %local_token = index.madd %token_group, %c8, %within_group_token : index
+          %packet_group = index.div %workitem, %c8 : index
+          %packet = index.rem %packet_group, %c8 : index
+          %local_k = index.mul %packet, %c4 : index
+          %token = index.add %first, %local_token : index
+          %live = index.cmp ult, %token, %end : index
+          %safe_token = scf.select %live, %token, %c0 : index
+          %k = index.add %input_k, %local_k : index
+          %loaded = vector.load %input_view[%safe_token, %k] : view<[%tokens]x[%inputs]xbf16> -> vector<4xbf16>
+          %mask = vector.splat %live : vector<4xi1>
+          %selected = vector.select %mask, %loaded, %zero_codes : vector<4xbf16>
+          vector.store %selected, %input_stage_view[%local_token, %local_k] : vector<4xbf16>, view<32x40xbf16>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %weight0 = vector.fragment.load<rhs> %weight_fragment[%c0, %wave_channel] shape [%c16, %c16] : view<32x64xbf16, %weight_layout> -> vector<16xbf16>
+          %weight1 = vector.fragment.load<rhs> %weight_fragment[%c16, %wave_channel] shape [%c16, %c16] : view<32x64xbf16, %weight_layout> -> vector<16xbf16>
+          %input0 = vector.fragment.load<lhs> %input_stage_view[%wave_token, %c0] shape [%c16, %c16] : view<32x40xbf16> -> vector<16xbf16>
+          %input1 = vector.fragment.load<lhs> %input_stage_view[%wave_token, %c16] shape [%c16, %c16] : view<32x40xbf16> -> vector<16xbf16>
+          %z_frag_pq = vector.fragment<init> %accumulator_zero shape [%c16, %c16] : vector<8xf32>
+          %half = vector.mma %input0, %weight0, %z_frag_pq : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+          %prod = vector.mma %input1, %weight1, %half : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+          %sc_col = index.rem %lane, %c16 : index
+          %sc_ch = index.add %wave_channel, %sc_col : index
+          %sc_f32 = view.load %scale_stage_view[%sc_ch] : view<64xf32> -> f32
+          %sc_vec = vector.splat %sc_f32 : vector<8xf32>
+          %next = vector.fmaf %prod, %sc_vec, %acc : vector<8xf32>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          scf.yield %next : vector<8xf32>
+        }
+        %publish_token = index.div %lane, %c2 : index
+        %publish_packet = index.rem %lane, %c2 : index
+        %publish_channel = index.mul %publish_packet, %c8 : index
+        %wave_channel_base = index.add %channel_base, %wave_channel : index
+        %channel = index.add %wave_channel_base, %publish_channel : index
+        %valid_channel = index.cmp ult, %channel, %outputs : index
+        vector.fragment.store<result> %sum, %result_fragment[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+        kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+        %half_token = index.add %wave_token, %publish_token : index
+        %token = index.add %first, %half_token : index
+        %live = index.cmp ult, %token, %end : index
+        %publish = scalar.andi %live, %valid_channel : i1
+        scf.if %publish {
+          %values = vector.load %result_view[%publish_token, %publish_channel] : view<16x16xf32> -> vector<8xf32>
+          %packed = vector.fptrunc %values : vector<8xf32> to vector<8xbf16>
+          %channel_mask = vector.mask.range [%channel to %outputs step %c1] : index -> vector<8xi1>
+          vector.store.mask %packed, %output_view[%token, %channel], %channel_mask : vector<8xbf16>, view<[%tokens]x[%outputs]xbf16>, vector<8xi1>
+        }
+      }
+    }
+  }
+  kernel.return
+}

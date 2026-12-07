@@ -1,0 +1,128 @@
+// Device fill of the PLE cache from the resident checkpoint table
+// (make_pkg_metal.py --metal-ple-device). It consumes the count and the linear
+// transfer records that @flash_next_ple_cache_begin and
+// @flash_next_ple_cache_plan publish for the finite file read, and copies the
+// same bytes to the same payload offsets: for every record below the live
+// count, record length bytes from table[source] to payload[destination].
+// A record outside the table or payload window copies nothing.
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl pure @flash_next_ple_cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
+
+func.decl pure @flash_next_ple_request_layout(%tokens: index) -> (offset, offset)
+
+// One thread per 4-byte word of a 72-byte row: 18 threads per record.
+kernel.def @flash_next_ple_cache_gather() {
+  %units = target.execution.unit.count : index
+  %per_unit = index.constant 4 : index
+  %limit = index.mul %units, %per_unit : index
+  %packet = config.get @qwen38.packet_capacity : index
+  %heads = index.constant 16 : index
+  %requests = index.mul %packet, %heads : index
+  %words = index.constant 18 : index
+  %work = index.mul %requests, %words : index
+  %threads = index.constant 128 : index
+  %padding = index.constant 127 : index
+  %rounded = index.add %work, %padding : index
+  %needed = index.div %rounded, %threads : index
+  %groups = index.min %needed, %limit : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%cache: buffer, %transfers: buffer, %table: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %packet = config.get @qwen38.packet_capacity : index
+  %heads = index.constant 16 : index
+  %requests = index.mul %packet, %heads : index
+  %total, %header_origin, %directory_origin, %payload_origin, %mapping_origin = func.call pure @flash_next_ple_cache_layout(%packet) : (index) -> (offset, offset, offset, offset, offset)
+  %payload_extent = index.sub %mapping_origin, %payload_origin : offset
+  %payload_bytes = index.cast %payload_extent : offset to i64
+  %transfer_bytes, %record_origin = func.call pure @flash_next_ple_request_layout(%packet) : (index) -> (offset, offset)
+  %records = buffer.view %transfers[%record_origin] : buffer -> view<[%requests]x8xi64>
+  %count_view = buffer.view %transfers[%origin] : buffer -> view<1xi64>
+  %count_word = view.load %count_view[0] : view<1xi64> -> i64
+  %requests_word = index.cast %requests : index to i64
+  %count_clamped = scalar.minui %count_word, %requests_word : i64
+  %count_value = index.cast %count_clamped : i64 to index
+  %count = index.assume %count_value [range(%count_value, 0, %requests)] : index
+  %table_bytes = scalar.constant 11520258048 : i64
+  %zero64 = scalar.constant 0 : i64
+  %c3_64 = scalar.constant 3 : i64
+  %c4_64 = scalar.constant 4 : i64
+  %row_bytes = scalar.constant 72 : i64
+  %row_tail = scalar.constant 71 : i64
+  %words = index.constant 18 : index
+  %c4 = index.constant 4 : index
+  %work = index.mul %count, %words : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %first = index.madd %group, %threads, %lane : index
+  %stride = index.mul %groups, %threads : index
+  scf.for %item = [%first to %work step %stride] {
+    %record = index.div %item, %words : index
+    %word = index.rem %item, %words : index
+    %source = view.load %records[%record, 0] : view<[%requests]x8xi64> -> i64
+    %destination = view.load %records[%record, 1] : view<[%requests]x8xi64> -> i64
+    %length = view.load %records[%record, 2] : view<[%requests]x8xi64> -> i64
+    // Overflow-free window checks: length fits, then the start fits the rest.
+    %table_fits = scalar.cmpi ule, %length, %table_bytes : i64
+    %payload_fits = scalar.cmpi ule, %length, %payload_bytes : i64
+    %fits = scalar.andi %table_fits, %payload_fits : i1
+    scf.if %fits {
+      %table_room = scalar.subi %table_bytes, %length : i64
+      %payload_room = scalar.subi %payload_bytes, %length : i64
+      %source_ok = scalar.cmpi ule, %source, %table_room : i64
+      %destination_ok = scalar.cmpi ule, %destination, %payload_room : i64
+      %inside = scalar.andi %source_ok, %destination_ok : i1
+      scf.if %inside {
+        %ends = scalar.ori %source, %destination : i64
+        %bits = scalar.ori %ends, %length : i64
+        %low = scalar.andi %bits, %c3_64 : i64
+        %aligned = scalar.cmpi eq, %low, %zero64 : i64
+        %word_wide = index.cast %word : index to i64
+        %word_byte = scalar.muli %word_wide, %c4_64 : i64
+        %rounded = scalar.addi %length, %row_tail : i64
+        %chunk_count = scalar.divui %rounded, %row_bytes : i64
+        %chunk_value = index.cast %chunk_count : i64 to index
+        %chunks = index.assume %chunk_value [range(%chunk_value, 0, 160003584)] : index
+        scf.for %chunk = [%c0 to %chunks step %c1] {
+          %chunk_wide = index.cast %chunk : index to i64
+          %chunk_byte = scalar.muli %chunk_wide, %row_bytes : i64
+          %byte = scalar.addi %chunk_byte, %word_byte : i64
+          %live = scalar.cmpi ult, %byte, %length : i64
+          scf.if %live {
+            %source_byte = scalar.addi %source, %byte : i64
+            %destination_byte = scalar.addi %destination, %byte : i64
+            %source_offset = index.cast %source_byte : i64 to offset
+            %destination_delta = index.cast %destination_byte : i64 to offset
+            %destination_offset = index.add %payload_origin, %destination_delta : offset
+            scf.if %aligned {
+              // Aligned lengths are whole words, so the word is live.
+              %from = buffer.view %table[%source_offset] : buffer -> view<1xi32>
+              %to = buffer.view %cache[%destination_offset] : buffer -> view<1xi32>
+              %value = view.load %from[0] : view<1xi32> -> i32
+              view.store %value, %to[0] : i32, view<1xi32>
+            } else {
+              %from_bytes = buffer.view %table[%source_offset] : buffer -> view<4xi8>
+              %to_bytes = buffer.view %cache[%destination_offset] : buffer -> view<4xi8>
+              %remaining = scalar.subi %length, %byte : i64
+              scf.for %b = [%c0 to %c4 step %c1] {
+                %b_wide = index.cast %b : index to i64
+                %b_live = scalar.cmpi ult, %b_wide, %remaining : i64
+                scf.if %b_live {
+                  %v = view.load %from_bytes[%b] : view<4xi8> -> i8
+                  view.store %v, %to_bytes[%b] : i8, view<4xi8>
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}

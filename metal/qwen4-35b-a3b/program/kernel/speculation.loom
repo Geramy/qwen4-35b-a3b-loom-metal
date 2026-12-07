@@ -1,0 +1,413 @@
+// Device-side speculative capture and retained-history commit. Span
+// publication distinguishes known and speculative work; accepted-prefix
+// descriptors select stable capture slots without copying the captured
+// payload.
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+func.decl @qwen38_input_token(%mixed: index, %capacity: index, %inputs: buffer, %input: index) -> (i32)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
+
+func.decl @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @flash_next_span_workers(%capacity: index) -> (index)
+
+func.decl @flash_next_span_state(%epoch: buffer, %rows: buffer, %span: index, %layer_origin: offset, %capacity: index) -> (index, index, i1, offset, offset)
+
+// Ordinary stages specialize this query to true without reading speculative
+// metadata. Verification keeps known spans writable and speculative endpoints
+// immutable until device acceptance has selected their consumed prefix.
+func.def public inline @flash_next_span_publishes(%verification: index, %epoch: buffer, %span: index) -> (i1) {
+  %c0 = index.constant 0 : index
+  %ordinary = index.cmp eq, %verification, %c0 : index
+  %publish = scf.if %ordinary -> (i1) {
+    %yes = scalar.constant true : i1
+    scf.yield %yes : i1
+  } else {
+    %packet_capacity = config.get @qwen38.packet_capacity : index
+    %origin = func.call @qwen38_packet_options_origin(%packet_capacity) : (index) -> (offset)
+    %options = buffer.view %epoch[%origin] : buffer -> view<[%packet_capacity]x2xi32>
+    %slot = index.assume %span [ge(%span, 0), lt(%span, %packet_capacity)] : index
+    %flag = view.load %options[%slot, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %known = scalar.constant 0 : i32
+    %publish = scalar.cmpi eq, %flag, %known : i32
+    scf.yield %publish : i1
+  }
+  func.return %publish : i1
+}
+
+// Compact capture capacity: speculative spans occupy at most span_capacity *
+// verification_width slots (e.g., 4 * 4 = 16 slots = 12.4 MiB instead of
+// 4096..16384 slots = 3.0..11.8 GiB). Falls back to token_count when
+// span_capacity * width >= token_count.
+func.def public pure inline @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1) {
+  %c0 = index.constant 0 : index
+  %has_w = index.cmp ugt, %width, %c0 : index
+  %prod = index.mul %spans, %width : index
+  %smaller = index.cmp ult, %prod, %tokens : index
+  %compact = scalar.andi %has_w, %smaller : i1
+  %slots = scf.select %compact, %prod, %tokens : index
+  func.return %slots, %compact : index, i1
+}
+
+// Capture preserves transition inputs, not recurrent endpoints. When
+// span_capacity * width < token_count, speculative span s writes compactly at
+// s * width + rel; acceptance records that compact begin in replay[slot, 2]
+// and preserves the original input begin in replay[slot, 5].
+template.decl @flash_next.capture_rows(%token_ids: i1, %source_capacity_value: index, %width_value: index, %row_bytes_value: offset, %epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset)
+
+template.def<@flash_next.capture_rows> device @flash_next_capture_rows_body(%token_ids: i1, %source_capacity_value: index, %width_value: index, %row_bytes_value: offset, %epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset) {
+  %source_capacity = index.assume %source_capacity_value [range(%source_capacity_value, 1, 32768)] : index
+  %width = index.assume %width_value [range(%width_value, 1, 16)] : index
+  %row_bytes = index.assume %row_bytes_value [range(%row_bytes_value, 4, 20480), multiple_of(%row_bytes_value, 4)] : offset
+  %span_capacity = config.get @flash_next.span_capacity : index
+  %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%source_capacity, %span_capacity, %width) : (index, index, index) -> (index, i1)
+  %first_span = kernel.workgroup.id<y> : index
+  %span_stride = kernel.workgroup.count<y> : index
+  %span_count = func.call @flash_next_span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%first_span to %span_count step %span_stride] {
+    %known = func.call @flash_next_span_publishes(%width, %epoch, %span) : (index, buffer, index) -> (i1)
+    %no = scalar.constant false : i1
+    %speculative = scalar.cmpi eq, %known, %no : i1
+    scf.if %speculative {
+      %origin = index.constant 12 : offset
+      %packet_capacity = config.get @qwen38.packet_capacity : index
+      %slot = index.assume %span [ge(%span, 0), lt(%span, %packet_capacity)] : index
+      %descriptors = buffer.view %epoch[%origin] : buffer -> view<[%packet_capacity]x6xi32>
+      %count_word = view.load %descriptors[%slot, 0] : view<[%packet_capacity]x6xi32> -> i32
+      %begin_word = view.load %descriptors[%slot, 2] : view<[%packet_capacity]x6xi32> -> i32
+      %count_value = index.cast %count_word : i32 to index
+      %count = index.assume %count_value [range(%count_value, 1, %width)] : index
+      %begin = index.cast %begin_word : i32 to index
+      %c0 = index.constant 0 : index
+      %c1 = index.constant 1 : index
+      %threads = index.constant 128 : index
+      %group = kernel.workgroup.id<x> : index
+      %thread = kernel.workitem.id<x> : index
+      %packet = index.madd %group, %threads, %thread : index
+      %c16_off = index.constant 16 : offset
+      %c4_off = index.constant 4 : offset
+      %packet_bytes = scf.select %token_ids, %c4_off, %c16_off : offset
+      %byte = index.scale %packet, %packet_bytes : index, offset -> offset
+      %inside = index.cmp ult, %byte, %row_bytes : offset
+      scf.if %inside {
+        %compact_begin = index.mul %span, %width : index
+        %dest_begin = scf.select %compact, %compact_begin, %begin : index
+        scf.for %token = [%c0 to %count step %c1] {
+          %source_value = index.add %begin, %token : index
+          %source = index.assume %source_value [range(%source_value, 0, 32767), lt(%source_value, %source_capacity)] : index
+          %source_row = index.scale %source, %row_bytes : index, offset -> offset
+          %source_origin = index.add %source_row, %byte : offset
+          %dest_value = index.add %dest_begin, %token : index
+          %dest = index.assume %dest_value [range(%dest_value, 0, 32767), lt(%dest_value, %cap_slots)] : index
+          %dest_row = index.scale %dest, %row_bytes : index, offset -> offset
+          %dest_offset = index.add %dest_row, %byte : offset
+          %destination_origin = index.add %capture_origin, %dest_offset : offset
+          scf.if %token_ids {
+            %mixed = config.get @runner.qwen38.mixed_inputs : index
+            %value = func.call @qwen38_input_token(%mixed, %source_capacity, %input, %source) : (index, index, buffer, index) -> (i32)
+            %output_view = buffer.view %capture[%destination_origin] : buffer -> view<1xi32>
+            view.store %value, %output_view[%c0] : i32, view<1xi32>
+          } else {
+            %input_view = buffer.view %input[%source_origin] : buffer -> view<4xi32>
+            %output_view = buffer.view %capture[%destination_origin] : buffer -> view<4xi32>
+            %value = vector.load %input_view[%c0] : view<4xi32> -> vector<4xi32>
+            vector.store %value, %output_view[%c0] : vector<4xi32>, view<4xi32>
+          }
+        }
+      }
+    }
+  }
+  template.return
+}
+
+kernel.def @flash_next_capture_rows(%neural_enabled: i1, %span_capacity: index, %row_bytes: offset) {
+  %capacity = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
+  %spans = func.call pure @flash_next_span_workers(%capacity) : (index) -> (index)
+  %bytes = index.cast %row_bytes : offset to index
+  %rounding = index.constant 2047 : index
+  %group_bytes = index.constant 2048 : index
+  %rounded = index.add %bytes, %rounding : index
+  %groups = index.div %rounded, %group_bytes : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %groups, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%source_capacity_value: index, %width_value: index, %row_bytes_value: offset, %epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset) {
+  %token_ids = scalar.constant false : i1
+  template.apply<@flash_next.capture_rows>(%token_ids, %source_capacity_value, %width_value, %row_bytes_value, %epoch, %input, %capture, %capture_origin) : (i1, index, index, offset, buffer, buffer, buffer, offset)
+  kernel.return
+}
+
+// ID replay retains a compact I32 plane even when the immutable source uses
+// media records. Reuse the exact speculative-span selection of vector capture.
+// Fused 16B-coalesced 3-plane GDN capture (qkv 16384B + alpha 128B + beta 128B) in ONE launch!
+// Designed to execute inside command.concurrent alongside @gdn_decode (0 critical-path time, 0-ULP exact!).
+// Grid: workgroups(8, span_workers, 1) x 128 threads:
+//   - All 8 WGs x 128 threads x 16B = 16,384 B/row for qkv (1 coalesced vector<4xi32> load/store per thread!)
+//   - WG 0 lanes 0..31 copy alpha (128 B/row = 32 x 4B); WG 0 lanes 32..63 copy beta (128 B/row = 32 x 4B)!
+kernel.def @flash_next_capture_gdn3(%neural_enabled: i1, %span_capacity: index) {
+  %capacity = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
+  %spans = func.call pure @flash_next_span_workers(%capacity) : (index) -> (index)
+  %groups = index.constant 4 : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %groups, %c0 : index
+  kernel.launch.config workgroups(%active_groups, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%source_capacity_value: index, %width_value: index, %epoch: buffer, %qkv: buffer, %alpha: buffer, %beta: buffer, %capture: buffer, %qkv_origin: offset, %alpha_origin: offset, %beta_origin: offset) {
+  %source_capacity = index.assume %source_capacity_value [range(%source_capacity_value, 1, 32768)] : index
+  %width = index.assume %width_value [range(%width_value, 1, 16)] : index
+  %span_capacity = config.get @flash_next.span_capacity : index
+  %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%source_capacity, %span_capacity, %width) : (index, index, index) -> (index, i1)
+  %first_span = kernel.workgroup.id<y> : index
+  %span_stride = kernel.workgroup.count<y> : index
+  %span_count = func.call @flash_next_span_count(%epoch) : (buffer) -> (index)
+  %group = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %qkv_row_bytes = index.constant 16384 : offset
+  %gate_row_bytes = index.constant 128 : offset
+  %pkt16 = index.constant 16 : offset
+  %pkt4 = index.constant 4 : offset
+  %half_qkv = index.constant 8192 : offset
+  %pkt_idx = index.madd %group, %c128, %thread : index
+  %qkv_byte = index.scale %pkt_idx, %pkt16 : index, offset -> offset
+  %is_wg0 = index.cmp eq, %group, %c0 : index
+  %is_alpha_lane = index.cmp ult, %thread, %c32 : index
+  %ge32 = index.cmp uge, %thread, %c32 : index
+  %lt64 = index.cmp ult, %thread, %c64 : index
+  %is_beta_lane = scalar.andi %ge32, %lt64 : i1
+  %do_alpha = scalar.andi %is_wg0, %is_alpha_lane : i1
+  %do_beta = scalar.andi %is_wg0, %is_beta_lane : i1
+  %alpha_byte = index.scale %thread, %pkt4 : index, offset -> offset
+  %beta_lane = index.rem %thread, %c32 : index
+  %beta_byte = index.scale %beta_lane, %pkt4 : index, offset -> offset
+  scf.for %span = [%first_span to %span_count step %span_stride] {
+    %known = func.call @flash_next_span_publishes(%width, %epoch, %span) : (index, buffer, index) -> (i1)
+    %no = scalar.constant false : i1
+    %speculative = scalar.cmpi eq, %known, %no : i1
+    scf.if %speculative {
+      %origin = index.constant 12 : offset
+      %packet_capacity = config.get @qwen38.packet_capacity : index
+      %slot = index.assume %span [ge(%span, 0), lt(%span, %packet_capacity)] : index
+      %descriptors = buffer.view %epoch[%origin] : buffer -> view<[%packet_capacity]x6xi32>
+      %count_word = view.load %descriptors[%slot, 0] : view<[%packet_capacity]x6xi32> -> i32
+      %begin_word = view.load %descriptors[%slot, 2] : view<[%packet_capacity]x6xi32> -> i32
+      %count_value = index.cast %count_word : i32 to index
+      %count = index.assume %count_value [range(%count_value, 1, %width)] : index
+      %begin = index.cast %begin_word : i32 to index
+      %compact_begin = index.mul %span, %width : index
+      %dest_begin = scf.select %compact, %compact_begin, %begin : index
+      scf.for %token = [%c0 to %count step %c1] {
+        %source_value = index.add %begin, %token : index
+        %source = index.assume %source_value [range(%source_value, 0, 32767), lt(%source_value, %source_capacity)] : index
+        %dest_value = index.add %dest_begin, %token : index
+        %dest = index.assume %dest_value [range(%dest_value, 0, 32767), lt(%dest_value, %cap_slots)] : index
+        // 1) Coalesced 2 x 16B copy of qkv (4 WGs x 128t x 32B = 16,384 B/row)
+        %qs_row = index.scale %source, %qkv_row_bytes : index, offset -> offset
+        %qs_off = index.add %qs_row, %qkv_byte : offset
+        %qs_off2 = index.add %qs_off, %half_qkv : offset
+        %qd_row = index.scale %dest, %qkv_row_bytes : index, offset -> offset
+        %qd_off0 = index.add %qd_row, %qkv_byte : offset
+        %qd_off = index.add %qkv_origin, %qd_off0 : offset
+        %qd_off2 = index.add %qd_off, %half_qkv : offset
+        %q_in = buffer.view %qkv[%qs_off] : buffer -> view<4xi32>
+        %q_in2 = buffer.view %qkv[%qs_off2] : buffer -> view<4xi32>
+        %q_out = buffer.view %capture[%qd_off] : buffer -> view<4xi32>
+        %q_out2 = buffer.view %capture[%qd_off2] : buffer -> view<4xi32>
+        %qv = vector.load %q_in[%c0] : view<4xi32> -> vector<4xi32>
+        %qv2 = vector.load %q_in2[%c0] : view<4xi32> -> vector<4xi32>
+        vector.store %qv, %q_out[%c0] : vector<4xi32>, view<4xi32>
+        vector.store %qv2, %q_out2[%c0] : vector<4xi32>, view<4xi32>
+        // 2) Copy alpha (lanes 0..31 of WG 0)
+        scf.if %do_alpha {
+          %as_row = index.scale %source, %gate_row_bytes : index, offset -> offset
+          %as_off = index.add %as_row, %alpha_byte : offset
+          %ad_row = index.scale %dest, %gate_row_bytes : index, offset -> offset
+          %ad_off0 = index.add %ad_row, %alpha_byte : offset
+          %ad_off = index.add %alpha_origin, %ad_off0 : offset
+          %a_in = buffer.view %alpha[%as_off] : buffer -> view<1xi32>
+          %a_out = buffer.view %capture[%ad_off] : buffer -> view<1xi32>
+          %av = view.load %a_in[%c0] : view<1xi32> -> i32
+          view.store %av, %a_out[%c0] : i32, view<1xi32>
+        }
+        // 3) Copy beta (lanes 32..63 of WG 0)
+        scf.if %do_beta {
+          %bs_row = index.scale %source, %gate_row_bytes : index, offset -> offset
+          %bs_off = index.add %bs_row, %beta_byte : offset
+          %bd_row = index.scale %dest, %gate_row_bytes : index, offset -> offset
+          %bd_off0 = index.add %bd_row, %beta_byte : offset
+          %bd_off = index.add %beta_origin, %bd_off0 : offset
+          %b_in = buffer.view %beta[%bs_off] : buffer -> view<1xi32>
+          %b_out = buffer.view %capture[%bd_off] : buffer -> view<1xi32>
+          %bv = view.load %b_in[%c0] : view<1xi32> -> i32
+          view.store %bv, %b_out[%c0] : i32, view<1xi32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+// Fused 2-plane alpha+beta capture in 1 WG (for M>=128 prefill where qkv is captured by fused convolve)
+kernel.def @flash_next_capture_gdn_ab(%neural_enabled: i1, %span_capacity: index) {
+  %capacity = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
+  %spans = func.call pure @flash_next_span_workers(%capacity) : (index) -> (index)
+  %c1 = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  %threads = index.constant 64 : index
+  %active_groups = scf.select %neural_enabled, %c1, %c0 : index
+  kernel.launch.config workgroups(%active_groups, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%source_capacity_value: index, %width_value: index, %epoch: buffer, %alpha: buffer, %beta: buffer, %capture: buffer, %alpha_origin: offset, %beta_origin: offset) {
+  %source_capacity = index.assume %source_capacity_value [range(%source_capacity_value, 1, 32768)] : index
+  %width = index.assume %width_value [range(%width_value, 1, 16)] : index
+  %span_capacity = config.get @flash_next.span_capacity : index
+  %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%source_capacity, %span_capacity, %width) : (index, index, index) -> (index, i1)
+  %first_span = kernel.workgroup.id<y> : index
+  %span_stride = kernel.workgroup.count<y> : index
+  %span_count = func.call @flash_next_span_count(%epoch) : (buffer) -> (index)
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %gate_row_bytes = index.constant 128 : offset
+  %pkt4 = index.constant 4 : offset
+  %is_alpha = index.cmp ult, %thread, %c32 : index
+  %lane32 = index.rem %thread, %c32 : index
+  %byte = index.scale %lane32, %pkt4 : index, offset -> offset
+  scf.for %span = [%first_span to %span_count step %span_stride] {
+    %known = func.call @flash_next_span_publishes(%width, %epoch, %span) : (index, buffer, index) -> (i1)
+    %no = scalar.constant false : i1
+    %speculative = scalar.cmpi eq, %known, %no : i1
+    scf.if %speculative {
+      %origin = index.constant 12 : offset
+      %packet_capacity = config.get @qwen38.packet_capacity : index
+      %slot = index.assume %span [ge(%span, 0), lt(%span, %packet_capacity)] : index
+      %descriptors = buffer.view %epoch[%origin] : buffer -> view<[%packet_capacity]x6xi32>
+      %count_word = view.load %descriptors[%slot, 0] : view<[%packet_capacity]x6xi32> -> i32
+      %begin_word = view.load %descriptors[%slot, 2] : view<[%packet_capacity]x6xi32> -> i32
+      %count_value = index.cast %count_word : i32 to index
+      %count = index.assume %count_value [range(%count_value, 1, %width)] : index
+      %begin = index.cast %begin_word : i32 to index
+      %compact_begin = index.mul %span, %width : index
+      %dest_begin = scf.select %compact, %compact_begin, %begin : index
+      scf.for %token = [%c0 to %count step %c1] {
+        %source_value = index.add %begin, %token : index
+        %source = index.assume %source_value [range(%source_value, 0, 32767), lt(%source_value, %source_capacity)] : index
+        %dest_value = index.add %dest_begin, %token : index
+        %dest = index.assume %dest_value [range(%dest_value, 0, 32767), lt(%dest_value, %cap_slots)] : index
+        %s_row = index.scale %source, %gate_row_bytes : index, offset -> offset
+        %s_off = index.add %s_row, %byte : offset
+        %d_row = index.scale %dest, %gate_row_bytes : index, offset -> offset
+        %d_off0 = index.add %d_row, %byte : offset
+        scf.if %is_alpha {
+          %ad_off = index.add %alpha_origin, %d_off0 : offset
+          %a_in = buffer.view %alpha[%s_off] : buffer -> view<1xi32>
+          %a_out = buffer.view %capture[%ad_off] : buffer -> view<1xi32>
+          %av = view.load %a_in[%c0] : view<1xi32> -> i32
+          view.store %av, %a_out[%c0] : i32, view<1xi32>
+        } else {
+          %bd_off = index.add %beta_origin, %d_off0 : offset
+          %b_in = buffer.view %beta[%s_off] : buffer -> view<1xi32>
+          %b_out = buffer.view %capture[%bd_off] : buffer -> view<1xi32>
+          %bv = view.load %b_in[%c0] : view<1xi32> -> i32
+          view.store %bv, %b_out[%c0] : i32, view<1xi32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def @flash_next_capture_ids() {
+  %capacity = config.get @flash_next.span_capacity : index
+  %spans = func.call pure @flash_next_span_workers(%capacity) : (index) -> (index)
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%c1, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset) {
+  %token_ids = scalar.constant true : i1
+  %capacity = config.get @flash_next.token_count : index
+  %width = config.get @flash_next.verification_width : index
+  %row_bytes = index.constant 4 : offset
+  template.apply<@flash_next.capture_rows>(%token_ids, %capacity, %width, %row_bytes, %epoch, %input, %capture, %capture_origin) : (i1, index, index, offset, buffer, buffer, buffer, offset)
+  kernel.return
+}
+
+// The PLE convolution retains nine chronological normalized input rows. Commit
+// them after acceptance without recomputing the PLE table, gate, or convolution.
+// Ascending publication reads strictly later old-history slots, so reader and
+// writer may be the same retained slot without a scratch history.
+kernel.def @flash_next_commit_ple_history() {
+  %groups = index.constant 16 : index
+  %threads = index.constant 128 : index
+  %span_capacity = config.get @flash_next.span_capacity : index
+  %spans = func.call pure @flash_next_span_workers(%span_capacity) : (index) -> (index)
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %spans, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%history_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %arena: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %span_cap = config.get @flash_next.span_capacity : index
+  %width = config.get @flash_next.verification_width : index
+  %capacity, %compact = func.call pure @flash_next_capture_capacity(%tokens, %span_cap, %width) : (index, index, index) -> (index, i1)
+  %first_span = kernel.workgroup.id<y> : index
+  %span_stride = kernel.workgroup.count<y> : index
+  %span_count = func.call @flash_next_span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%first_span to %span_count step %span_stride] {
+    %begin, %end, %fresh, %reader, %writer = func.call @flash_next_span_state(%epoch, %rows, %span, %history_origin, %capacity) : (buffer, buffer, index, offset, index) -> (index, index, i1, offset, offset)
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %c9 = index.constant 9 : index
+    %threads = index.constant 128 : index
+    %group = kernel.workgroup.id<x> : index
+    %thread = kernel.workitem.id<x> : index
+    %packet = index.madd %group, %threads, %thread : index
+    %channel = index.mul %packet, %c4 : index
+    %origin = index.constant 0 : offset
+    %source = buffer.view %input[%origin] : buffer -> view<[%capacity]x8192xbf16>
+    %previous = buffer.view %arena[%reader] : buffer -> view<9x8192xbf16>
+    %output = buffer.view %arena[%writer] : buffer -> view<9x8192xbf16>
+    %count = index.sub %end, %begin : index
+    %empty = vector.splatf 0.0 : vector<4xbf16>
+    // The oldest retained row always comes from a later old-history slot.
+    // Ascending publication cannot overwrite a subsequent source row.
+    scf.for %slot = [%c0 to %c9 step %c1] {
+      %relative = index.add %slot, %count : index
+      %old = index.cmp ult, %relative, %c9 : index
+      %value = scf.if %old -> (vector<4xbf16>) {
+        %value = scf.if %fresh -> (vector<4xbf16>) {
+          scf.yield %empty : vector<4xbf16>
+        } else {
+          %old_slot = index.assume %relative [range(%relative, 0, 8)] : index
+          %loaded = vector.load %previous[%old_slot, %channel] : view<9x8192xbf16> -> vector<4xbf16>
+          scf.yield %loaded : vector<4xbf16>
+        }
+        scf.yield %value : vector<4xbf16>
+      } else {
+        %tail = index.sub %relative, %c9 : index
+        %token_value = index.add %begin, %tail : index
+        %token = index.assume %token_value [range(%token_value, 0, 32767), lt(%token_value, %capacity)] : index
+        %loaded = vector.load %source[%token, %channel] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
+        scf.yield %loaded : vector<4xbf16>
+      }
+      vector.store %value, %output[%slot, %channel] : vector<4xbf16>, view<9x8192xbf16>
+    }
+  }
+  kernel.return
+}

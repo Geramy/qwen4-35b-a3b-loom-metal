@@ -1,0 +1,1014 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ROCm/hrx-system/main/loom/py/loom/model/model-card.v1.schema.json",
+  "schema_version": 1,
+  "model": {
+    "id": "loom-fun-Qwen4-35B-A3B-UD-Q4_K_XL-loom",
+    "name": "Qwen4-35B-A3B",
+    "description": "Quantized 40-layer text and image-conditioned model (30 GDN + 10 QSA, 256 experts top-8 + shared, PLE, MTP) built on unsloth/Qwen4-35B-A3B-GGUF.",
+    "origin": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+    },
+    "license": "Apache-2.0"
+  },
+  "origins": {
+    "checkpoint": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+    },
+    "quantized": {
+      "kind": "hf",
+      "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "0813a7b787906bca5b033be7a99fc952497374c5"
+    }
+  },
+  "programs": {
+    "source": {
+      "directory": "program",
+      "origin": "./",
+      "inputs": [
+        {
+          "data": [
+            "program/weights.loom"
+          ],
+          "path": "program/ple_prepare.loom"
+        },
+        {
+          "data": [
+            "program/weights.loom",
+            "program/dflash_weights.loom",
+            "program/mtp_compact_head_weights.loom",
+            "llm_config.json"
+          ],
+          "path": "program/prepare.loom"
+        },
+        "program/shared/program/text/qwen3_8/chat.loom",
+        "program/identity.loom"
+      ],
+      "libraries": [
+        "program/attention.loom",
+        "program/dflash_warm.loom",
+        "program/dflash_propose.loom",
+        "program/epoch.loom",
+        "program/ffn.loom",
+        "program/head.loom",
+        "program/last_layer.loom",
+        "program/layer.loom",
+        "program/mtp.loom",
+        "program/ple_epoch.loom",
+        "program/ple_residual.loom",
+        "program/propose.loom",
+        "program/qsa_attention.loom",
+        "program/qsa_residual.loom",
+        "program/speculation.loom",
+        "program/verify.loom",
+        "program/ple_control.loom",
+        "program/shared/program/text/qwen3_8/encode.loom",
+        "program/shared/program/text/qwen3_8/epoch.loom",
+        {
+          "data": [
+            "program/shared/program/text/publication.h"
+          ],
+          "format": "cxx",
+          "options": [
+            "cxx:'I=../../..'"
+          ],
+          "path": "program/shared/program/text/qwen3_8/publish.cxx"
+        },
+        "program/ple_cache_layout.loom",
+        "program/shared/motif/sequence/qwen3_8/packet.loom",
+        "program/shared/motif/sequence/qwen3_8/feedback.loom",
+        "program/shared/program/text/qwen3_8/epoch_target.loom",
+        "program/shared/program/text/qwen3_8/speculation.loom",
+        "program/shared/program/text/qwen3_8/storage.loom",
+        "program/shared/program/text/qwen3_8/chat_history.loom",
+        "program/shared/program/text/qwen3_8/chat_media.loom",
+        "program/shared/program/text/qwen3_8/vision_geometry.loom",
+        "program/config.loom",
+        "program/shared/kernel/sequence/qwen3_8/accept.loom",
+        "program/shared/kernel/sequence/qwen3_8/mtp_proposal.loom",
+        "program/dispatch/embedding.loom",
+        "program/dispatch/experts.loom",
+        "program/dispatch/gdn.loom",
+        "program/dispatch/gdn_fusion.loom",
+        "program/dispatch/hyperconnection.loom",
+        "program/dispatch/ple_consumer.loom",
+        "program/dispatch/ple_hash.loom",
+        "program/dispatch/ple_lookup.loom",
+        "program/dispatch/projection.loom",
+        "program/dispatch/qsa_split_attention.loom",
+        "program/dispatch/routing.loom",
+        "program/dispatch/weights_prepare.loom",
+        "program/dispatch/capture.loom",
+        "program/kernel/dflash_selector.loom",
+        "program/kernel/dflash_ops.loom",
+        "program/kernel/dflash_attn_lds.loom",
+        "program/kernel/draft_vocab.loom",
+        "program/kernel/head_q6_k.loom",
+        "program/kernel/head_q6_k_dot.loom",
+        "program/kernel/mtp_compact_head.loom",
+        "program/kernel/embedding.loom",
+        "program/kernel/experts.loom",
+        "program/kernel/qwen4_moe_decode_rowdot.loom",
+        "program/kernel/qwen4_router_sk8.loom",
+        "program/kernel/qwen4_shared_bf16_exact.loom",
+        "program/kernel/qwen4_shared_tensor_ops.loom",
+        "program/kernel/qwen4_moe_prefill.loom",
+        "program/kernel/qwen4_moe_tensor_ops.loom",
+        "program/kernel/qwen4_moe_gate_0ulp.loom",
+        "program/kernel/qwen4_moe_down_0ulp.loom",
+        "program/kernel/qwen4_moe_s4_0ulp.loom",
+        "program/kernel/qwen4_moe_decode_coal.loom",
+        "program/kernel/f32_projection.loom",
+        "program/kernel/gdn.loom",
+        "program/kernel/gdn_beta_alpha_q8.loom",
+        "program/kernel/gdn_decode.loom",
+        "program/kernel/gdn_commit_fused.loom",
+        "program/kernel/gdn_fusion.loom",
+        "program/kernel/gdn_fusion_tensor_ops.loom",
+        "program/kernel/gdn_window.loom",
+        "program/kernel/gdn_window_rows.loom",
+        "program/kernel/hyperconnection.loom",
+        "program/kernel/hc_down_m1_rowdot.loom",
+        "program/kernel/hyperconnection_matrix.loom",
+        "program/kernel/hc_tensor_ops.loom",
+        "program/kernel/last_layer.loom",
+        "program/kernel/lookup.loom",
+        "program/kernel/lookup_cohort.loom",
+        "program/kernel/mtp.loom",
+        "program/kernel/mtp_matrix.loom",
+        "program/kernel/mtp_state.loom",
+        "program/kernel/pages.loom",
+        "program/kernel/ple_consumer.loom",
+        "program/kernel/ple_hash.loom",
+        "program/kernel/ple_lookup.loom",
+        "program/kernel/projection.loom",
+        "program/kernel/projection_qkv.loom",
+        "program/kernel/q8.loom",
+        "program/kernel/q8_matrix.loom",
+        "program/kernel/q8_matrix_pfmoe.loom",
+        "program/kernel/q8_matrix_tensor_ops.loom",
+        "program/kernel/q8_projection.loom",
+        "program/kernel/q8_decode_sk8.loom",
+        "program/kernel/q8_m1_rowdot.loom",
+        "program/kernel/qsa_attention.loom",
+        "program/kernel/qsa_indexer.loom",
+        "program/kernel/qsa_index_matrix_tensor_ops.loom",
+        "program/kernel/qsa_index_rowdot.loom",
+        "program/kernel/qsa_rotary.loom",
+        "program/kernel/qsa_score_tiled.loom",
+        "program/kernel/qsa_score_fused.loom",
+        "program/kernel/qsa_fused_qkv.loom",
+        "program/kernel/qsa_kv_append_tensor_ops.loom",
+        "program/kernel/qsa_fused_qkv_tensor_ops.loom",
+        "program/kernel/qsa_selection.loom",
+        "program/kernel/qsa_split_attention.loom",
+        "program/kernel/qsa_attention_prefill_tensor_ops.loom",
+        "program/kernel/quantized.loom",
+        "program/kernel/routing.loom",
+        "program/kernel/routing_matrix.loom",
+        "program/kernel/speculation.loom",
+        "program/kernel/weights_prepare.loom",
+        "program/kernel/work.loom",
+        "program/kernel/ple_cache.loom",
+        "program/kernel/ple_cache_lookup.loom",
+        "program/shared/motif/format/ggml/iq4_nl.loom",
+        "program/shared/motif/format/ggml/q4_k.loom",
+        "program/shared/motif/format/ggml/q5_k.loom",
+        "program/shared/motif/format/ggml/q6_k.loom",
+        "program/shared/motif/format/ggml/q8_0.loom",
+        "program/shared/motif/sequence/qwen3_8/continuation.loom",
+        "program/shared/motif/sequence/qwen3_8/input.loom",
+        "program/shared/motif/sequence/qwen3_8/span.loom",
+        "program/shared/motif/tensor/random.loom",
+        "program/shared/motif/tensor/sampling.loom",
+        "program/shared/program/text/qwen3_8/media.loom",
+        "program/shared/motif/linear/ggml/q8_0_bf16_matrix.loom",
+        "program/shared/motif/sequence/qwen3_8/draft_vocabulary.loom",
+        "program/shared/motif/tensor/gated_delta.loom",
+        "program/shared/motif/tensor/matrix_publication.loom",
+        "program/shared/motif/cache/cohort.loom",
+        "program/kernel/vision_tops.loom",
+        "program/kernel/qsa_score_tops.loom",
+        "program/kernel/hc_up_stage.loom",
+        "program/kernel/hc_down_one_pf.loom",
+        "program/kernel/qsa_attention_prefill_b256.loom",
+        "program/kernel/qwen4_moe_mg_down_sb7.loom",
+        "program/kernel/qwen4_moe_mg_gate_sb.loom",
+        "program/kernel/route_tops.loom",
+        "program/kernel/q8_matrix_tensor_ops_acc.loom",
+        "program/kernel/q8_matrix_tensor_ops_qx.loom",
+        "program/kernel/qwen4_moe_tensor_ops_stgh_noq6.loom",
+        "program/kernel/ple_cache_gather.loom",
+        "program/kernel/qsa_attention_partial_tops.loom",
+        "program/kernel/hc_combine_moe_dec.loom",
+        "program/kernel/route_ba.loom",
+        "program/kernel/gdn_chunk_tf32.loom",
+        "program/kernel/shared_splitk.loom",
+        "program/kernel/hc_up_live.loom",
+        "program/kernel/hc_up_kloop.loom",
+        "program/kernel/hc_down_splitk.loom",
+        "program/kernel/dec_tops.loom",
+        "program/shared/motif/cache/cohort_tag32.loom"
+      ]
+    },
+    "vision-source": {
+      "directory": "program",
+      "origin": "./",
+      "inputs": [
+        {
+          "data": [
+            "program/weights.loom"
+          ],
+          "path": "program/ple_prepare.loom"
+        },
+        {
+          "data": [
+            "program/weights.loom",
+            "program/dflash_weights.loom",
+            "program/mtp_compact_head_weights.loom",
+            "llm_config.json"
+          ],
+          "path": "program/prepare.loom"
+        },
+        "program/shared/program/text/qwen3_8/chat.loom",
+        "program/identity.loom",
+        {
+          "data": [
+            "program/weights.loom"
+          ],
+          "path": "program/vision_prepare.loom"
+        },
+        "program/vision_control.loom"
+      ],
+      "libraries": [
+        "program/attention.loom",
+        "program/dflash_warm.loom",
+        "program/dflash_propose.loom",
+        "program/epoch.loom",
+        "program/ffn.loom",
+        "program/head.loom",
+        "program/last_layer.loom",
+        "program/layer.loom",
+        "program/mtp.loom",
+        "program/ple_epoch.loom",
+        "program/ple_residual.loom",
+        "program/propose.loom",
+        "program/qsa_attention.loom",
+        "program/qsa_residual.loom",
+        "program/speculation.loom",
+        "program/verify.loom",
+        "program/ple_control.loom",
+        "program/shared/program/text/qwen3_8/encode.loom",
+        "program/shared/program/text/qwen3_8/epoch.loom",
+        {
+          "data": [
+            "program/shared/program/text/publication.h"
+          ],
+          "format": "cxx",
+          "options": [
+            "cxx:'I=../../..'"
+          ],
+          "path": "program/shared/program/text/qwen3_8/publish.cxx"
+        },
+        "program/vision_projector.loom",
+        "program/shared/program/text/qwen3_8/vision_pixels.loom",
+        "program/shared/program/text/qwen3_8/vision_stages.loom",
+        "program/ple_cache_layout.loom",
+        "program/shared/motif/sequence/qwen3_8/packet.loom",
+        "program/shared/motif/sequence/qwen3_8/feedback.loom",
+        "program/shared/program/text/qwen3_8/epoch_target.loom",
+        "program/shared/program/text/qwen3_8/speculation.loom",
+        "program/shared/program/text/qwen3_8/storage.loom",
+        "program/shared/program/text/qwen3_8/chat_history.loom",
+        "program/shared/program/text/qwen3_8/chat_media.loom",
+        "program/shared/program/text/qwen3_8/vision_geometry.loom",
+        "program/shared/program/text/qwen3_8/vision_prepare.loom",
+        "program/shared/program/text/qwen3_8/vision_control.loom",
+        "program/shared/motif/vision/qwen3_8/workspace.loom",
+        "program/config.loom",
+        "program/shared/kernel/sequence/qwen3_8/accept.loom",
+        "program/shared/kernel/sequence/qwen3_8/mtp_proposal.loom",
+        "program/dispatch/embedding.loom",
+        "program/dispatch/experts.loom",
+        "program/dispatch/gdn.loom",
+        "program/dispatch/gdn_fusion.loom",
+        "program/dispatch/hyperconnection.loom",
+        "program/dispatch/ple_consumer.loom",
+        "program/dispatch/ple_hash.loom",
+        "program/dispatch/ple_lookup.loom",
+        "program/dispatch/projection.loom",
+        "program/dispatch/qsa_split_attention.loom",
+        "program/dispatch/routing.loom",
+        "program/dispatch/weights_prepare.loom",
+        "program/dispatch/capture.loom",
+        "program/kernel/dflash_selector.loom",
+        "program/kernel/dflash_ops.loom",
+        "program/kernel/dflash_attn_lds.loom",
+        "program/kernel/draft_vocab.loom",
+        "program/kernel/head_q6_k.loom",
+        "program/kernel/head_q6_k_dot.loom",
+        "program/kernel/mtp_compact_head.loom",
+        "program/kernel/embedding.loom",
+        "program/kernel/experts.loom",
+        "program/kernel/qwen4_moe_decode_rowdot.loom",
+        "program/kernel/qwen4_router_sk8.loom",
+        "program/kernel/qwen4_shared_bf16_exact.loom",
+        "program/kernel/qwen4_shared_tensor_ops.loom",
+        "program/kernel/qwen4_moe_prefill.loom",
+        "program/kernel/qwen4_moe_tensor_ops.loom",
+        "program/kernel/qwen4_moe_gate_0ulp.loom",
+        "program/kernel/qwen4_moe_down_0ulp.loom",
+        "program/kernel/qwen4_moe_s4_0ulp.loom",
+        "program/kernel/qwen4_moe_decode_coal.loom",
+        "program/kernel/f32_projection.loom",
+        "program/kernel/gdn.loom",
+        "program/kernel/gdn_beta_alpha_q8.loom",
+        "program/kernel/gdn_decode.loom",
+        "program/kernel/gdn_commit_fused.loom",
+        "program/kernel/gdn_fusion.loom",
+        "program/kernel/gdn_fusion_tensor_ops.loom",
+        "program/kernel/gdn_window.loom",
+        "program/kernel/gdn_window_rows.loom",
+        "program/kernel/hyperconnection.loom",
+        "program/kernel/hc_down_m1_rowdot.loom",
+        "program/kernel/hyperconnection_matrix.loom",
+        "program/kernel/hc_tensor_ops.loom",
+        "program/kernel/last_layer.loom",
+        "program/kernel/lookup.loom",
+        "program/kernel/lookup_cohort.loom",
+        "program/kernel/mtp.loom",
+        "program/kernel/mtp_matrix.loom",
+        "program/kernel/mtp_state.loom",
+        "program/kernel/pages.loom",
+        "program/kernel/ple_consumer.loom",
+        "program/kernel/ple_hash.loom",
+        "program/kernel/ple_lookup.loom",
+        "program/kernel/projection.loom",
+        "program/kernel/projection_qkv.loom",
+        "program/kernel/q8.loom",
+        "program/kernel/q8_matrix.loom",
+        "program/kernel/q8_matrix_pfmoe.loom",
+        "program/kernel/q8_matrix_tensor_ops.loom",
+        "program/kernel/q8_projection.loom",
+        "program/kernel/q8_decode_sk8.loom",
+        "program/kernel/q8_m1_rowdot.loom",
+        "program/kernel/qsa_attention.loom",
+        "program/kernel/qsa_indexer.loom",
+        "program/kernel/qsa_index_matrix_tensor_ops.loom",
+        "program/kernel/qsa_index_rowdot.loom",
+        "program/kernel/qsa_rotary.loom",
+        "program/kernel/qsa_score_tiled.loom",
+        "program/kernel/qsa_score_fused.loom",
+        "program/kernel/qsa_fused_qkv.loom",
+        "program/kernel/qsa_kv_append_tensor_ops.loom",
+        "program/kernel/qsa_fused_qkv_tensor_ops.loom",
+        "program/kernel/qsa_selection.loom",
+        "program/kernel/qsa_split_attention.loom",
+        "program/kernel/qsa_attention_prefill_tensor_ops.loom",
+        "program/kernel/quantized.loom",
+        "program/kernel/routing.loom",
+        "program/kernel/routing_matrix.loom",
+        "program/kernel/speculation.loom",
+        "program/kernel/weights_prepare.loom",
+        "program/kernel/work.loom",
+        "program/kernel/ple_cache.loom",
+        "program/kernel/ple_cache_lookup.loom",
+        "program/shared/motif/format/ggml/iq4_nl.loom",
+        "program/shared/motif/format/ggml/q4_k.loom",
+        "program/shared/motif/format/ggml/q5_k.loom",
+        "program/shared/motif/format/ggml/q6_k.loom",
+        "program/shared/motif/format/ggml/q8_0.loom",
+        "program/shared/motif/sequence/qwen3_8/continuation.loom",
+        "program/shared/motif/sequence/qwen3_8/input.loom",
+        "program/shared/motif/sequence/qwen3_8/span.loom",
+        "program/shared/motif/tensor/random.loom",
+        "program/shared/motif/tensor/sampling.loom",
+        "program/shared/program/text/qwen3_8/media.loom",
+        "program/shared/motif/linear/ggml/q8_0_bf16_matrix.loom",
+        "program/shared/motif/sequence/qwen3_8/draft_vocabulary.loom",
+        "program/shared/motif/tensor/gated_delta.loom",
+        "program/shared/motif/tensor/matrix_publication.loom",
+        "program/shared/motif/cache/cohort.loom",
+        "program/kernel/vision_tops.loom",
+        "program/kernel/qsa_score_tops.loom",
+        "program/kernel/hc_up_stage.loom",
+        "program/kernel/hc_down_one_pf.loom",
+        "program/kernel/qsa_attention_prefill_b256.loom",
+        "program/kernel/qwen4_moe_mg_down_sb7.loom",
+        "program/kernel/qwen4_moe_mg_gate_sb.loom",
+        "program/kernel/route_tops.loom",
+        "program/kernel/q8_matrix_tensor_ops_acc.loom",
+        "program/kernel/q8_matrix_tensor_ops_qx.loom",
+        "program/kernel/qwen4_moe_tensor_ops_stgh_noq6.loom",
+        "program/kernel/ple_cache_gather.loom",
+        "program/kernel/qsa_attention_partial_tops.loom",
+        "program/kernel/hc_combine_moe_dec.loom",
+        "program/kernel/route_ba.loom",
+        "program/kernel/gdn_chunk_tf32.loom",
+        "program/kernel/shared_splitk.loom",
+        "program/kernel/hc_up_live.loom",
+        "program/kernel/hc_up_kloop.loom",
+        "program/kernel/hc_down_splitk.loom",
+        "program/kernel/dec_tops.loom",
+        "program/shared/motif/cache/cohort_tag32.loom",
+        "program/dispatch/vision.loom",
+        "program/shared/motif/vision/qwen3_8/attention.loom",
+        "program/shared/motif/vision/qwen3_8/ffn.loom",
+        "program/shared/motif/vision/qwen3_8/key_value.loom",
+        "program/shared/motif/vision/qwen3_8/merger.loom",
+        "program/shared/motif/vision/qwen3_8/normalization.loom",
+        "program/shared/motif/vision/qwen3_8/patch.loom",
+        "program/shared/motif/vision/qwen3_8/resize.loom",
+        "program/shared/motif/vision/qwen3_8/panels.loom",
+        "program/shared/motif/vision/qwen3_8/precision.loom"
+      ]
+    },
+    "vision-source-workaround": {
+      "directory": "program_wa",
+      "origin": "./",
+      "inputs": [
+        {
+          "data": [
+            "program_wa/weights.loom"
+          ],
+          "path": "program_wa/ple_prepare.loom"
+        },
+        {
+          "data": [
+            "program_wa/weights.loom",
+            "program_wa/dflash_weights.loom",
+            "program_wa/mtp_compact_head_weights.loom",
+            "llm_config.json"
+          ],
+          "path": "program_wa/prepare.loom"
+        },
+        "program_wa/shared/program/text/qwen3_8/chat.loom",
+        "program_wa/identity.loom",
+        {
+          "data": [
+            "program_wa/weights.loom"
+          ],
+          "path": "program_wa/vision_prepare.loom"
+        },
+        "program_wa/vision_control.loom"
+      ],
+      "libraries": [
+        "program_wa/attention.loom",
+        "program_wa/dflash_warm.loom",
+        "program_wa/dflash_propose.loom",
+        "program_wa/epoch.loom",
+        "program_wa/ffn.loom",
+        "program_wa/head.loom",
+        "program_wa/last_layer.loom",
+        "program_wa/layer.loom",
+        "program_wa/mtp.loom",
+        "program_wa/ple_epoch.loom",
+        "program_wa/ple_residual.loom",
+        "program_wa/propose.loom",
+        "program_wa/qsa_attention.loom",
+        "program_wa/qsa_residual.loom",
+        "program_wa/speculation.loom",
+        "program_wa/verify.loom",
+        "program_wa/ple_control.loom",
+        "program_wa/shared/program/text/qwen3_8/encode.loom",
+        "program_wa/shared/program/text/qwen3_8/epoch.loom",
+        {
+          "data": [
+            "program_wa/shared/program/text/publication.h"
+          ],
+          "format": "cxx",
+          "options": [
+            "cxx:'I=../../..'"
+          ],
+          "path": "program_wa/shared/program/text/qwen3_8/publish.cxx"
+        },
+        "program_wa/vision_projector.loom",
+        "program_wa/shared/program/text/qwen3_8/vision_pixels.loom",
+        "program_wa/shared/program/text/qwen3_8/vision_stages.loom",
+        "program_wa/ple_cache_layout.loom",
+        "program_wa/shared/motif/sequence/qwen3_8/packet.loom",
+        "program_wa/shared/motif/sequence/qwen3_8/feedback.loom",
+        "program_wa/shared/program/text/qwen3_8/epoch_target.loom",
+        "program_wa/shared/program/text/qwen3_8/speculation.loom",
+        "program_wa/shared/program/text/qwen3_8/storage.loom",
+        "program_wa/shared/program/text/qwen3_8/chat_history.loom",
+        "program_wa/shared/program/text/qwen3_8/chat_media.loom",
+        "program_wa/shared/program/text/qwen3_8/vision_geometry.loom",
+        "program_wa/shared/program/text/qwen3_8/vision_prepare.loom",
+        "program_wa/shared/program/text/qwen3_8/vision_control.loom",
+        "program_wa/shared/motif/vision/qwen3_8/workspace.loom",
+        "program_wa/config.loom",
+        "program_wa/shared/kernel/sequence/qwen3_8/accept.loom",
+        "program_wa/shared/kernel/sequence/qwen3_8/mtp_proposal.loom",
+        "program_wa/dispatch/embedding.loom",
+        "program_wa/dispatch/experts.loom",
+        "program_wa/dispatch/gdn.loom",
+        "program_wa/dispatch/gdn_fusion.loom",
+        "program_wa/dispatch/hyperconnection.loom",
+        "program_wa/dispatch/ple_consumer.loom",
+        "program_wa/dispatch/ple_hash.loom",
+        "program_wa/dispatch/ple_lookup.loom",
+        "program_wa/dispatch/projection.loom",
+        "program_wa/dispatch/qsa_split_attention.loom",
+        "program_wa/dispatch/routing.loom",
+        "program_wa/dispatch/weights_prepare.loom",
+        "program_wa/dispatch/capture.loom",
+        "program_wa/kernel/dflash_selector.loom",
+        "program_wa/kernel/dflash_ops.loom",
+        "program_wa/kernel/dflash_attn_lds.loom",
+        "program_wa/kernel/draft_vocab.loom",
+        "program_wa/kernel/head_q6_k.loom",
+        "program_wa/kernel/head_q6_k_dot.loom",
+        "program_wa/kernel/mtp_compact_head.loom",
+        "program_wa/kernel/embedding.loom",
+        "program_wa/kernel/experts.loom",
+        "program_wa/kernel/qwen4_moe_decode_rowdot.loom",
+        "program_wa/kernel/qwen4_router_sk8.loom",
+        "program_wa/kernel/qwen4_shared_bf16_exact.loom",
+        "program_wa/kernel/qwen4_shared_tensor_ops.loom",
+        "program_wa/kernel/qwen4_moe_prefill.loom",
+        "program_wa/kernel/qwen4_moe_tensor_ops.loom",
+        "program_wa/kernel/qwen4_moe_gate_0ulp.loom",
+        "program_wa/kernel/qwen4_moe_down_0ulp.loom",
+        "program_wa/kernel/qwen4_moe_s4_0ulp.loom",
+        "program_wa/kernel/qwen4_moe_decode_coal.loom",
+        "program_wa/kernel/f32_projection.loom",
+        "program_wa/kernel/gdn.loom",
+        "program_wa/kernel/gdn_beta_alpha_q8.loom",
+        "program_wa/kernel/gdn_decode.loom",
+        "program_wa/kernel/gdn_commit_fused.loom",
+        "program_wa/kernel/gdn_fusion.loom",
+        "program_wa/kernel/gdn_fusion_tensor_ops.loom",
+        "program_wa/kernel/gdn_window.loom",
+        "program_wa/kernel/gdn_window_rows.loom",
+        "program_wa/kernel/hyperconnection.loom",
+        "program_wa/kernel/hc_down_m1_rowdot.loom",
+        "program_wa/kernel/hyperconnection_matrix.loom",
+        "program_wa/kernel/hc_tensor_ops.loom",
+        "program_wa/kernel/last_layer.loom",
+        "program_wa/kernel/lookup.loom",
+        "program_wa/kernel/lookup_cohort.loom",
+        "program_wa/kernel/mtp.loom",
+        "program_wa/kernel/mtp_matrix.loom",
+        "program_wa/kernel/mtp_state.loom",
+        "program_wa/kernel/pages.loom",
+        "program_wa/kernel/ple_consumer.loom",
+        "program_wa/kernel/ple_hash.loom",
+        "program_wa/kernel/ple_lookup.loom",
+        "program_wa/kernel/projection.loom",
+        "program_wa/kernel/projection_qkv.loom",
+        "program_wa/kernel/q8.loom",
+        "program_wa/kernel/q8_matrix.loom",
+        "program_wa/kernel/q8_matrix_pfmoe.loom",
+        "program_wa/kernel/q8_matrix_tensor_ops.loom",
+        "program_wa/kernel/q8_projection.loom",
+        "program_wa/kernel/q8_decode_sk8.loom",
+        "program_wa/kernel/q8_m1_rowdot.loom",
+        "program_wa/kernel/qsa_attention.loom",
+        "program_wa/kernel/qsa_indexer.loom",
+        "program_wa/kernel/qsa_index_matrix_tensor_ops.loom",
+        "program_wa/kernel/qsa_index_rowdot.loom",
+        "program_wa/kernel/qsa_rotary.loom",
+        "program_wa/kernel/qsa_score_tiled.loom",
+        "program_wa/kernel/qsa_score_fused.loom",
+        "program_wa/kernel/qsa_fused_qkv.loom",
+        "program_wa/kernel/qsa_kv_append_tensor_ops.loom",
+        "program_wa/kernel/qsa_fused_qkv_tensor_ops.loom",
+        "program_wa/kernel/qsa_selection.loom",
+        "program_wa/kernel/qsa_split_attention.loom",
+        "program_wa/kernel/qsa_attention_prefill_tensor_ops.loom",
+        "program_wa/kernel/quantized.loom",
+        "program_wa/kernel/routing.loom",
+        "program_wa/kernel/routing_matrix.loom",
+        "program_wa/kernel/speculation.loom",
+        "program_wa/kernel/weights_prepare.loom",
+        "program_wa/kernel/work.loom",
+        "program_wa/kernel/ple_cache.loom",
+        "program_wa/kernel/ple_cache_lookup.loom",
+        "program_wa/shared/motif/format/ggml/iq4_nl.loom",
+        "program_wa/shared/motif/format/ggml/q4_k.loom",
+        "program_wa/shared/motif/format/ggml/q5_k.loom",
+        "program_wa/shared/motif/format/ggml/q6_k.loom",
+        "program_wa/shared/motif/format/ggml/q8_0.loom",
+        "program_wa/shared/motif/sequence/qwen3_8/continuation.loom",
+        "program_wa/shared/motif/sequence/qwen3_8/input.loom",
+        "program_wa/shared/motif/sequence/qwen3_8/span.loom",
+        "program_wa/shared/motif/tensor/random.loom",
+        "program_wa/shared/motif/tensor/sampling.loom",
+        "program_wa/shared/program/text/qwen3_8/media.loom",
+        "program_wa/shared/motif/linear/ggml/q8_0_bf16_matrix.loom",
+        "program_wa/shared/motif/sequence/qwen3_8/draft_vocabulary.loom",
+        "program_wa/shared/motif/tensor/gated_delta.loom",
+        "program_wa/shared/motif/tensor/matrix_publication.loom",
+        "program_wa/shared/motif/cache/cohort.loom",
+        "program_wa/kernel/vision_tops.loom",
+        "program_wa/kernel/qsa_score_tops.loom",
+        "program_wa/kernel/hc_up_stage.loom",
+        "program_wa/kernel/hc_down_one_pf.loom",
+        "program_wa/kernel/qsa_attention_prefill_b256.loom",
+        "program_wa/kernel/qwen4_moe_mg_down_sb7.loom",
+        "program_wa/kernel/qwen4_moe_mg_gate_sb.loom",
+        "program_wa/kernel/route_tops.loom",
+        "program_wa/kernel/q8_matrix_tensor_ops_acc.loom",
+        "program_wa/kernel/q8_matrix_tensor_ops_qx.loom",
+        "program_wa/kernel/qwen4_moe_tensor_ops_stgh_noq6.loom",
+        "program_wa/kernel/ple_cache_gather.loom",
+        "program_wa/kernel/qsa_attention_partial_tops.loom",
+        "program_wa/kernel/hc_combine_moe_dec.loom",
+        "program_wa/kernel/route_ba.loom",
+        "program_wa/kernel/gdn_chunk_tf32.loom",
+        "program_wa/kernel/shared_splitk.loom",
+        "program_wa/kernel/hc_up_live.loom",
+        "program_wa/kernel/hc_up_kloop.loom",
+        "program_wa/kernel/hc_down_splitk.loom",
+        "program_wa/kernel/dec_tops.loom",
+        "program_wa/dispatch/vision.loom",
+        "program_wa/shared/motif/vision/qwen3_8/attention.loom",
+        "program_wa/shared/motif/vision/qwen3_8/ffn.loom",
+        "program_wa/shared/motif/vision/qwen3_8/key_value.loom",
+        "program_wa/shared/motif/vision/qwen3_8/merger.loom",
+        "program_wa/shared/motif/vision/qwen3_8/normalization.loom",
+        "program_wa/shared/motif/vision/qwen3_8/patch.loom",
+        "program_wa/shared/motif/vision/qwen3_8/resize.loom",
+        "program_wa/shared/motif/vision/qwen3_8/panels.loom",
+        "program_wa/shared/motif/vision/qwen3_8/precision.loom"
+      ]
+    }
+  },
+  "services": {
+    "vision-chat": {
+      "kind": "text",
+      "version": 2,
+      "options": [
+        "sampling"
+      ],
+      "interface": {
+        "input": [
+          "text messages",
+          "tool definitions",
+          "tool results"
+        ],
+        "output": [
+          "content",
+          "reasoning_content",
+          "tool calls"
+        ],
+        "architecture": {
+          "layers": 40,
+          "recurrent_layers": 30,
+          "sparse_attention_layers": 10,
+          "experts": 256,
+          "selected_experts": 8,
+          "shared_experts": 1
+        },
+        "parameter_shards": {
+          "scope": "model",
+          "order": "Trunk metadata + model weights shard (00001-of-00002), followed by PLE table shard (00002-of-00002)."
+        },
+        "drafting": "The target verifies up to fifteen history candidates or up to seven recursive Q8_0 neural predictions. Confidence and the live cohort bound neural work."
+      },
+      "constraints": {
+        "targets": [
+          "AMDGPU RDNA"
+        ],
+        "draft_depth": {
+          "minimum": 0,
+          "maximum": 15
+        },
+        "mtp": "Positive draft depths require parameters.draft. Depth zero selects target-only execution.",
+        "continuation_epochs": [
+          1,
+          2
+        ],
+        "context_capacity": {
+          "multiple_of": 64
+        },
+        "prefill_capacity": {
+          "maximum": 32768
+        },
+        "state_storage": {
+          "kv_bytes_per_pooled_token": 21120,
+          "recurrent_endpoint_bytes": 64544768,
+          "mtp_carry_bytes_per_retained_owner": 39936,
+          "mtp_cache_bytes_per_pooled_token": 2116,
+          "mtp_tail_bytes_per_execution_row": 1024
+        }
+      },
+      "components": {
+        "image": {
+          "version": 1,
+          "interface": {
+            "input": "RGB or RGBA images interleaved with text",
+            "output": "Language-model feature rows",
+            "activation": "On demand; feature lifetime is independent of projector weight residency."
+          },
+          "constraints": {
+            "targets": [
+              "AMDGPU RDNA"
+            ],
+            "images_per_conversation": 4,
+            "maximum_width": 4096,
+            "maximum_height": 4096,
+            "maximum_compressed_bytes": 67108864,
+            "maximum_aspect_ratio": 200,
+            "processing_alignment": 32,
+            "max_image_tokens": {
+              "minimum": 128,
+              "maximum": 16384,
+              "default": 1024
+            },
+            "context": "Image tokens and text must fit the text-service context capacity."
+          }
+        }
+      }
+    }
+  },
+  "variants": {
+    "ud-q4-k-xl-vision-mtp": {
+      "description": "Two ordered UD-Q4_K_XL text+PLE shards plus the standalone Q8_0 MTP checkpoint and BF16 mmproj.",
+      "services": {
+        "vision-chat": {
+          "programs": [
+            "vision-source",
+            "vision-source-workaround"
+          ],
+          "parameters": {
+            "model": {
+              "files": [
+                {
+                  "path": "parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                  "origin": "@quantized/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                  "format": "gguf"
+                },
+                {
+                  "path": "parameter/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                  "origin": "@quantized/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                  "format": "gguf"
+                }
+              ]
+            },
+            "draft": {
+              "files": [
+                {
+                  "path": "parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                  "origin": "@quantized/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                  "format": "gguf"
+                }
+              ]
+            },
+            "vision": {
+              "files": [
+                {
+                  "path": "parameter/mmproj-BF16.gguf",
+                  "origin": "@quantized/mmproj-BF16.gguf",
+                  "format": "gguf"
+                }
+              ]
+            }
+          },
+          "tokenizers": {
+            "text": {
+              "path": "tokenizer.json",
+              "format": "huggingface-json"
+            }
+          },
+          "config": {
+            "flash_next.image_inputs": true
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "vision-mtp": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 1048576,
+        "prefill_capacity": 4096,
+        "draft_depth": 3,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 65536,
+        "draft_stream_limit": 3
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "memory": {
+        "weights_bytes": 27628734272,
+        "workload": "elastic backing default: 0.29 GiB idle, 32.61 GiB first text, 33.37 GiB @ 28k (34.27 GiB w/ vision), 35.71 GiB @ 128k, 38.70 GiB @ 256k, 47.35 GiB @ 512k, ~55-57 GiB @ 1M (fixed-pool full-1M: 49.55 GiB text / 58.65 GiB w/ vision); 96/128 GB Strix Halo fit full 1M; 64 GB Linux elastic fits ~850k w/ --memory_bytes=52gib (clean HTTP 503 RESOURCE_EXHAUSTED at budget, 0 OOM); 10.7 GiB per_layer_token_embd shard-2 streamed on demand"
+      }
+    },
+    "vision-mtp-512k": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 524288,
+        "prefill_capacity": 4096,
+        "draft_depth": 3,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 65536,
+        "draft_stream_limit": 3
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "memory": {
+        "weights_bytes": 27628734272,
+        "workload": "elastic backing default: 0.29 GiB idle, 32.61 GiB first text, 33.37 GiB @ 28k (34.27 GiB w/ vision), 47.35 GiB @ 512k (fixed-pool full-512k: 38.19 GiB text / 47.29 GiB w/ vision); fits 64/96/128 GB Strix Halo (Linux & Windows VGM >= 48 GB); 10.7 GiB per_layer_token_embd shard-2 streamed on demand"
+      }
+    },
+    "vision-mtp-256k": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 262144,
+        "prefill_capacity": 4096,
+        "draft_depth": 3,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 65536,
+        "draft_stream_limit": 3
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "memory": {
+        "weights_bytes": 27628734272,
+        "workload": "elastic backing default: 0.29 GiB idle, 32.61 GiB first text, 33.32 GiB @ 28k (34.23 GiB w/ vision), 38.70 GiB @ 256k (fixed-pool full-256k: 32.52 GiB text / 41.61 GiB w/ vision); fits 64/96/128 GB Strix Halo (Linux & Windows VGM >= 48 GB); 10.7 GiB per_layer_token_embd shard-2 streamed on demand"
+      }
+    },
+    "vision-mtp-128k": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 131072,
+        "prefill_capacity": 4096,
+        "draft_depth": 3,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 65536,
+        "draft_stream_limit": 3
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "memory": {
+        "weights_bytes": 27628734272,
+        "workload": "elastic backing default: 0.30 GiB idle, 32.62 GiB first text, 33.37 GiB @ 28k (34.28 GiB w/ vision), 35.71 GiB @ 128k (fixed-pool full-128k: 29.63 GiB text / 38.75 GiB w/ vision); fits 64/96/128 GB Strix Halo (Linux & Windows VGM >= 48 GB); 10.7 GiB per_layer_token_embd shard-2 streamed on demand"
+      }
+    },
+    "vision-mtp-32k": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 32768,
+        "prefill_capacity": 4096,
+        "draft_depth": 3,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 16384,
+        "draft_stream_limit": 3
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "memory": {
+        "weights_bytes": 27628734272,
+        "workload": "elastic backing default: 0.30 GiB idle, 32.62 GiB first text, 33.25 GiB @ 20k (34.15 GiB w/ vision) (fixed-pool full-32k: 27.55 GiB text / 36.67 GiB w/ vision); fits 64/96/128 GB Strix Halo (Linux & Windows VGM >= 48 GB); 10.7 GiB per_layer_token_embd shard-2 streamed on demand"
+      }
+    },
+    "vision-metal": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 65536,
+        "prefill_capacity": 4096,
+        "draft_depth": 0,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 8192
+      }
+    },
+    "vision-metal-workaround": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-mtp",
+      "programs": "vision-source-workaround",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 4,
+        "context_capacity": 65536,
+        "prefill_capacity": 4096,
+        "draft_depth": 0,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 4,
+        "max_tokens": 8192
+      }
+    }
+  }
+}

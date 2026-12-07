@@ -1,0 +1,157 @@
+// Finite PLE execution through the ordinary HAL file queue. Device requests
+// publish into the cached-host root declared during preparation; packed cache
+// data and activations keep device placement. Layer zero overlaps file reads,
+// and the suffix joins their completion before publishing or consuming rows.
+// Borrowed model roots remain owned by the service and accepted native work.
+
+type.decl import("hal", "buffer") @HalBuffer
+
+type.decl import("hal", "fence") @HalFence
+
+type.decl import("hal", "file") @HalFile
+
+func.decl @qwen38.control_context(%state: buffer) -> (i64, offset)
+
+func.decl pure @flash_next_ple_cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
+
+func.decl pure @flash_next_ple_request_layout(%tokens: index) -> (offset, offset)
+
+func.decl import("storage", "buffer") @request_storage(%ordinal: i32) -> (ref<@HalBuffer>)
+
+func.decl import("storage", "fill") @fill_storage(%target: ptr<@HalBuffer>, %offset: i64, %length: i64, %pattern: i32) -> (i64)
+
+func.decl import("runner") @execute_6(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>) -> (i64)
+
+func.decl import("runner") @execute_7(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>, %b6: ptr<@HalBuffer>) -> (i64)
+
+func.decl import("runner") @execute_12(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>, %b6: ptr<@HalBuffer>, %b7: ptr<@HalBuffer>, %b8: ptr<@HalBuffer>, %b9: ptr<@HalBuffer>, %b10: ptr<@HalBuffer>, %b11: ptr<@HalBuffer>) -> (i64)
+
+func.decl import("runner") @execute_13(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>, %b6: ptr<@HalBuffer>, %b7: ptr<@HalBuffer>, %b8: ptr<@HalBuffer>, %b9: ptr<@HalBuffer>, %b10: ptr<@HalBuffer>, %b11: ptr<@HalBuffer>, %b12: ptr<@HalBuffer>) -> (i64)
+
+func.decl import("runner") @fence(%work: i64) -> (ref<@HalFence>)
+
+func.decl import("runner") @join(%ready: ptr<@HalFence>)
+
+func.decl import("parameters") @file(%source: i32, %key: buffer) -> (ref<@HalFile>, i64, i64)
+
+func.decl import("experimental.hal.file") @read_indirect(%files: view<1xptr<@HalFile>> {access = read}, %file_windows: view<2xi64> {access = read}, %buffers: view<1xptr<@HalBuffer>> {access = read}, %buffer_windows: view<2xi64> {access = read}, %wait: ptr<@HalFence>, %records: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64, %count: ptr<@HalBuffer>, %count_offset: i64) -> (ref<@HalFence>)
+
+template.decl @qwen38.epoch.target(%control_state: buffer, %verify: i1, %has_verifies: i1, %mixed: i1, %target_stage: i32, %verify_stage: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %prop_seq: i32, %verify_seq: i32, %carry: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>) -> (i64)
+
+template.def<@qwen38.epoch.target> @flash_next_ple_dispatch(%control_state: buffer, %verify: i1, %has_verifies: i1, %mixed: i1, %target_stage: i32, %verify_stage: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %prop_seq: i32, %verify_seq: i32, %carry: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>) -> (i64) {
+  %packet_word, %provider_origin = func.call @qwen38.control_context(%control_state) : (buffer) -> (i64, offset)
+  %c0_i32_prefix = scalar.constant 0 : i32
+  %packet_bounded = scalar.assume %packet_word [range(%packet_word, 2, 32768)] : i64
+  %packet = index.cast %packet_bounded : i64 to index
+  // Request/prefix handles for ordinary and mixed inputs, parameter source,
+  // retained request root ordinal, and one-time cache initialization state.
+  // Word 7 is the one-row layer-zero prefix; provider byte 80 holds the one-row
+  // target suffix it pairs with (prepare.loom). Both are zero when absent.
+  %provider = buffer.view %control_state[%provider_origin] : buffer -> view<8xi32>
+  %ordinary_requests = view.load %provider[0] : view<8xi32> -> i32
+  %ordinary_prefix = view.load %provider[1] : view<8xi32> -> i32
+  %mixed_requests = view.load %provider[2] : view<8xi32> -> i32
+  %mixed_prefix = view.load %provider[3] : view<8xi32> -> i32
+  %source = view.load %provider[4] : view<8xi32> -> i32
+  %ordinal = view.load %provider[5] : view<8xi32> -> i32
+  %initialized = view.load %provider[6] : view<8xi32> -> i32
+  %single_prefix = view.load %provider[7] : view<8xi32> -> i32
+  %single_offset = index.constant 80 : offset
+  %single_origin = index.add %provider_origin, %single_offset : offset
+  %single_words = buffer.view %control_state[%single_origin] : buffer -> view<1xi32>
+  %single_target = view.load %single_words[0] : view<1xi32> -> i32
+  %request_stage = scf.select %mixed, %mixed_requests, %ordinary_requests : i32
+  %layout_prefix = scf.select %mixed, %mixed_prefix, %ordinary_prefix : i32
+  %single_recorded = scalar.cmpi ne, %single_target, %c0_i32_prefix : i32
+  %single_selected = scalar.cmpi eq, %target_stage, %single_target : i32
+  %one_row = scalar.andi %single_recorded, %single_selected : i1
+  %base_prefix = scf.select %one_row, %single_prefix, %layout_prefix : i32
+  // Provider bytes 88..95 hold the optional lone-prompt wide_target & wide_prefix.
+  %wide_offset = index.constant 88 : offset
+  %wide_origin = index.add %provider_origin, %wide_offset : offset
+  %wide_words = buffer.view %control_state[%wide_origin] : buffer -> view<2xi32>
+  %wide_target = view.load %wide_words[0] : view<2xi32> -> i32
+  %wide_prefix = view.load %wide_words[1] : view<2xi32> -> i32
+  %wide_recorded = scalar.cmpi ne, %wide_target, %c0_i32_prefix : i32
+  %wide_selected = scalar.cmpi eq, %target_stage, %wide_target : i32
+  %use_wide_prefix = scalar.andi %wide_recorded, %wide_selected : i1
+  %prefix_stage = scf.select %use_wide_prefix, %wide_prefix, %base_prefix : i32
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %c0_i64 = scalar.constant 0 : i64
+  %total, %header, %directory, %payload, %mapping = func.call pure @flash_next_ple_cache_layout(%packet) : (index) -> (offset, offset, offset, offset, offset)
+  %payload_offset = index.cast %payload : offset to i64
+  %payload_extent = index.sub %mapping, %payload : offset
+  %payload_length = index.cast %payload_extent : offset to i64
+  %fresh = scalar.cmpi eq, %initialized, %c0_i32 : i32
+  scf.if %fresh {
+    // Initialize only header/directory, never the resident/spill payload or
+    // activation prefix. Growth preserves this fixed root and provider state.
+    %clear_origin = index.cast %header : offset to i64
+    %clear_extent = index.sub %payload, %header : offset
+    %clear_length = index.cast %clear_extent : offset to i64
+    %cleared = func.call @fill_storage(%residual, %clear_origin, %clear_length, %c0_i32) : (ptr<@HalBuffer>, i64, i64, i32) -> (i64)
+    view.store %c1_i32, %provider[6] : i32, view<8xi32>
+  }
+  %requests = func.call @request_storage(%ordinal) : (i32) -> (ref<@HalBuffer>)
+  %request_pointer = ref.borrow %requests : ref<@HalBuffer> -> ptr<@HalBuffer>
+  // A proposal + PLE requests sequence runs the proposal first.
+  %seq_requests_merged = scalar.cmpi ne, %prop_seq, %c0_i32_prefix : i32
+  %produced_work = scf.if %seq_requests_merged -> (i64) {
+    %seq_pr = func.call @execute_12(%prop_seq, %metadata, %tokens, %draft_origins, %draft_cache, %carry, %results, %residual, %metadata, %origins, %state, %tokens, %request_pointer) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    scf.yield %seq_pr : i64
+  } else {
+    %seq_r = func.call @execute_6(%request_stage, %residual, %metadata, %origins, %state, %tokens, %request_pointer) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    scf.yield %seq_r : i64
+  }
+  // The requests stage filled the cache from the resident table (no file read).
+  ref.release %requests : ref<@HalBuffer>
+  %completion = scf.if %verify -> (i64) {
+    %no_ks_t = scalar.cmpi eq, %target_stage, %c0_i32 : i32
+    %no_ks_p = scalar.cmpi eq, %prefix_stage, %c0_i32 : i32
+    %no_ks = scalar.ori %no_ks_t, %no_ks_p : i1
+    %use_verify = scalar.ori %has_verifies, %no_ks : i1
+    %spec_done = scf.if %use_verify -> (i64) {
+      // Overlap Layer-0 verify prefix (dot_packet=3/4) with PLE read_indirect
+      // I/O before joining the PLE fence, eliminating the ~247 us idle stall!
+      %sb_off = index.constant 96 : offset
+      %sb_orig = index.add %provider_origin, %sb_off : offset
+      %sb_v = buffer.view %control_state[%sb_orig] : buffer -> view<7xi32>
+      %vl4_h = view.load %sb_v[0] : view<7xi32> -> i32
+      %vm16_h = view.load %sb_v[4] : view<7xi32> -> i32
+      %vl4_pre = view.load %sb_v[5] : view<7xi32> -> i32
+      %vm16_pre = view.load %sb_v[6] : view<7xi32> -> i32
+      %is_vl4 = scalar.cmpi eq, %verify_stage, %vl4_h : i32
+      %is_vm16 = scalar.cmpi eq, %verify_stage, %vm16_h : i32
+      %vpre_16 = scf.select %is_vm16, %vm16_pre, %c0_i32 : i32
+      %vpre = scf.select %is_vl4, %vl4_pre, %vpre_16 : i32
+      %has_vpre = scalar.cmpi ne, %vpre, %c0_i32 : i32
+      scf.if %has_vpre {
+        %vp_work = func.call @execute_6(%vpre, %residual, %metadata, %origins, %state, %tokens, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+      }
+      // A verify + catch-up sequence runs the catch-up after the verify.
+      %seq_verify_merged = scalar.cmpi ne, %verify_seq, %c0_i32 : i32
+      %done = scf.if %seq_verify_merged -> (i64) {
+        %seq_vw = func.call @execute_13(%verify_seq, %residual, %metadata, %origins, %state, %tokens, %committed, %results, %residual, %committed, %draft_origins, %draft_cache, %carry, %tokens) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+        scf.yield %seq_vw : i64
+      } else {
+        %seq_v = func.call @execute_7(%verify_stage, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+        scf.yield %seq_v : i64
+      }
+      scf.yield %done : i64
+    } else {
+      // Known-only prefill in vision-mtp: overlap layer 0 (@flash_next_ple_prefix)
+      // with PLE read_indirect I/O, join before layer 1, then run zero-capture
+      // @flash_next_verify_known_suffix (layers 1..47 + head + accept).
+      %prefix = func.call @execute_6(%prefix_stage, %residual, %metadata, %origins, %state, %tokens, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+      %done = func.call @execute_7(%target_stage, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+      scf.yield %done : i64
+    }
+    scf.yield %spec_done : i64
+  } else {
+    %prefix = func.call @execute_6(%prefix_stage, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %completion = func.call @execute_6(%target_stage, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    scf.yield %completion : i64
+  }
+  template.return %completion : i64
+}

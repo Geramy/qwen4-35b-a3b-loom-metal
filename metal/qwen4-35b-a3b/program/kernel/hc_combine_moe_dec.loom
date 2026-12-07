@@ -1,0 +1,153 @@
+// Metal decode provider: routed-expert combine fused into the hyper-connection
+// combine + RMS normalization (make_pkg_metal.py --metal-hc-moe-combine).
+//
+// @hc_combine_normalize_moe_wide computes, per token and stream, what
+// @experts_combine (kernel/experts.loom) followed by @hc_combine_normalize_wide
+// (kernel/hyperconnection.loom) compute: the branch value of each channel is
+// the experts_combine chain (FMA over the eight routed slots from zero, then
+// FMA of the gated shared expert, rounded to BF16), and that BF16 value enters
+// @hc_combine_normalize_token's chain unchanged. Grid, threads, exchange
+// layout, barriers and every other operation are @hc_combine_normalize_wide's.
+// Each of the four stream workgroups of a token recomputes the branch of the
+// channels it owns from the routed rows, so the [tokens, 2048] BF16 branch
+// buffer and its launch disappear. Same pattern as the shipped prefill fusion
+// @q4_hc_combine_invrms_moe_wide (kernel/qwen4_moe_prefill.loom).
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.hidden : %value: index where [range(%value, 256, 16384), multiple_of(%value, 256)]
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+metal.target<apple9> @hc_moe_dec_metal {subgroup_size = 32}
+
+func.def inline @hc_moe_dec_combine_normalize_token(%token: index, %live: i1, %stream: index, %experts: buffer, %weights: buffer, %shared: buffer, %moe_gate: buffer, %residual: buffer, %injection: buffer, %gamma: buffer, %output: buffer, %normalized: buffer, %exchange_storage: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %chunk = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %origin = index.constant 0 : offset
+  %c0_index = index.constant 0 : index
+  %c1_index = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %stride = index.constant 256 : index
+  %width_t = config.get @flash_next.hidden : index
+  %chunks = index.div %width_t, %stride : index
+  %first = index.mul %lane, %c8 : index
+  %channel = index.madd %chunk, %stride, %first : index
+  %feature = index.madd %chunk, %c32, %lane : index
+  %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2048xbf16>
+  %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2048xf32>
+  %injection_view = buffer.view %injection[%origin] : buffer -> view<[%tokens]x4xf32>
+  %residual_output = buffer.view %output[%origin] : buffer -> view<[%tokens]x4x2048xbf16>
+  %output_view = buffer.view %normalized[%origin] : buffer -> view<[%tokens]x4x2048xbf16>
+  %experts_view = buffer.view %experts[%origin] : buffer -> view<[%tokens]x8x256x8xbf16>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<[%tokens]x8xf32>
+  %shared_view = buffer.view %shared[%origin] : buffer -> view<[%tokens]x256x8xbf16>
+  %moe_gate_view = buffer.view %moe_gate[%origin] : buffer -> view<[%tokens]xf32>
+  %exchange = buffer.view %exchange_storage[%origin] : buffer -> view<[%chunks]x32x8xbf16>
+  %c2_no = index.constant 2 : offset
+  %norm_origin = index.scale %width_t, %c2_no : index, offset -> offset
+  %norm_view = buffer.view %exchange_storage[%norm_origin] : buffer -> view<1xf32>
+  %gate = view.load %injection_view[%token, %stream] : view<[%tokens]x4xf32> -> f32
+  %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2048xbf16> -> vector<8xbf16>
+  // @experts_combine's chain for this lane's eight channels.
+  %c0v = vector.splatf 0.0 : vector<8xf32>
+  %routed = scf.for %slot = [%c0_index to %c8 step %c1_index](%accumulator = %c0v : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
+    %expert_stored = vector.load %experts_view[%token, %slot, %feature, %c0_index] : view<[%tokens]x8x256x8xbf16> -> vector<8xbf16>
+    %expert_values = vector.extf %expert_stored : vector<8xbf16> to vector<8xf32>
+    %weight = view.load %weights_view[%token, %slot] : view<[%tokens]x8xf32> -> f32
+    %weight_vector = vector.splat %weight : vector<8xf32>
+    %routed_next = vector.fmaf %expert_values, %weight_vector, %accumulator : vector<8xf32>
+    scf.yield %routed_next : vector<8xf32>
+  }
+  %shared_stored = vector.load %shared_view[%token, %feature, %c0_index] : view<[%tokens]x256x8xbf16> -> vector<8xbf16>
+  %shared_values = vector.extf %shared_stored : vector<8xbf16> to vector<8xf32>
+  %moe_gate_value = view.load %moe_gate_view[%token] : view<[%tokens]xf32> -> f32
+  %moe_gate_vector = vector.splat %moe_gate_value : vector<8xf32>
+  %branch_sum = vector.fmaf %shared_values, %moe_gate_vector, %routed : vector<8xf32>
+  %branch = vector.fptrunc %branch_sum : vector<8xf32> to vector<8xbf16>
+  // From here on, @hc_combine_normalize_token with %branch for its load.
+  %scales = vector.load %gamma_view[%stream, %channel] : view<4x2048xf32> -> vector<8xf32>
+  %gates = vector.splat %gate : vector<8xf32>
+  %old = vector.extf %stored : vector<8xbf16> to vector<8xf32>
+  %branch_values = vector.extf %branch : vector<8xbf16> to vector<8xf32>
+  %combined = vector.fmaf %branch_values, %gates, %old : vector<8xf32>
+  %packed_residual = vector.fptrunc %combined : vector<8xf32> to vector<8xbf16>
+  scf.if %live {
+    vector.store %packed_residual, %residual_output[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2048xbf16>
+  }
+  vector.store %packed_residual, %exchange[%chunk, %lane, %c0_index] : vector<8xbf16>, view<[%chunks]x32x8xbf16>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %leader_wave = index.cmp eq, %chunk, %c0_index : index
+  scf.if %leader_wave {
+    %c0 = scalar.constant 0.0 : f32
+    %c0_vector = vector.splatf 0.0 : vector<8xf32>
+    %partial = scf.for %part = [%c0_index to %chunks step %c1_index](%accumulator = %c0_vector : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
+      %retained = vector.load %exchange[%part, %lane, %c0_index] : view<[%chunks]x32x8xbf16> -> vector<8xbf16>
+      %values = vector.extf %retained : vector<8xbf16> to vector<8xf32>
+      %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
+      scf.yield %next : vector<8xf32>
+    }
+    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
+    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
+    %reciprocal_width = scalar.constant 0.00048828125 : f32
+    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+    %mean = scalar.mulf %sum, %reciprocal_width : f32
+    %variance = scalar.addf %mean, %epsilon : f32
+    %inverse = scalar.rsqrtf<afn> %variance : f32
+    %lane_leader = index.cmp eq, %lane, %c0_index : index
+    scf.if %lane_leader {
+      view.store %inverse, %norm_view[%c0_index] : f32, view<1xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %shared_inverse = view.load %norm_view[%c0_index] : view<1xf32> -> f32
+  %inverse_vector = vector.splat %shared_inverse : vector<8xf32>
+  %values = vector.extf %packed_residual : vector<8xbf16> to vector<8xf32>
+  %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
+  %scaled = vector.mulf %unit, %scales : vector<8xf32>
+  %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+  scf.if %live {
+    vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2048xbf16>
+  }
+  func.return
+}
+
+// Launch contract of @hc_combine_normalize_wide with the routed rows
+// ([tokens, 8, 2048] bf16), routing weights ([tokens, 8] f32), shared expert
+// output ([tokens, 2048] bf16) and shared gate ([tokens] f32) in place of the
+// branch buffer.
+kernel.def target(@hc_moe_dec_metal) @hc_combine_normalize_moe_wide(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %streams = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%live_rows, %streams, %units) : (index, index, index) -> (index)
+  %hidden_w = config.get @flash_next.hidden : index
+  %c8_w = index.constant 8 : index
+  %threads = index.div %hidden_w, %c8_w : index
+  kernel.launch.config workgroups(%workers, %streams, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %experts_arg: buffer, %weights_arg: buffer, %shared_arg: buffer, %moe_gate_arg: buffer, %residual_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer) {
+  %span, %experts, %weights, %shared, %moe_gate, %residual, %injection, %gamma, %output, %normalized = buffer.assume.noalias %span_arg, %experts_arg, %weights_arg, %shared_arg, %moe_gate_arg, %residual_arg, %injection_arg, %gamma_arg, %output_arg, %normalized_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %worker_id = kernel.workgroup.id<x> : index
+  %worker = index.assume %worker_id [lt(%worker_id, %tokens)] : index
+  %workers = kernel.workgroup.count<x> : index
+  %stream = kernel.workgroup.id<y> : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %hidden_eb = config.get @flash_next.hidden : index
+  %c2_eb = index.constant 2 : offset
+  %c16_eb = index.constant 16 : offset
+  %ex_base = index.scale %hidden_eb, %c2_eb : index, offset -> offset
+  %exchange_bytes = index.add %ex_base, %c16_eb : offset
+  %exchange = buffer.alloca<workgroup> align(16) %exchange_bytes : buffer
+  %live = index.cmp ult, %worker, %end : index
+  func.call @hc_moe_dec_combine_normalize_token(%worker, %live, %stream, %experts, %weights, %shared, %moe_gate, %residual, %injection, %gamma, %output, %normalized, %exchange) : (index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %following = index.add %worker, %workers : index
+  %always = scalar.constant true : i1
+  scf.for %token = [%following to %end step %workers] {
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    func.call @hc_moe_dec_combine_normalize_token(%token, %always, %stream, %experts, %weights, %shared, %moe_gate, %residual, %injection, %gamma, %output, %normalized, %exchange) : (index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}

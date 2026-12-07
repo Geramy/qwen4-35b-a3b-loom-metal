@@ -1,0 +1,164 @@
+// Target-selected cohort directory operations. The native provider calls the
+// 64-bit motif in cohort.loom unchanged. Metal has no 64-bit compare-exchange
+// or atomic load, so its provider keeps the same contract and entry bytes with
+// 32-bit atomics only:
+//   word 0: pending bit 31 | key plus one (the low half of the 64-bit tag)
+//   word 1: generation (the high half)
+// Generation 4294967295 marks an entry whose claim is in flight, so begin
+// keeps generations within [1, 4294967294].
+// During one reservation dispatch an entry's generation word changes at most
+// once: from its value at dispatch start, through the claim mark, to the
+// current generation. A compare-exchange on that word therefore claims the
+// entry exactly once. Only the claimer writes the key word, before it releases
+// the current generation, and readers acquire before trusting the key word of
+// a current entry. A reader that sees a claim in flight in its set does not
+// claim a victim in that round, so two misses of one key cannot fill two
+// entries. No invocation waits for another; unresolved requests spill.
+// Publication is the 64-bit motif's: it runs in its own dispatch.
+
+template.decl @cohort_cache.reserve(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %row_word: i32) -> (index, i1)
+
+template.decl @cohort_cache.begin(%capacity: index, %directory: view<[%capacity]xi64>, %previous: i64) -> (i64)
+
+func.decl @cohort_cache_reserve(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %row_word: i32) -> (index, i1)
+
+func.decl @cohort_cache_begin(%capacity: index, %directory: view<[%capacity]xi64>, %previous: i64) -> (i64)
+
+metal.target<apple9> @cohort_cache_metal
+
+template.def<@cohort_cache.reserve> priority(1) @cohort_cache_reserve_native(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %row_word: i32) -> (index, i1) {
+  %slot, %read = func.call @cohort_cache_reserve(%capacity, %ways, %tags, %generation, %row_word) : (index, index, view<[%capacity]xi64>, i64, i32) -> (index, i1)
+  template.return %slot, %read : index, i1
+}
+
+template.def<@cohort_cache.reserve> target(@cohort_cache_metal) priority(20) @cohort_cache_reserve_metal(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %row_word: i32) -> (index, i1) {
+  %slot, %read = func.call @cohort_cache_reserve_tag32(%capacity, %ways, %tags, %generation, %row_word) : (index, index, view<[%capacity]xi64>, i64, i32) -> (index, i1)
+  template.return %slot, %read : index, i1
+}
+
+template.def<@cohort_cache.begin> priority(1) @cohort_cache_begin_native(%capacity: index, %directory: view<[%capacity]xi64>, %previous: i64) -> (i64) {
+  %generation = func.call @cohort_cache_begin(%capacity, %directory, %previous) : (index, view<[%capacity]xi64>, i64) -> (i64)
+  template.return %generation : i64
+}
+
+template.def<@cohort_cache.begin> target(@cohort_cache_metal) priority(20) @cohort_cache_begin_metal(%capacity: index, %directory: view<[%capacity]xi64>, %previous: i64) -> (i64) {
+  %generation = func.call @cohort_cache_begin_tag32(%capacity, %directory, %previous) : (index, view<[%capacity]xi64>, i64) -> (i64)
+  template.return %generation : i64
+}
+
+// Same result contract as @cohort_cache_reserve. Each round scans the set,
+// then makes at most one claim attempt. A failed claim means another
+// invocation claimed that entry; a claim in flight blocks only victim claims.
+func.def public inline @cohort_cache_reserve_tag32(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %row_word: i32) -> (index, i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %sets = index.div %capacity, %ways : index
+  %retries = index.mul %ways, %c4 : index
+  %rounds = index.add %retries, %c1 : index
+  %words = view.bitcast %tags : view<[%capacity]xi64> -> view<[%capacity]x2xi32>
+  %current = scalar.trunci %generation : i64 to i32
+  %claiming = scalar.constant -1 : i32
+  %key_mask = scalar.constant 2147483647 : i32
+  %pending_bit = scalar.constant -2147483648 : i32
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %hash_factor = scalar.constant -1640531535 : i32
+  %set_mask_value = index.sub %sets, %c1 : index
+  %set_mask = index.cast %set_mask_value : index to i32
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %key = scalar.addi %row_word, %one32 : i32
+  %hash = scalar.muli %row_word, %hash_factor : i32
+  %set_word = scalar.andi %hash, %set_mask : i32
+  %set_value = index.cast %set_word : i32 to index
+  %set = index.assume %set_value [range(%set_value, 0, %set_mask_value)] : index
+  %base = index.mul %set, %ways : index
+  %slot, %read, %done = scf.for %round = [%c0 to %rounds step %c1](%chosen = %capacity : index, %needs_read = %true : i1, %resolved = %false : i1) -> (index, i1, i1) {
+    %next_slot, %next_read, %next_done = scf.if %resolved -> (index, i1, i1) {
+      scf.yield %chosen, %needs_read, %resolved : index, i1, i1
+    } else {
+      %match, %match_generation, %victim, %victim_generation, %oldest, %in_flight = scf.for %way = [%c0 to %ways step %c1](%found = %capacity : index, %found_generation = %zero32 : i32, %replace = %capacity : index, %replace_generation = %zero32 : i32, %age = %current : i32, %busy = %false : i1) -> (index, i32, index, i32, i32, i1) {
+        %index = index.add %base, %way : index
+        %entry_generation = view.atomic.load %words[%index, 1] {ordering = relaxed, scope = device} : view<[%capacity]x2xi32> -> i32
+        %current_entry = scalar.cmpi eq, %entry_generation, %current : i32
+        scf.if %current_entry {
+          buffer.fence scope(device) ordering(acquire)
+        }
+        %entry_word = view.atomic.load %words[%index, 0] {ordering = relaxed, scope = device} : view<[%capacity]x2xi32> -> i32
+        %claim_entry = scalar.cmpi eq, %entry_generation, %claiming : i32
+        %settled = scalar.xori %claim_entry, %true : i1
+        %entry_key = scalar.andi %entry_word, %key_mask : i32
+        %pending = scalar.andi %entry_word, %pending_bit : i32
+        %ready = scalar.cmpi eq, %pending, %zero32 : i32
+        %live = scalar.ori %ready, %current_entry : i1
+        %valid = scalar.andi %live, %settled : i1
+        %equal = scalar.cmpi eq, %entry_key, %key : i32
+        %hit = scalar.andi %equal, %valid : i1
+        %new_match = scf.select %hit, %index, %found : index
+        %new_match_generation = scf.select %hit, %entry_generation, %found_generation : i32
+        %older = scalar.cmpi ult, %entry_generation, %age : i32
+        %new_victim = scf.select %older, %index, %replace : index
+        %new_victim_generation = scf.select %older, %entry_generation, %replace_generation : i32
+        %new_age = scf.select %older, %entry_generation, %age : i32
+        %new_busy = scalar.ori %busy, %claim_entry : i1
+        scf.yield %new_match, %new_match_generation, %new_victim, %new_victim_generation, %new_age, %new_busy : index, i32, index, i32, i32, i1
+      }
+      %hit = index.cmp ult, %match, %capacity : index
+      %miss = scalar.xori %hit, %true : i1
+      %quiet = scalar.xori %in_flight, %true : i1
+      %replaceable = index.cmp ult, %victim, %capacity : index
+      %may_fill = scalar.andi %miss, %quiet : i1
+      %fill = scalar.andi %may_fill, %replaceable : i1
+      %attempt = scalar.ori %hit, %fill : i1
+      %result_slot, %result_read, %result_done = scf.if %attempt -> (index, i1, i1) {
+        %selected = scf.select %hit, %match, %victim : index
+        %expected = scf.select %hit, %match_generation, %victim_generation : i32
+        %selected_index = index.assume %selected [range(%selected, 0, %capacity), lt(%selected, %capacity)] : index
+        %already_claimed = scalar.cmpi eq, %expected, %current : i32
+        %accepted = scf.if %already_claimed -> (i1) {
+          scf.yield %true : i1
+        } else {
+          %observed = view.atomic.cmpxchg %expected, %claiming, %words[%selected_index, 1] {failure_ordering = relaxed, scope = device, success_ordering = acq_rel} : i32, view<[%capacity]x2xi32> -> i32
+          %won = scalar.cmpi eq, %observed, %expected : i32
+          scf.if %won {
+            scf.if %miss {
+              %filling = scalar.ori %key, %pending_bit : i32
+              view.atomic.store %filling, %words[%selected_index, 0] {ordering = relaxed, scope = device} : i32, view<[%capacity]x2xi32>
+            }
+            view.atomic.store %current, %words[%selected_index, 1] {ordering = release, scope = device} : i32, view<[%capacity]x2xi32>
+          }
+          scf.yield %won : i1
+        }
+        %accepted_slot = scf.select %accepted, %selected_index, %chosen : index
+        %accepted_read = scf.select %accepted, %miss, %needs_read : i1
+        scf.yield %accepted_slot, %accepted_read, %accepted : index, i1, i1
+      } else {
+        // A miss with no victim spills now; one beside a claim in flight retries.
+        scf.yield %capacity, %true, %quiet : index, i1, i1
+      }
+      scf.yield %result_slot, %result_read, %result_done : index, i1, i1
+    }
+    scf.yield %next_slot, %next_read, %next_done : index, i1, i1
+  }
+  func.return %slot, %read : index, i1
+}
+
+// @cohort_cache_begin with the claim mark excluded from the generation range.
+func.def public inline @cohort_cache_begin_tag32(%capacity: index, %directory: view<[%capacity]xi64>, %previous: i64) -> (i64) {
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
+  %limit = scalar.constant 4294967294 : i64
+  %rollover = scalar.cmpi uge, %previous, %limit : i64
+  %lane = kernel.workitem.id<x> : index
+  %threads = kernel.workgroup.size<x> : index
+  %one64 = scalar.constant 1 : i64
+  scf.if %rollover {
+    %zero64 = scalar.constant 0 : i64
+    scf.for %slot = [%lane to %capacity step %threads] {
+      view.store %zero64, %directory[%slot] : i64, view<[%capacity]xi64>
+    }
+  }
+  %next = scalar.addi %previous, %one64 : i64
+  %generation = scf.select %rollover, %one64, %next : i64
+  func.return %generation : i64
+}

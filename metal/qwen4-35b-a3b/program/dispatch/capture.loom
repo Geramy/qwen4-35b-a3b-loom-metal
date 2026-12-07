@@ -1,0 +1,85 @@
+// Flash-Next capture command composition.
+// The prepared stage supplies capacities and parameter bindings; these
+// commands own intermediate buffers and ordered device launches.
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
+
+func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
+
+kernel.decl @flash_next_capture_rows(%neural_enabled: i1, %span_capacity: index, %row_bytes: offset) launch(%source_capacity: index, %width: index, %row_bytes_value: offset, %epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset)
+
+// Capture planes share a single bounded allocation. Prefixes are bytes per
+// capture slot (compact span_capacity * width when < token_count): 36 GDN
+// projections, PLE normalized inputs, twelve raw index keys, then token IDs.
+// Width zero erases this command and its dispatches.
+command.def public @flash_next_capture_inputs(%neural_enabled: i1, %prefix_bytes: offset, %row_bytes: offset) launch(%epoch: buffer, %input: buffer, %capture: buffer) {
+  %width = config.get @flash_next.verification_width : index
+  %c0 = index.constant 0 : index
+  %enabled = index.cmp ugt, %width, %c0 : index
+  scf.if %enabled {
+    %tokens = config.get @flash_next.token_count : index
+    %spans = config.get @flash_next.span_capacity : index
+    %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+    %origin = index.scale %cap_slots, %prefix_bytes : index, offset -> offset
+    kernel.launch @flash_next_capture_rows[%neural_enabled, %spans, %row_bytes](%tokens, %width, %row_bytes, %epoch, %input, %capture, %origin) : [i1, index, offset](index, index, offset, buffer, buffer, buffer, offset)
+  }
+  command.return
+}
+
+kernel.decl @flash_next_capture_gdn3(%neural_enabled: i1, %span_capacity: index) launch(%source_capacity: index, %width: index, %epoch: buffer, %qkv: buffer, %alpha: buffer, %beta: buffer, %capture: buffer, %qkv_origin: offset, %alpha_origin: offset, %beta_origin: offset)
+
+kernel.decl @flash_next_capture_gdn_ab(%neural_enabled: i1, %span_capacity: index) launch(%source_capacity: index, %width: index, %epoch: buffer, %alpha: buffer, %beta: buffer, %capture: buffer, %alpha_origin: offset, %beta_origin: offset)
+
+command.def public @flash_next_capture_gdn3_inputs(%neural_enabled: i1, %qkv_prefix: offset, %alpha_prefix: offset, %beta_prefix: offset) launch(%epoch: buffer, %qkv: buffer, %alpha: buffer, %beta: buffer, %capture: buffer) {
+  %width = config.get @flash_next.verification_width : index
+  %c0 = index.constant 0 : index
+  %enabled = index.cmp ugt, %width, %c0 : index
+  scf.if %enabled {
+    %tokens = config.get @flash_next.token_count : index
+    %spans = config.get @flash_next.span_capacity : index
+    %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+    %q_rel = index.scale %cap_slots, %qkv_prefix : index, offset -> offset
+    %a_rel = index.scale %cap_slots, %alpha_prefix : index, offset -> offset
+    %b_rel = index.scale %cap_slots, %beta_prefix : index, offset -> offset
+    %in_res = config.get @flash_next.l0_capture_in_residual : index
+    %use_res_off = index.cmp ne, %in_res, %c0 : index
+    %z_off = index.constant 0 : offset
+    %base_off = scf.if %use_res_off -> (offset) {
+      %pkt = config.get @qwen38.packet_capacity : index
+      %l0_o = func.call pure @flash_next_l0_capture_origin(%pkt) : (index) -> (offset)
+      scf.yield %l0_o : offset
+    } else {
+      scf.yield %z_off : offset
+    }
+    %q_ori = index.add %base_off, %q_rel : offset
+    %a_ori = index.add %base_off, %a_rel : offset
+    %b_ori = index.add %base_off, %b_rel : offset
+    kernel.launch @flash_next_capture_gdn3[%neural_enabled, %spans](%tokens, %width, %epoch, %qkv, %alpha, %beta, %capture, %q_ori, %a_ori, %b_ori) : [i1, index](index, index, buffer, buffer, buffer, buffer, buffer, offset, offset, offset)
+  }
+  command.return
+}
+
+command.def public @flash_next_capture_gdn_ab_inputs(%neural_enabled: i1, %alpha_prefix: offset, %beta_prefix: offset) launch(%epoch: buffer, %alpha: buffer, %beta: buffer, %capture: buffer) {
+  %width = config.get @flash_next.verification_width : index
+  %c0 = index.constant 0 : index
+  %enabled = index.cmp ugt, %width, %c0 : index
+  scf.if %enabled {
+    %tokens = config.get @flash_next.token_count : index
+    %spans = config.get @flash_next.span_capacity : index
+    %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+    %a_ori = index.scale %cap_slots, %alpha_prefix : index, offset -> offset
+    %b_ori = index.scale %cap_slots, %beta_prefix : index, offset -> offset
+    kernel.launch @flash_next_capture_gdn_ab[%neural_enabled, %spans](%tokens, %width, %epoch, %alpha, %beta, %capture, %a_ori, %b_ori) : [i1, index](index, index, buffer, buffer, buffer, buffer, offset, offset)
+  }
+  command.return
+}

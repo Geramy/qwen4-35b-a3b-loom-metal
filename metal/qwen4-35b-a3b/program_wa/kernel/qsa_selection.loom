@@ -1,0 +1,1603 @@
+// Sparse block scoring and stable top-block selection. Bounded histogram
+// refinement finds the threshold, then logical-order compaction retains
+// earliest ties and causal membership.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.context_capacity : %value: index where [range(%value, 64, 1048576), multiple_of(%value, 64)]
+
+config.decl @flash_next.pool_capacity : %value: index where [range(%value, 64, 2147483584), multiple_of(%value, 64)]
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+func.decl @flash_next_token_binding(%mapping: buffer, %token: index) -> (index, index, index, index)
+
+func.decl @flash_next_physical_token(%rows: buffer, %row: index, %position: index) -> (index)
+
+func.decl @flash_next_cache_origin(%rows: buffer, %row: index, %plane_origin: offset) -> (offset)
+
+config.decl @qsa.query_tile : %value: index where [range(%value, 1, 32768)]
+
+metal.target<apple9> @qsa_selection_wave32 {subgroup_size = 32}
+
+// Each packed query needs 6144 bf16 outputs after selection. Its scores use
+// one f32 per four context positions, or context_capacity bytes per query.
+// Tile as many rows as the output can hold, with room for up to 512 rows even
+// at long contexts. The configured row limit can further subdivide the tile.
+func.def public pure inline @qsa_score_layout(%tokens: index, %context: index) -> (index, offset, offset) where [range(%tokens, 1, 32768), range(%context, 64, 1048576), multiple_of(%context, 64)] {
+  %limit = config.get @qsa.query_tile : index
+  %output_row_bytes = index.constant 16384 : index
+  %output_length = index.mul %tokens, %output_row_bytes : index
+  %reusable_rows = index.div %output_length, %context : index
+  %minimum_tile = index.constant 512 : index
+  %available = index.max %reusable_rows, %minimum_tile : index
+  %bounded = index.min %available, %limit : index
+  %rows = index.min %tokens, %bounded : index
+  %output_bytes = index.cast %output_length : index to offset
+  %score_length = index.mul %rows, %context : index
+  %workspace_length = index.max %output_length, %score_length : index
+  %workspace_bytes = index.cast %workspace_length : index to offset
+  func.return %rows, %output_bytes, %workspace_bytes : index, offset, offset
+}
+
+// The intersection of the packed prefix with a score tile, in query rows.
+func.def public pure inline @qsa_tile_rows(%end: index, %begin: index, %capacity: index) -> (index) {
+  %live_begin = index.min %begin, %end : index
+  %remaining = index.sub %end, %live_begin : index
+  %clipped = index.min %remaining, %capacity : index
+  %rows = index.assume %clipped [range(%clipped, 0, %capacity)] : index
+  func.return %rows : index
+}
+
+// Each wave visits its share of completed blocks through the resident page map.
+kernel.def target(@qsa_selection_wave32) @qsa_score_blocks(%tile_rows: index) {
+  %capacity = config.get @flash_next.context_capacity : index
+  %c4 = index.constant 4 : index
+  %blocks = index.div %capacity, %c4 : index
+  %threads = index.constant 32 : index
+  %c1 = index.constant 1 : index
+  %row_limit = index.constant 16 : index
+  %row_workers = index.min %tile_rows, %row_limit : index
+  %owners = index.max %row_workers, %c1 : index
+  %units = target.execution.unit.count : index
+  %key_workers = func.call pure @flash_next_token_workers(%blocks, %owners, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%key_workers, %row_workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%query_begin_arg: index, %index_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
+  %live_rows = func.call pure @qsa_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+  %row_worker = kernel.workgroup.id<y> : index
+  %row_workers = kernel.workgroup.count<y> : index
+  %key_worker = kernel.workgroup.id<x> : index
+  %key_workers = kernel.workgroup.count<x> : index
+  scf.for %row = [%row_worker to %live_rows step %row_workers] {
+    %token_value = index.add %query_begin, %row : index
+    %token = index.assume %token_value [lt(%token_value, %tokens)] : index
+    %c0_index = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %budget = index.constant 512 : index
+    %position, %resident_row, %begin, %first = func.call @flash_next_token_binding(%mapping, %token) : (buffer, index) -> (index, index, index, index)
+    %visible = index.add %position, %c1 : index
+    %complete_value = index.div %visible, %c4 : index
+    %capacity_blocks = index.div %capacity, %c4 : index
+    %complete = index.assume %complete_value [range(%complete_value, 0, %capacity_blocks)] : index
+    %block_capacity = index.div %capacity, %c4 : index
+    %sparse = index.cmp ugt, %complete, %budget : index
+    %key_count = scf.select %sparse, %complete, %c0_index : index
+    scf.for %block = [%key_worker to %key_count step %key_workers] {
+      %lane = kernel.subgroup.lane.id : index
+      %channel = index.mul %lane, %c4 : index
+      %origin = index.constant 0 : offset
+      %query_view = buffer.view %queries[%origin] : buffer -> view<[%tokens]x4x128xbf16>
+      %logical = index.mul %block, %c4 : index
+      %physical_token = func.call @flash_next_physical_token(%rows, %resident_row, %logical) : (buffer, index, index) -> (index)
+      %physical_block = index.div %physical_token, %c4 : index
+      %cache_origin = func.call @flash_next_cache_origin(%rows, %resident_row, %index_origin) : (buffer, index, offset) -> (offset)
+      %pool = config.get @flash_next.pool_capacity : index
+      %physical_blocks = index.div %pool, %c4 : index
+      %block_view = buffer.view %arena[%cache_origin] : buffer -> view<[%physical_blocks]x128xbf16>
+      %score_view = buffer.view %scores[%origin] : buffer -> view<[%query_capacity]x[%block_capacity]xf32>
+      %key = vector.load %block_view[%physical_block, %channel] : view<[%physical_blocks]x128xbf16> -> vector<4xbf16>
+      %c0v = vector.splatf 0.0 : vector<2xf32>
+      %c0 = scalar.constant 0.0 : f32
+      %score = scf.for %head = [%c0_index to %c4 step %c1](%accumulator = %c0 : f32) -> (f32) {
+        %query = vector.load %query_view[%token, %head, %channel] : view<[%tokens]x4x128xbf16> -> vector<4xbf16>
+        %pairs = vector.dot2f %query, %key, %c0v : vector<4xbf16>, vector<4xbf16>, vector<2xf32>
+        %partial = vector.reduce<addf> %pairs, %c0 : vector<2xf32>, f32
+        %dot = kernel.subgroup.reduce<addf> %partial : f32
+        %positive = scalar.maxnumf %dot, %c0 : f32
+        %next = scalar.addf %accumulator, %positive : f32
+        scf.yield %next : f32
+      }
+      %leader = index.cmp eq, %lane, %c0_index : index
+      scf.if %leader {
+        view.store %score, %score_view[%row, %block] : f32, view<[%query_capacity]x[%block_capacity]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// A narrow cohort exposes few independent rows, so each row uses more waves.
+func.def pure inline @qsa_histogram_threads(%queries: index) -> (index) {
+  %narrow_capacity = index.constant 4 : index
+  %narrow = index.cmp ule, %queries, %narrow_capacity : index
+  %small = index.constant 256 : index
+  %large = index.constant 1024 : index
+  %threads = scf.select %narrow, %large, %small : index
+  func.return %threads : index
+}
+
+// Full packets issue wide loads together; only the causal tail is masked.
+func.def inline @qsa_histogram_packet(%source: buffer, %origin: offset, %capacity: index, %begin: index, %complete: index) -> (vector<16xi32>) {
+  %packet_width = index.constant 16 : index
+  %end = index.add %begin, %packet_width : index
+  %full = index.cmp ule, %end, %complete : index
+  %view = buffer.view %source[%origin] : buffer -> view<[%capacity]xi32>
+  %empty = vector.splati 0 : vector<16xi32>
+  %result = scf.if %full -> (vector<16xi32>) {
+    %values = vector.load %view[%begin] : view<[%capacity]xi32> -> vector<16xi32>
+    scf.yield %values : vector<16xi32>
+  } else {
+    %active = index.cmp ult, %begin, %complete : index
+    %tail = scf.if %active -> (vector<16xi32>) {
+      %lane_step = scalar.constant 1 : i32
+      %start = index.cast %begin : index to i32
+      %bound = index.cast %complete : index to i32
+      %positions = vector.iota %start step %lane_step : vector<16xi32>
+      %bounds = vector.splat %bound : vector<16xi32>
+      %mask = vector.cmpi ult, %positions, %bounds : vector<16xi32> -> vector<16xi1>
+      %values = vector.load.mask %view[%begin], %mask, %empty : view<[%capacity]xi32>, vector<16xi1>, vector<16xi32>
+      scf.yield %values : vector<16xi32>
+    } else {
+      scf.yield %empty : vector<16xi32>
+    }
+    scf.yield %tail : vector<16xi32>
+  }
+  func.return %result : vector<16xi32>
+}
+
+// 256-bin descending rank scan on LDS histogram.
+func.def inline @qsa_rank256(%hist: view<256xi32>, %state: view<4xi32>, %threads: index, %wanted: i32) -> (i32, i32, i32) {
+  %c0_i = index.constant 0 : index
+  %c255_i = index.constant 255 : index
+  %c256_i = index.constant 256 : index
+  %c0 = scalar.constant 0 : i32
+  %tid = kernel.workitem.id<x> : index
+  %owner = index.cmp ult, %tid, %c256_i : index
+  %bin, %cnt = scf.if %owner -> (index, i32) {
+    %b_val = index.sub %c255_i, %tid : index
+    %b = index.assume %b_val [range(%b_val, 0, 255)] : index
+    %v = view.load %hist[%b] : view<256xi32> -> i32
+    scf.yield %b, %v : index, i32
+  } else {
+    scf.yield %c0_i, %c0 : index, i32
+  }
+  %before = kernel.workgroup.scan<addi> %cnt {direction = forward, mode = exclusive} : i32
+  %end = scalar.addi %before, %cnt : i32
+  %lt_w = scalar.cmpi ult, %before, %wanted : i32
+  %ge_w = scalar.cmpi uge, %end, %wanted : i32
+  %win = scalar.andi %lt_w, %ge_w : i1
+  %win_o = scalar.andi %win, %owner : i1
+  scf.if %win_o {
+    %d = index.cast %bin : index to i32
+    %rem = scalar.subi %wanted, %before : i32
+    view.store %d, %state[0] : i32, view<4xi32>
+    view.store %rem, %state[1] : i32, view<4xi32>
+    view.store %cnt, %state[2] : i32, view<4xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %digit = view.load %state[0] : view<4xi32> -> i32
+  %remaining = view.load %state[1] : view<4xi32> -> i32
+  %count = view.load %state[2] : view<4xi32> -> i32
+  func.return %digit, %remaining, %count : i32, i32, i32
+}
+
+// 256-bin radix pass over LDS candidate keys[0..n).
+func.def inline @qsa_lds_radix_pass(%keys: view<2048xi32>, %n: index, %hist: view<256xi32>, %state: view<4xi32>, %threads: index, %prefix: i32, %mask: i32, %shift: i32, %wanted: i32) -> (i32, i32, i32) {
+  %c256 = index.constant 256 : index
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c255 = scalar.constant 255 : i32
+  %tid = kernel.workitem.id<x> : index
+  scf.for %b = [%tid to %c256 step %threads] {
+    view.store %c0, %hist[%b] : i32, view<256xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.for %i = [%tid to %n step %threads] {
+    %i_ok = index.assume %i [range(%i, 0, 2047)] : index
+    %k = view.load %keys[%i_ok] : view<2048xi32> -> i32
+    %lead = scalar.andi %k, %mask : i32
+    %ok = scalar.cmpi eq, %lead, %prefix : i32
+    scf.if %ok {
+      %sh = scalar.shrui %k, %shift : i32
+      %d = scalar.andi %sh, %c255 : i32
+      %bv = index.cast %d : i32 to index
+      %b = index.assume %bv [range(%bv, 0, 255)] : index
+      view.atomic.reduce<addi> %c1, %hist[%b] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %digit, %rem, %cnt = func.call @qsa_rank256(%hist, %state, %threads, %wanted) : (view<256xi32>, view<4xi32>, index, i32) -> (i32, i32, i32)
+  func.return %digit, %rem, %cnt : i32, i32, i32
+}
+
+// Exact threshold on LDS candidate keys[0..n) with automatic top-byte XOR skip.
+func.def inline @qsa_lds_exact_threshold(%keys: view<2048xi32>, %n: index, %hist: view<256xi32>, %state: view<4xi32>, %threads: index, %wanted: i32) -> (i32, i32) {
+  %c0 = scalar.constant 0 : i32
+  %c8 = scalar.constant 8 : i32
+  %c16 = scalar.constant 16 : i32
+  %c24 = scalar.constant 24 : i32
+  %m0 = scalar.constant 0 : i32
+  %m24 = scalar.constant -16777216 : i32
+  %m16 = scalar.constant -65536 : i32
+  %m8 = scalar.constant -256 : i32
+  %u32_max = scalar.constant -1 : i32
+  %tid = kernel.workitem.id<x> : index
+  %lmin, %lmax = scf.for %i = [%tid to %n step %threads](%mn = %u32_max : i32, %mx = %c0 : i32) -> (i32, i32) {
+    %i_ok = index.assume %i [range(%i, 0, 2047)] : index
+    %k = view.load %keys[%i_ok] : view<2048xi32> -> i32
+    %nmn = scalar.minui %mn, %k : i32
+    %nmx = scalar.maxui %mx, %k : i32
+    scf.yield %nmn, %nmx : i32, i32
+  }
+  %gmin = kernel.workgroup.reduce<minui> %lmin : i32
+  %gmax = kernel.workgroup.reduce<maxui> %lmax : i32
+  %diff = scalar.xori %gmin, %gmax : i32
+  %n_i32 = index.cast %n : index to i32
+
+  %d3_diff = scalar.shrui %diff, %c24 : i32
+  %need_b3 = scalar.cmpi ne, %d3_diff, %c0 : i32
+  %p3, %r3, %c3 = scf.if %need_b3 -> (i32, i32, i32) {
+    %d, %r, %c = func.call @qsa_lds_radix_pass(%keys, %n, %hist, %state, %threads, %c0, %m0, %c24, %wanted) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+    %p = scalar.shli %d, %c24 : i32
+    scf.yield %p, %r, %c : i32, i32, i32
+  } else {
+    %p = scalar.andi %gmin, %m24 : i32
+    scf.yield %p, %wanted, %n_i32 : i32, i32, i32
+  }
+
+  %d2_diff = scalar.shrui %diff, %c16 : i32
+  %b2_varies = scalar.cmpi ne, %d2_diff, %c0 : i32
+  %part2 = scalar.cmpi ne, %r3, %c3 : i32
+  %run2 = scalar.andi %part2, %b2_varies : i1
+  %p2, %r2, %c2 = scf.if %run2 -> (i32, i32, i32) {
+    %d, %r, %c = func.call @qsa_lds_radix_pass(%keys, %n, %hist, %state, %threads, %p3, %m24, %c16, %r3) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+    %sh = scalar.shli %d, %c16 : i32
+    %np = scalar.ori %p3, %sh : i32
+    scf.yield %np, %r, %c : i32, i32, i32
+  } else {
+    %same_top16 = scalar.andi %gmin, %m16 : i32
+    %np = scf.select %b2_varies, %p3, %same_top16 : i32
+    scf.yield %np, %r3, %c3 : i32, i32, i32
+  }
+
+  %need1 = scalar.cmpi ne, %r2, %c2 : i32
+  %p1, %r1, %c1 = scf.if %need1 -> (i32, i32, i32) {
+    %d, %r, %c = func.call @qsa_lds_radix_pass(%keys, %n, %hist, %state, %threads, %p2, %m16, %c8, %r2) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+    %sh = scalar.shli %d, %c8 : i32
+    %np = scalar.ori %p2, %sh : i32
+    scf.yield %np, %r, %c : i32, i32, i32
+  } else {
+    scf.yield %p2, %r2, %c2 : i32, i32, i32
+  }
+
+  %need0 = scalar.cmpi ne, %r1, %c1 : i32
+  %p0, %r0 = scf.if %need0 -> (i32, i32) {
+    %d, %r, %c = func.call @qsa_lds_radix_pass(%keys, %n, %hist, %state, %threads, %p1, %m8, %c0, %r1) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+    %np = scalar.ori %p1, %d : i32
+    scf.yield %np, %r : i32, i32
+  } else {
+    scf.yield %p1, %r1 : i32, i32
+  }
+  func.return %p0, %r0 : i32, i32
+}
+
+// Exact global 256-bin radix pass used only on rare filter underflow/overflow fallback.
+func.def inline @qsa_global_radix_pass(%source: buffer, %origin: offset, %capacity: index, %complete: index, %hist: view<256xi32>, %state: view<4xi32>, %threads: index, %prefix: i32, %mask: i32, %shift: i32, %wanted: i32) -> (i32, i32, i32) {
+  %c0_i = index.constant 0 : index
+  %c1_i = index.constant 1 : index
+  %c16_i = index.constant 16 : index
+  %c256_i = index.constant 256 : index
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c255 = scalar.constant 255 : i32
+  %tid = kernel.workitem.id<x> : index
+  scf.for %b = [%tid to %c256_i step %threads] {
+    view.store %c0, %hist[%b] : i32, view<256xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %start = index.mul %tid, %c16_i : index
+  %step = index.mul %threads, %c16_i : index
+  scf.for %begin = [%start to %complete step %step] {
+    %vals = func.call @qsa_histogram_packet(%source, %origin, %capacity, %begin, %complete) : (buffer, offset, index, index, index) -> (vector<16xi32>)
+    scf.for %item = [%c0_i to %c16_i step %c1_i] unroll {
+      %pos = index.add %begin, %item : index
+      %valid = index.cmp ult, %pos, %complete : index
+      %k = vector.extract %vals[%item] : vector<16xi32> -> i32
+      %lead = scalar.andi %k, %mask : i32
+      %eq = scalar.cmpi eq, %lead, %prefix : i32
+      %ok = scalar.andi %valid, %eq : i1
+      scf.if %ok {
+        %sh = scalar.shrui %k, %shift : i32
+        %d = scalar.andi %sh, %c255 : i32
+        %bv = index.cast %d : i32 to index
+        %b = index.assume %bv [range(%bv, 0, 255)] : index
+        view.atomic.reduce<addi> %c1, %hist[%b] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+      }
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %digit, %rem, %cnt = func.call @qsa_rank256(%hist, %state, %threads, %wanted) : (view<256xi32>, view<4xi32>, index, i32) -> (i32, i32, i32)
+  func.return %digit, %rem, %cnt : i32, i32, i32
+}
+
+// Only the thread crossing the tie boundary needs to select a partial mask.
+func.def pure inline @qsa_first_set_bits(%mask: i32, %count: i32) -> (i32) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %population = scalar.ctpopi %mask : i32
+  %all_fit = scalar.cmpi uge, %count, %population : i32
+  %result = scf.if %all_fit -> (i32) {
+    scf.yield %mask : i32
+  } else {
+    %unused_mask, %unused_count, %result = scf.while(%pending = %mask : i32, %remaining = %count : i32, %chosen = %c0 : i32) -> (i32, i32, i32) {
+      %more = scalar.cmpi ugt, %remaining, %c0 : i32
+      scf.condition %more, %pending, %remaining, %chosen : i1, i32, i32, i32
+    } do(%pending: i32, %remaining: i32, %chosen: i32) {
+      %bit = scalar.cttzi %pending : i32
+      %flag = scalar.shli %c1, %bit : i32
+      %next_chosen = scalar.ori %chosen, %flag : i32
+      %previous = scalar.subi %pending, %c1 : i32
+      %next_pending = scalar.andi %pending, %previous : i32
+      %next_remaining = scalar.subi %remaining, %c1 : i32
+      scf.yield %next_pending, %next_remaining, %next_chosen : i32, i32, i32
+    }
+    scf.yield %result : i32
+  }
+  func.return %result : i32
+}
+
+// 1-Pass Sample-Filter-Compact 0-ULP bit-exact top-512 block selection.
+// Estimates a lower-bound threshold from 512 strided samples across [0, complete),
+// filters surviving (score, block_id) pairs into a 2048-entry LDS buffer in a
+// single coalesced DRAM pass in ascending logical order, and resolves the exact
+// threshold + tie-broken compaction inside LDS (with exact global radix fallback).
+func.def inline @qsa_select_blocks_impl(%max_complete: index, %tile_rows_in: index, %query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %selected: buffer) {
+
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %base_qcap_s, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %c4_sl = index.constant 4 : index
+  %cap_blks_sl = index.div %capacity, %c4_sl : index
+  %stride_blks_sl = index.min %cap_blks_sl, %max_complete : index
+  %row_b_sl = index.mul %stride_blks_sl, %c4_sl : index
+  %ws_i_sl = index.cast %workspace_bytes : offset to index
+  %qcap_raw_sl = index.div %ws_i_sl, %row_b_sl : index
+  %qcap_tok_sl = index.min %tokens, %qcap_raw_sl : index
+  %query_capacity = index.min %qcap_tok_sl, %tile_rows_in : index
+  %threads = func.call pure @qsa_histogram_threads(%query_capacity) : (index) -> (index)
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
+  %rows = func.call pure @qsa_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+
+  %c0_off = index.constant 0 : offset
+  %ids_off = index.constant 8192 : offset
+  %hist_off = index.constant 16384 : offset
+  %state_off = index.constant 17408 : offset
+  %lds_bytes = index.constant 17424 : offset
+  %lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %cand_keys = buffer.view %lds[%c0_off] : buffer -> view<2048xi32>
+  %cand_ids = buffer.view %lds[%ids_off] : buffer -> view<2048xi32>
+  %hist = buffer.view %lds[%hist_off] : buffer -> view<256xi32>
+  %state = buffer.view %lds[%state_off] : buffer -> view<4xi32>
+
+  scf.for %row = [%worker to %rows step %workers] {
+    %next_row = index.cmp ne, %row, %worker : index
+    scf.if %next_row {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+    %token_value = index.add %query_begin, %row : index
+    %token = index.assume %token_value [lt(%token_value, %tokens)] : index
+    %c0_i = index.constant 0 : index
+    %c1_i = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %c16_i = index.constant 16 : index
+    %c32_i = index.constant 32 : index
+    %c512_i = index.constant 512 : index
+    %c2048_i = index.constant 2048 : index
+    %elem_bytes = index.constant 4 : offset
+    %c0 = scalar.constant 0 : i32
+    %c1 = scalar.constant 1 : i32
+    %c512 = scalar.constant 512 : i32
+    %c2048 = scalar.constant 2048 : i32
+    %tid = kernel.workitem.id<x> : index
+    %position, %resident_row, %begin, %first = func.call @flash_next_token_binding(%mapping, %token) : (buffer, index) -> (index, index, index, index)
+    %visible = index.add %position, %c1_i : index
+    %blocks = index.div %capacity, %c4 : index
+    %complete_val = index.div %visible, %c4 : index
+    %complete = index.assume %complete_val [range(%complete_val, 0, %blocks)] : index
+    %output = buffer.view %selected[%c0_off] : buffer -> view<[%tokens]x512xi32>
+    %sparse = index.cmp ugt, %complete, %c512_i : index
+    %in_band = index.cmp ule, %complete, %max_complete : index
+    %run_sparse = scalar.andi %sparse, %in_band : i1
+    scf.if %run_sparse {
+      %row_elems = index.mul %row, %stride_blks_sl : index
+      %score_origin = index.scale %row_elems, %elem_bytes : index, offset -> offset
+      %score_view = buffer.view %scores[%score_origin] : buffer -> view<[%stride_blks_sl]xi32>
+
+      %needs_filter = index.cmp ugt, %complete, %c2048_i : index
+      %sample_lo = scf.if %needs_filter -> (i32) {
+        scf.for %s = [%tid to %c512_i step %threads] {
+          %s_ok = index.assume %s [range(%s, 0, 511)] : index
+          %num = index.mul %s_ok, %complete : index
+          %idx_v = index.div %num, %c512_i : index
+          %idx = index.assume %idx_v [ge(%idx_v, 0), lt(%idx_v, %blocks)] : index
+          %sv = view.load %score_view[%idx] : view<[%stride_blks_sl]xi32> -> i32
+          view.store %sv, %cand_keys[%s_ok] : i32, view<2048xi32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %c655360 = scalar.constant 655360 : i32
+        %comp32 = index.cast %complete : index to i32
+        %ks_raw = scalar.divui %c655360, %comp32 : i32
+        %c8_32 = scalar.constant 8 : i32
+        %c511 = scalar.constant 511 : i32
+        %ks_lo = scalar.maxui %ks_raw, %c8_32 : i32
+        %ks = scalar.minui %ks_lo, %c511 : i32
+        %c16_32 = scalar.constant 16 : i32
+        %c24_32 = scalar.constant 24 : i32
+        %m24 = scalar.constant -16777216 : i32
+        %d3, %r3, %cnt3 = func.call @qsa_lds_radix_pass(%cand_keys, %c512_i, %hist, %state, %threads, %c0, %c0, %c24_32, %ks) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+        %p3 = scalar.shli %d3, %c24_32 : i32
+        %d2, %r2, %cnt2 = func.call @qsa_lds_radix_pass(%cand_keys, %c512_i, %hist, %state, %threads, %p3, %m24, %c16_32, %r3) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+        %sh2 = scalar.shli %d2, %c16_32 : i32
+        %p16 = scalar.ori %p3, %sh2 : i32
+        scf.yield %p16 : i32
+      } else {
+        scf.yield %c0 : i32
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      %chunk_size = index.mul %threads, %c32_i : index
+      %t_off = index.mul %tid, %c32_i : index
+      %seen_tot, %overflowed = scf.for %chunk = [%c0_i to %complete step %chunk_size](%seen = %c0 : i32, %ovf = %c0 : i32) -> (i32, i32) {
+        %is_ovf = scalar.cmpi ne, %ovf, %c0 : i32
+        %n_seen, %n_ovf = scf.if %is_ovf -> (i32, i32) {
+          scf.yield %seen, %ovf : i32, i32
+        } else {
+          %base0 = index.add %chunk, %t_off : index
+          %base1 = index.add %base0, %c16_i : index
+          %lo = func.call @qsa_histogram_packet(%scores, %score_origin, %blocks, %base0, %complete) : (buffer, offset, index, index, index) -> (vector<16xi32>)
+          %hi = func.call @qsa_histogram_packet(%scores, %score_origin, %blocks, %base1, %complete) : (buffer, offset, index, index, index) -> (vector<16xi32>)
+          %mask = scf.for %item = [%c0_i to %c32_i step %c1_i](%m = %c0 : i32) -> (i32) unroll {
+            %is_lo = index.cmp ult, %item, %c16_i : index
+            %k = scf.if %is_lo -> (i32) {
+              %kv = vector.extract %lo[%item] : vector<16xi32> -> i32
+              scf.yield %kv : i32
+            } else {
+              %j = index.sub %item, %c16_i : index
+              %kv = vector.extract %hi[%j] : vector<16xi32> -> i32
+              scf.yield %kv : i32
+            }
+            %pos = index.add %base0, %item : index
+            %valid = index.cmp ult, %pos, %complete : index
+            %ge = scalar.cmpi uge, %k, %sample_lo : i32
+            %keep = scalar.andi %valid, %ge : i1
+            %sh = index.cast %item : index to i32
+            %bit = scalar.shli %c1, %sh : i32
+            %add = scf.select %keep, %bit, %c0 : i32
+            %nm = scalar.ori %m, %add : i32
+            scf.yield %nm : i32
+          }
+          %cnt = scalar.ctpopi %mask : i32
+          %pref = kernel.workgroup.scan<addi> %cnt {direction = forward, mode = exclusive} : i32
+          %ctot = kernel.workgroup.reduce<addi> %cnt : i32
+          %next_tot = scalar.addi %seen, %ctot : i32
+          %fits = scalar.cmpi ule, %next_tot, %c2048 : i32
+          scf.if %fits {
+            %slot0 = scalar.addi %seen, %pref : i32
+            %um, %us = scf.while(%pend = %mask : i32, %sl = %slot0 : i32) -> (i32, i32) {
+              %more = scalar.cmpi ne, %pend, %c0 : i32
+              scf.condition %more, %pend, %sl : i1, i32, i32
+            } do(%pend: i32, %sl: i32) {
+              %bw = scalar.cttzi %pend : i32
+              %bi_v = index.cast %bw : i32 to index
+              %bi = index.assume %bi_v [range(%bi_v, 0, 31)] : index
+              %is_lo = index.cmp ult, %bi, %c16_i : index
+              %k = scf.if %is_lo -> (i32) {
+                %bi0 = index.assume %bi [range(%bi, 0, 15)] : index
+                %kv = vector.extract %lo[%bi0] : vector<16xi32> -> i32
+                scf.yield %kv : i32
+              } else {
+                %bi1_v = index.sub %bi, %c16_i : index
+                %bi1 = index.assume %bi1_v [range(%bi1_v, 0, 15)] : index
+                %kv = vector.extract %hi[%bi1] : vector<16xi32> -> i32
+                scf.yield %kv : i32
+              }
+              %pos = index.add %base0, %bi : index
+              %id = index.cast %pos : index to i32
+              %sl_v = index.cast %sl : i32 to index
+              %sl_ok = index.assume %sl_v [range(%sl_v, 0, 2047)] : index
+              view.store %k, %cand_keys[%sl_ok] : i32, view<2048xi32>
+              view.store %id, %cand_ids[%sl_ok] : i32, view<2048xi32>
+              %prev = scalar.subi %pend, %c1 : i32
+              %np = scalar.andi %pend, %prev : i32
+              %nsl = scalar.addi %sl, %c1 : i32
+              scf.yield %np, %nsl : i32, i32
+            }
+          }
+          %novf = scf.select %fits, %c0, %c1 : i32
+          scf.yield %next_tot, %novf : i32, i32
+        }
+        scf.yield %n_seen, %n_ovf : i32, i32
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      %ok_ovf = scalar.cmpi eq, %overflowed, %c0 : i32
+      %ok_lo = scalar.cmpi uge, %seen_tot, %c512 : i32
+      %ok_hi = scalar.cmpi ule, %seen_tot, %c2048 : i32
+      %ok_rng = scalar.andi %ok_lo, %ok_hi : i1
+      %fast_ok = scalar.andi %ok_ovf, %ok_rng : i1
+      scf.if %fast_ok {
+        %n_val = index.cast %seen_tot : i32 to index
+        %n_cands = index.assume %n_val [range(%n_val, 512, 2048)] : index
+        %thresh, %ties_need = func.call @qsa_lds_exact_threshold(%cand_keys, %n_cands, %hist, %state, %threads, %c512) : (view<2048xi32>, index, view<256xi32>, view<4xi32>, index, i32) -> (i32, i32)
+        %c8_i = index.constant 8 : index
+        %lchunk = index.mul %threads, %c8_i : index
+        %lt_off = index.mul %tid, %c8_i : index
+        %ut, %us = scf.for %lc = [%c0_i to %n_cands step %lchunk](%sties = %c0 : i32, %ssel = %c0 : i32) -> (i32, i32) {
+          %lb = index.add %lc, %lt_off : index
+          %gt_m, %eq_m = scf.for %j = [%c0_i to %c8_i step %c1_i](%gm = %c0 : i32, %em = %c0 : i32) -> (i32, i32) unroll {
+            %idx = index.add %lb, %j : index
+            %valid = index.cmp ult, %idx, %n_cands : index
+            %gt_b, %eq_b = scf.if %valid -> (i32, i32) {
+              %idx_ok = index.assume %idx [range(%idx, 0, 2047)] : index
+              %k = view.load %cand_keys[%idx_ok] : view<2048xi32> -> i32
+              %is_gt = scalar.cmpi ugt, %k, %thresh : i32
+              %is_eq = scalar.cmpi eq, %k, %thresh : i32
+              %sh = index.cast %j : index to i32
+              %bit = scalar.shli %c1, %sh : i32
+              %gb = scf.select %is_gt, %bit, %c0 : i32
+              %eb = scf.select %is_eq, %bit, %c0 : i32
+              scf.yield %gb, %eb : i32, i32
+            } else {
+              scf.yield %c0, %c0 : i32, i32
+            }
+            %ng = scalar.ori %gm, %gt_b : i32
+            %ne = scalar.ori %em, %eq_b : i32
+            scf.yield %ng, %ne : i32, i32
+          }
+          %eq_cnt = scalar.ctpopi %eq_m : i32
+          %eq_pref = kernel.workgroup.scan<addi> %eq_cnt {direction = forward, mode = exclusive} : i32
+          %eq_bef = scalar.addi %sties, %eq_pref : i32
+          %rem = scalar.subi %ties_need, %eq_bef : i32
+          %nonneg = scalar.maxsi %rem, %c0 : i32
+          %allow = scalar.minui %nonneg, %eq_cnt : i32
+          %ch_ties = func.call pure @qsa_first_set_bits(%eq_m, %allow) : (i32, i32) -> (i32)
+          %chosen = scalar.ori %gt_m, %ch_ties : i32
+          %ch_cnt = scalar.ctpopi %chosen : i32
+          %ch_pref = kernel.workgroup.scan<addi> %ch_cnt {direction = forward, mode = exclusive} : i32
+          %sl0 = scalar.addi %ssel, %ch_pref : i32
+          %um, %usl = scf.while(%pend = %chosen : i32, %sl = %sl0 : i32) -> (i32, i32) {
+            %more = scalar.cmpi ne, %pend, %c0 : i32
+            scf.condition %more, %pend, %sl : i1, i32, i32
+          } do(%pend: i32, %sl: i32) {
+            %bw = scalar.cttzi %pend : i32
+            %bi_v = index.cast %bw : i32 to index
+            %bi = index.assume %bi_v [range(%bi_v, 0, 7)] : index
+            %idx_v = index.add %lb, %bi : index
+            %idx_ok = index.assume %idx_v [range(%idx_v, 0, 2047)] : index
+            %id = view.load %cand_ids[%idx_ok] : view<2048xi32> -> i32
+            %sl_v = index.cast %sl : i32 to index
+            %sl_ok = index.assume %sl_v [range(%sl_v, 0, 511)] : index
+            view.store %id, %output[%token, %sl_ok] : i32, view<[%tokens]x512xi32>
+            %prev = scalar.subi %pend, %c1 : i32
+            %np = scalar.andi %pend, %prev : i32
+            %nsl = scalar.addi %sl, %c1 : i32
+            scf.yield %np, %nsl : i32, i32
+          }
+          %ct = kernel.workgroup.reduce<addi> %eq_cnt : i32
+          %cs = kernel.workgroup.reduce<addi> %ch_cnt : i32
+          %nt = scalar.addi %sties, %ct : i32
+          %ns = scalar.addi %ssel, %cs : i32
+          scf.yield %nt, %ns : i32, i32
+        }
+      } else {
+        %c8_32 = scalar.constant 8 : i32
+        %c16_32 = scalar.constant 16 : i32
+        %c24_32 = scalar.constant 24 : i32
+        %m24 = scalar.constant -16777216 : i32
+        %m16 = scalar.constant -65536 : i32
+        %m8 = scalar.constant -256 : i32
+        %d3, %r3, %cnt3 = func.call @qsa_global_radix_pass(%scores, %score_origin, %blocks, %complete, %hist, %state, %threads, %c0, %c0, %c24_32, %c512) : (buffer, offset, index, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+        %p3 = scalar.shli %d3, %c24_32 : i32
+        %n2 = scalar.cmpi ne, %r3, %cnt3 : i32
+        %p2, %r2, %cnt2 = scf.if %n2 -> (i32, i32, i32) {
+          %d, %r, %c = func.call @qsa_global_radix_pass(%scores, %score_origin, %blocks, %complete, %hist, %state, %threads, %p3, %m24, %c16_32, %r3) : (buffer, offset, index, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+          %sh = scalar.shli %d, %c16_32 : i32
+          %np = scalar.ori %p3, %sh : i32
+          scf.yield %np, %r, %c : i32, i32, i32
+        } else { scf.yield %p3, %r3, %cnt3 : i32, i32, i32 }
+        %n1 = scalar.cmpi ne, %r2, %cnt2 : i32
+        %p1, %r1, %cnt1 = scf.if %n1 -> (i32, i32, i32) {
+          %d, %r, %c = func.call @qsa_global_radix_pass(%scores, %score_origin, %blocks, %complete, %hist, %state, %threads, %p2, %m16, %c8_32, %r2) : (buffer, offset, index, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+          %sh = scalar.shli %d, %c8_32 : i32
+          %np = scalar.ori %p2, %sh : i32
+          scf.yield %np, %r, %c : i32, i32, i32
+        } else { scf.yield %p2, %r2, %cnt2 : i32, i32, i32 }
+        %n0 = scalar.cmpi ne, %r1, %cnt1 : i32
+        %thresh, %ties_need = scf.if %n0 -> (i32, i32) {
+          %d, %r, %c = func.call @qsa_global_radix_pass(%scores, %score_origin, %blocks, %complete, %hist, %state, %threads, %p1, %m8, %c0, %r1) : (buffer, offset, index, index, view<256xi32>, view<4xi32>, index, i32, i32, i32, i32) -> (i32, i32, i32)
+          %np = scalar.ori %p1, %d : i32
+          scf.yield %np, %r : i32, i32
+        } else { scf.yield %p1, %r1 : i32, i32 }
+        %gchunk = index.mul %threads, %c32_i : index
+        %gt_off = index.mul %tid, %c32_i : index
+        %ut, %us = scf.for %gc = [%c0_i to %complete step %gchunk](%sties = %c0 : i32, %ssel = %c0 : i32) -> (i32, i32) {
+          %gb0 = index.add %gc, %gt_off : index
+          %gb1 = index.add %gb0, %c16_i : index
+          %lo = func.call @qsa_histogram_packet(%scores, %score_origin, %blocks, %gb0, %complete) : (buffer, offset, index, index, index) -> (vector<16xi32>)
+          %hi = func.call @qsa_histogram_packet(%scores, %score_origin, %blocks, %gb1, %complete) : (buffer, offset, index, index, index) -> (vector<16xi32>)
+          %gt_m, %eq_m = scf.for %item = [%c0_i to %c32_i step %c1_i](%gm = %c0 : i32, %em = %c0 : i32) -> (i32, i32) unroll {
+            %is_lo = index.cmp ult, %item, %c16_i : index
+            %k = scf.if %is_lo -> (i32) {
+              %kv = vector.extract %lo[%item] : vector<16xi32> -> i32
+              scf.yield %kv : i32
+            } else {
+              %j = index.sub %item, %c16_i : index
+              %kv = vector.extract %hi[%j] : vector<16xi32> -> i32
+              scf.yield %kv : i32
+            }
+            %pos = index.add %gb0, %item : index
+            %valid = index.cmp ult, %pos, %complete : index
+            %ab = scalar.cmpi ugt, %k, %thresh : i32
+            %eq = scalar.cmpi eq, %k, %thresh : i32
+            %ca = scalar.andi %valid, %ab : i1
+            %ce = scalar.andi %valid, %eq : i1
+            %sh = index.cast %item : index to i32
+            %bit = scalar.shli %c1, %sh : i32
+            %gb = scf.select %ca, %bit, %c0 : i32
+            %eb = scf.select %ce, %bit, %c0 : i32
+            %ng = scalar.ori %gm, %gb : i32
+            %ne = scalar.ori %em, %eb : i32
+            scf.yield %ng, %ne : i32, i32
+          }
+          %eq_cnt = scalar.ctpopi %eq_m : i32
+          %eq_pref = kernel.workgroup.scan<addi> %eq_cnt {direction = forward, mode = exclusive} : i32
+          %eq_bef = scalar.addi %sties, %eq_pref : i32
+          %rem = scalar.subi %ties_need, %eq_bef : i32
+          %nonneg = scalar.maxsi %rem, %c0 : i32
+          %allow = scalar.minui %nonneg, %eq_cnt : i32
+          %ch_ties = func.call pure @qsa_first_set_bits(%eq_m, %allow) : (i32, i32) -> (i32)
+          %chosen = scalar.ori %gt_m, %ch_ties : i32
+          %ch_cnt = scalar.ctpopi %chosen : i32
+          %ch_pref = kernel.workgroup.scan<addi> %ch_cnt {direction = forward, mode = exclusive} : i32
+          %sl0 = scalar.addi %ssel, %ch_pref : i32
+          %um, %usl = scf.while(%pend = %chosen : i32, %sl = %sl0 : i32) -> (i32, i32) {
+            %more = scalar.cmpi ne, %pend, %c0 : i32
+            scf.condition %more, %pend, %sl : i1, i32, i32
+          } do(%pend: i32, %sl: i32) {
+            %bw = scalar.cttzi %pend : i32
+            %bi_v = index.cast %bw : i32 to index
+            %bi = index.assume %bi_v [range(%bi_v, 0, 31)] : index
+            %pos = index.add %gb0, %bi : index
+            %id = index.cast %pos : index to i32
+            %sl_v = index.cast %sl : i32 to index
+            %sl_ok = index.assume %sl_v [range(%sl_v, 0, 511)] : index
+            view.store %id, %output[%token, %sl_ok] : i32, view<[%tokens]x512xi32>
+            %prev = scalar.subi %pend, %c1 : i32
+            %np = scalar.andi %pend, %prev : i32
+            %nsl = scalar.addi %sl, %c1 : i32
+            scf.yield %np, %nsl : i32, i32
+          }
+          %ct = kernel.workgroup.reduce<addi> %eq_cnt : i32
+          %cs = kernel.workgroup.reduce<addi> %ch_cnt : i32
+          %nt = scalar.addi %sties, %ct : i32
+          %ns = scalar.addi %ssel, %cs : i32
+          scf.yield %nt, %ns : i32, i32
+        }
+      }
+    }
+    %is_dense = index.cmp ule, %complete, %c512_i : index
+    scf.if %is_dense {
+      %count = index.assume %complete [range(%complete, 0, 512)] : index
+      scf.for %slot = [%tid to %count step %threads] {
+        %id = index.cast %slot : index to i32
+        view.store %id, %output[%token, %slot] : i32, view<[%tokens]x512xi32>
+      }
+    }
+  }
+    func.return
+}
+
+kernel.def target(@qsa_selection_wave32) @qsa_select_blocks(%tile_rows: index) {
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %threads = func.call pure @qsa_histogram_threads(%query_capacity) : (index) -> (index)
+  %c1_index = index.constant 1 : index
+  %wave_size = index.constant 32 : index
+  %waves = index.div %threads, %wave_size : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%tile_rows, %waves, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1_index, %c1_index) workgroup_size(%threads, %c1_index, %c1_index) : index
+} launch(%query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %selected: buffer) {
+  %c262144_s = index.constant 262144 : index
+  %tok_sf = config.get @flash_next.token_count : index
+  func.call @qsa_select_blocks_impl(%c262144_s, %tok_sf, %query_begin_arg, %span, %mapping, %scores, %selected) : (index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@qsa_selection_wave32) @qsa_select_blocks_short(%tile_rows: index) {
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %threads = func.call pure @qsa_histogram_threads(%query_capacity) : (index) -> (index)
+  %c1_index = index.constant 1 : index
+  %wave_size = index.constant 32 : index
+  %waves = index.div %threads, %wave_size : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%tile_rows, %waves, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1_index, %c1_index) workgroup_size(%threads, %c1_index, %c1_index) : index
+} launch(%tile_rows_in: index, %query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %selected: buffer) {
+  %c16384 = index.constant 16384 : index
+  func.call @qsa_select_blocks_impl(%c16384, %tile_rows_in, %query_begin_arg, %span, %mapping, %scores, %selected) : (index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+func.def inline @qsa_histogram_rank(%histogram: buffer, %state: buffer, %bins: index, %threads: index, %wanted: i32) -> (i32, i32, i32) {
+  %c0_index = index.constant 0 : index
+  %c1_index = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %c0 = scalar.constant 0 : i32
+  %thread = kernel.workitem.id<x> : index
+  %quotient = index.div %bins, %threads : index
+  %empty_interval = index.cmp eq, %quotient, %c0_index : index
+  %width = scf.select %empty_interval, %c1_index, %quotient : index
+  %begin = index.mul %thread, %width : index
+  %owner = index.cmp ult, %begin, %bins : index
+  %view = buffer.view %histogram[%origin] : buffer -> view<[%bins]xi32>
+  %record = buffer.view %state[%origin] : buffer -> view<4xi32>
+  %first, %count = scf.if %owner -> (index, i32) {
+    %last = index.sub %bins, %c1_index : index
+    %first = index.sub %last, %begin : index
+    %sum = scf.for %item = [%c0_index to %width step %c1_index](%sum = %c0 : i32) -> (i32) unroll {
+      %bin = index.sub %first, %item : index
+      %value = view.load %view[%bin] : view<[%bins]xi32> -> i32
+      %next = scalar.addi %sum, %value : i32
+      scf.yield %next : i32
+    }
+    scf.yield %first, %sum : index, i32
+  } else {
+    scf.yield %c0_index, %c0 : index, i32
+  }
+  %before = kernel.workgroup.scan<addi> %count {direction = forward, mode = exclusive} : i32
+  %end = scalar.addi %before, %count : i32
+  %starts_before = scalar.cmpi ult, %before, %wanted : i32
+  %ends_after = scalar.cmpi uge, %end, %wanted : i32
+  %contains = scalar.andi %starts_before, %ends_after : i1
+  scf.if %contains {
+    %unused = scf.for %item = [%c0_index to %width step %c1_index](%prior = %before : i32) -> (i32) unroll {
+      %bin = index.sub %first, %item : index
+      %value = view.load %view[%bin] : view<[%bins]xi32> -> i32
+      %next = scalar.addi %prior, %value : i32
+      %left = scalar.cmpi ult, %prior, %wanted : i32
+      %right = scalar.cmpi uge, %next, %wanted : i32
+      %winner = scalar.andi %left, %right : i1
+      scf.if %winner {
+        %digit = index.cast %bin : index to i32
+        %remaining = scalar.subi %wanted, %prior : i32
+        view.store %digit, %record[0] : i32, view<4xi32>
+        view.store %remaining, %record[1] : i32, view<4xi32>
+        view.store %value, %record[2] : i32, view<4xi32>
+      }
+      scf.yield %next : i32
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %digit = view.load %record[0] : view<4xi32> -> i32
+  %remaining = view.load %record[1] : view<4xi32> -> i32
+  %threshold_count = view.load %record[2] : view<4xi32> -> i32
+  func.return %digit, %remaining, %threshold_count : i32, i32, i32
+}
+
+func.def inline @qsa_score_packet8(%source: buffer, %origin: offset, %capacity: index, %begin: index, %complete: index) -> (vector<8xi32>) {
+  %w = index.constant 8 : index
+  %end = index.add %begin, %w : index
+  %full = index.cmp ule, %end, %complete : index
+  %view = buffer.view %source[%origin] : buffer -> view<[%capacity]xi32>
+  %empty = vector.splati 0 : vector<8xi32>
+  %res = scf.if %full -> (vector<8xi32>) {
+    %v = vector.load %view[%begin] : view<[%capacity]xi32> -> vector<8xi32>
+    scf.yield %v : vector<8xi32>
+  } else {
+    %active = index.cmp ult, %begin, %complete : index
+    %tail = scf.if %active -> (vector<8xi32>) {
+      %step = scalar.constant 1 : i32
+      %st = index.cast %begin : index to i32
+      %bd = index.cast %complete : index to i32
+      %pos = vector.iota %st step %step : vector<8xi32>
+      %bds = vector.splat %bd : vector<8xi32>
+      %msk = vector.cmpi ult, %pos, %bds : vector<8xi32> -> vector<8xi1>
+      %v = vector.load.mask %view[%begin], %msk, %empty : view<[%capacity]xi32>, vector<8xi1>, vector<8xi32>
+      scf.yield %v : vector<8xi32>
+    } else {
+      scf.yield %empty : vector<8xi32>
+    }
+    scf.yield %tail : vector<8xi32>
+  }
+  func.return %res : vector<8xi32>
+}
+
+func.def inline @qsa_narrow_build(%source: buffer, %origin: offset, %capacity: index, %complete: index, %histogram: buffer, %state: buffer, %bins: index, %threads: index, %prefix: i32, %prefix_mask: i32, %shift: i32, %base: i32, %wanted: i32) -> (i32, i32, i32) {
+  %c0_i = index.constant 0 : index
+  %c1_i = index.constant 1 : index
+  %pw = index.constant 8 : index
+  %sh_orig = index.constant 0 : offset
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %thread = kernel.workitem.id<x> : index
+  %view = buffer.view %histogram[%sh_orig] : buffer -> view<[%bins]xi32>
+  scf.for %bin = [%thread to %bins step %threads] {
+    view.store %c0, %view[%bin] : i32, view<[%bins]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %limit = index.cast %bins : index to i32
+  %last = scalar.subi %limit, %c1 : i32
+  %start = index.mul %thread, %pw : index
+  %step = index.mul %threads, %pw : index
+  scf.for %begin = [%start to %complete step %step] {
+    %vals = func.call @qsa_score_packet8(%source, %origin, %capacity, %begin, %complete) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+    scf.for %item = [%c0_i to %pw step %c1_i] unroll {
+      %pos = index.add %begin, %item : index
+      %valid = index.cmp ult, %pos, %complete : index
+      %key = vector.extract %vals[%item] : vector<8xi32> -> i32
+      %lead = scalar.andi %key, %prefix_mask : i32
+      %m = scalar.cmpi eq, %lead, %prefix : i32
+      %vis = scalar.andi %valid, %m : i1
+      scf.if %vis {
+        %up = scalar.shrui %key, %shift : i32
+        %ab = scalar.cmpi ugt, %up, %base : i32
+        %df = scalar.subi %up, %base : i32
+        %nn = scf.select %ab, %df, %c0 : i32
+        %dg = scalar.minui %nn, %last : i32
+        %bv = index.cast %dg : i32 to index
+        %bin = index.assume %bv [ge(%bv, 0), lt(%bv, %bins)] : index
+        view.atomic.reduce<addi> %c1, %view[%bin] {ordering = relaxed, scope = workgroup} : i32, view<[%bins]xi32>
+      }
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %d, %r, %c = func.call @qsa_histogram_rank(%histogram, %state, %bins, %threads, %wanted) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+  func.return %d, %r, %c : i32, i32, i32
+}
+
+func.def inline @qsa_narrow_lds_pass(%surv_sc: buffer, %scnt: index, %hist: buffer, %state: buffer, %prefix: i32, %pmask: i32, %shift: i32, %wanted: i32) -> (i32, i32, i32) {
+  %c1_i = index.constant 1 : index
+  %c2_i = index.constant 2 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+  %o0 = index.constant 0 : offset
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c255 = scalar.constant 255 : i32
+  %thread = kernel.workitem.id<x> : index
+  %hview = buffer.view %hist[%o0] : buffer -> view<256xi32>
+  %sview = buffer.view %surv_sc[%o0] : buffer -> view<2048xi32>
+  %is_bin = index.cmp ult, %thread, %c256 : index
+  scf.if %is_bin {
+    view.store %c0, %hview[%thread] : i32, view<256xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %idx0 = index.mul %thread, %c2_i : index
+  %idx1 = index.add %idx0, %c1_i : index
+  %v0 = index.cmp ult, %idx0, %scnt : index
+  scf.if %v0 {
+    %k = view.load %sview[%idx0] : view<2048xi32> -> i32
+    %ld = scalar.andi %k, %pmask : i32
+    %m = scalar.cmpi eq, %ld, %prefix : i32
+    scf.if %m {
+      %sh = scalar.shrui %k, %shift : i32
+      %dg = scalar.andi %sh, %c255 : i32
+      %bv = index.cast %dg : i32 to index
+      %bin = index.assume %bv [range(%bv, 0, 255)] : index
+      view.atomic.reduce<addi> %c1, %hview[%bin] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+    }
+  }
+  %v1 = index.cmp ult, %idx1, %scnt : index
+  scf.if %v1 {
+    %k = view.load %sview[%idx1] : view<2048xi32> -> i32
+    %ld = scalar.andi %k, %pmask : i32
+    %m = scalar.cmpi eq, %ld, %prefix : i32
+    scf.if %m {
+      %sh = scalar.shrui %k, %shift : i32
+      %dg = scalar.andi %sh, %c255 : i32
+      %bv = index.cast %dg : i32 to index
+      %bin = index.assume %bv [range(%bv, 0, 255)] : index
+      view.atomic.reduce<addi> %c1, %hview[%bin] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %dg, %rk, %ct = func.call @qsa_histogram_rank(%hist, %state, %c256, %c1024, %wanted) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+  func.return %dg, %rk, %ct : i32, i32, i32
+}
+
+// Narrow-batch (tile_rows <= 16) hybrid 0-ULP selector (27 VGPR, 100% occ):
+// - complete <= 8192 (<= 32k): 1-pass in-register 1024-bin (+8-bit sub-pass)
+//   histogram & compaction (0 extra DRAM reads).
+// - complete > 8192 (64k..256k): exact 0-ULP 8-block group-max pruning using
+//   1-pass 1024-bin histogram on gmax (<= 32 KiB hot in L2), pruning 90-94%
+//   of score blocks (loads only ~512*8 = 4096 floats = 16 KiB vs 256 KiB!)
+//   in ascending block_id order + exact in-LDS top-512 compaction + exact
+//   global radix fallback. 0-ULP bit-identical to @qsa_select_blocks.
+kernel.def target(@qsa_selection_wave32) @qsa_select_blocks_narrow(%tile_rows: index) {
+  %threads = index.constant 1024 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%tile_rows, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%query_begin_arg: index, %span: buffer, %mapping: buffer, %scores: buffer, %gmax_buf: buffer, %selected: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %threads = index.constant 1024 : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
+  %rows = func.call pure @qsa_tile_rows(%end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+  %row = kernel.workgroup.id<x> : index
+  %active = index.cmp ult, %row, %rows : index
+  scf.if %active {
+    %tv = index.add %query_begin, %row : index
+    %token = index.assume %tv [lt(%tv, %tokens)] : index
+    %c0_i = index.constant 0 : index
+    %c1_i = index.constant 1 : index
+    %c2_i = index.constant 2 : index
+    %c4_i = index.constant 4 : index
+    %c7_i = index.constant 7 : index
+    %c8_i = index.constant 8 : index
+    %c256 = index.constant 256 : index
+    %c512 = index.constant 512 : index
+    %c1024 = index.constant 1024 : index
+    %c4096 = index.constant 4096 : index
+    %c8192 = index.constant 8192 : index
+    %origin = index.constant 0 : offset
+    %eb = index.constant 4 : offset
+    %c0 = scalar.constant 0 : i32
+    %c1 = scalar.constant 1 : i32
+    %c512_w = scalar.constant 512 : i32
+    %c1024_w = scalar.constant 1024 : i32
+    %c2048_w = scalar.constant 2048 : i32
+    %thread = kernel.workitem.id<x> : index
+    %position, %resident_row, %begin, %first = func.call @flash_next_token_binding(%mapping, %token) : (buffer, index) -> (index, index, index, index)
+    %visible = index.add %position, %c1_i : index
+    %blocks = index.div %capacity, %c4_i : index
+    %gblocks = index.div %blocks, %c8_i : index
+    %cv = index.div %visible, %c4_i : index
+    %complete = index.assume %cv [range(%cv, 0, %blocks)] : index
+    %output = buffer.view %selected[%origin] : buffer -> view<[%tokens]x512xi32>
+    %sparse = index.cmp ugt, %complete, %c512 : index
+    scf.if %sparse {
+      %re = index.mul %row, %blocks : index
+      %score_origin = index.scale %re, %eb : index, offset -> offset
+      %sview = buffer.view %scores[%score_origin] : buffer -> view<[%blocks]xi32>
+
+      %a_bytes = index.constant 16384 : offset
+      %h_bytes = index.constant 4096 : offset
+      %st_bytes = index.constant 16 : offset
+      %o_id = index.constant 8192 : offset
+      %lds_a = buffer.alloca<workgroup> align(16) %a_bytes : buffer
+      %lds_h = buffer.alloca<workgroup> align(16) %h_bytes : buffer
+      %lds_st = buffer.alloca<workgroup> align(16) %st_bytes : buffer
+      %surv_sc = buffer.view %lds_a[%origin] : buffer -> view<2048xi32>
+      %surv_id = buffer.view %lds_a[%o_id] : buffer -> view<2048xi32>
+      %h1024 = buffer.view %lds_h[%origin] : buffer -> view<1024xi32>
+      %surv_grp = buffer.view %lds_h[%origin] : buffer -> view<1024xi32>
+
+      // Hybrid cutoff: complete > 8192 (ctx > 32k: 64k..1M) uses 1-pass
+      // 1024-bin gmax pruning; complete <= 8192 (<= 32k) uses 1-chunk v3 fast path!
+      %use_prune = index.cmp ugt, %complete, %c8192 : index
+
+      %fast_ok, %scnt_w = scf.if %use_prune -> (i1, i32) {
+        %gre = index.mul %row, %gblocks : index
+        %gmax_origin = index.scale %gre, %eb : index, offset -> offset
+        %ng_raw = index.add %complete, %c7_i : index
+        %ng_v = index.div %ng_raw, %c8_i : index
+        %ng = index.assume %ng_v [range(%ng_v, 1, %gblocks)] : index
+        %single_gchunk = index.cmp ule, %ng, %c8192 : index
+        %c21 = scalar.constant 21 : i32
+        %c1023 = scalar.constant 1023 : i32
+        %c13 = scalar.constant 13 : i32
+        %c255 = scalar.constant 255 : i32
+
+        // Step 1 + 2a: Find floor_T and compact surviving group IDs into surv_grp[0..f_gtot-1].
+        // Fast path (ng <= 8192, ctx <= 256k): load all <=8192 group maxes ONCE into registers!
+        // 1M path (ng > 8192, 256k < ctx <= 1M): chunk loop step 8192 (<=4 chunks at 1M)!
+        %floor_T, %f_gtot, %grp_ok = scf.if %single_gchunk -> (i32, i32, i1) {
+          view.store %c0, %h1024[%thread] : i32, view<1024xi32>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %gbase = index.mul %thread, %c8_i : index
+          %gvals = func.call @qsa_score_packet8(%gmax_buf, %gmax_origin, %gblocks, %gbase, %ng) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+          scf.for %it = [%c0_i to %c8_i step %c1_i] unroll {
+            %pos = index.add %gbase, %it : index
+            %vl = index.cmp ult, %pos, %ng : index
+            scf.if %vl {
+              %k = vector.extract %gvals[%it] : vector<8xi32> -> i32
+              %sh = scalar.shrui %k, %c21 : i32
+              %cl = scalar.minui %sh, %c1023 : i32
+              %bv = index.cast %cl : i32 to index
+              %bn = index.assume %bv [range(%bv, 0, 1023)] : index
+              view.atomic.reduce<addi> %c1, %h1024[%bn] {ordering = relaxed, scope = workgroup} : i32, view<1024xi32>
+            }
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %d10, %rem10, %cnt10 = func.call @qsa_histogram_rank(%lds_h, %lds_st, %c1024, %c1024, %c512_w) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+          %fl10 = scalar.shli %d10, %c21 : i32
+          %gm10 = scf.for %it = [%c0_i to %c8_i step %c1_i](%gm = %c0 : i32) -> (i32) unroll {
+            %pos = index.add %gbase, %it : index
+            %vl = index.cmp ult, %pos, %ng : index
+            %k = vector.extract %gvals[%it] : vector<8xi32> -> i32
+            %ge = scalar.cmpi uge, %k, %fl10 : i32
+            %h = scalar.andi %vl, %ge : i1
+            %it_w = index.cast %it : index to i32
+            %bt = scalar.shli %c1, %it_w : i32
+            %hb = scf.select %h, %bt, %c0 : i32
+            %ngm = scalar.ori %gm, %hb : i32
+            scf.yield %ngm : i32
+          }
+          %gc10 = scalar.ctpopi %gm10 : i32
+          %gt10 = kernel.workgroup.reduce<addi> %gc10 : i32
+          %need_ref = scalar.cmpi ugt, %gt10, %c1024_w : i32
+          %fl_s, %gm_s, %gt_s = scf.if %need_ref -> (i32, i32, i32) {
+            %h256 = buffer.view %lds_h[%origin] : buffer -> view<256xi32>
+            %is_b = index.cmp ult, %thread, %c256 : index
+            scf.if %is_b { view.store %c0, %h256[%thread] : i32, view<256xi32> }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            scf.for %it = [%c0_i to %c8_i step %c1_i] unroll {
+              %pos = index.add %gbase, %it : index
+              %vl = index.cmp ult, %pos, %ng : index
+              %k = vector.extract %gvals[%it] : vector<8xi32> -> i32
+              %sh = scalar.shrui %k, %c21 : i32
+              %cl = scalar.minui %sh, %c1023 : i32
+              %mt = scalar.cmpi eq, %cl, %d10 : i32
+              %ok = scalar.andi %vl, %mt : i1
+              scf.if %ok {
+                %s2 = scalar.shrui %k, %c13 : i32
+                %dg = scalar.andi %s2, %c255 : i32
+                %bv = index.cast %dg : i32 to index
+                %bn = index.assume %bv [range(%bv, 0, 255)] : index
+                view.atomic.reduce<addi> %c1, %h256[%bn] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+              }
+            }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %d8, %rem8, %cnt8 = func.call @qsa_histogram_rank(%lds_h, %lds_st, %c256, %c1024, %rem10) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+            %d8s = scalar.shli %d8, %c13 : i32
+            %fl18 = scalar.ori %fl10, %d8s : i32
+            %gm18 = scf.for %it = [%c0_i to %c8_i step %c1_i](%gm = %c0 : i32) -> (i32) unroll {
+              %pos = index.add %gbase, %it : index
+              %vl = index.cmp ult, %pos, %ng : index
+              %k = vector.extract %gvals[%it] : vector<8xi32> -> i32
+              %ge = scalar.cmpi uge, %k, %fl18 : i32
+              %h = scalar.andi %vl, %ge : i1
+              %it_w = index.cast %it : index to i32
+              %bt = scalar.shli %c1, %it_w : i32
+              %hb = scf.select %h, %bt, %c0 : i32
+              %ngm = scalar.ori %gm, %hb : i32
+              scf.yield %ngm : i32
+            }
+            %gc18 = scalar.ctpopi %gm18 : i32
+            %gt18 = kernel.workgroup.reduce<addi> %gc18 : i32
+            scf.yield %fl18, %gm18, %gt18 : i32, i32, i32
+          } else {
+            scf.yield %fl10, %gm10, %gt10 : i32, i32, i32
+          }
+          %gok_s = scalar.cmpi ule, %gt_s, %c1024_w : i32
+          scf.if %gok_s {
+            %my_gc = scalar.ctpopi %gm_s : i32
+            %my_goff = kernel.workgroup.scan<addi> %my_gc {direction = forward, mode = exclusive} : i32
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %u1, %u2 = scf.while(%pm = %gm_s : i32, %sl = %my_goff : i32) -> (i32, i32) {
+              %more = scalar.cmpi ne, %pm, %c0 : i32
+              scf.condition %more, %pm, %sl : i1, i32, i32
+            } do(%pm: i32, %sl: i32) {
+              %bw = scalar.cttzi %pm : i32
+              %bi_v = index.cast %bw : i32 to index
+              %bi = index.assume %bi_v [range(%bi_v, 0, 7)] : index
+              %g_id_i = index.add %gbase, %bi : index
+              %g_id = index.cast %g_id_i : index to i32
+              %si_v = index.cast %sl : i32 to index
+              %si = index.assume %si_v [range(%si_v, 0, 1023)] : index
+              view.store %g_id, %surv_grp[%si] : i32, view<1024xi32>
+              %pm1 = scalar.subi %pm, %c1 : i32
+              %npm = scalar.andi %pm, %pm1 : i32
+              %nsl = scalar.addi %sl, %c1 : i32
+              scf.yield %npm, %nsl : i32, i32
+            }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          }
+          scf.yield %fl_s, %gt_s, %gok_s : i32, i32, i1
+        } else {
+          // 1M context path (ng > 8192, e.g. 32,768 groups at 1M -> 4 chunks of 8192):
+          view.store %c0, %h1024[%thread] : i32, view<1024xi32>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %t_gbase = index.mul %thread, %c8_i : index
+          scf.for %gchunk = [%c0_i to %ng step %c8192] {
+            %gbase = index.add %gchunk, %t_gbase : index
+            %gv = func.call @qsa_score_packet8(%gmax_buf, %gmax_origin, %gblocks, %gbase, %ng) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+            scf.for %it = [%c0_i to %c8_i step %c1_i] unroll {
+              %pos = index.add %gbase, %it : index
+              %vl = index.cmp ult, %pos, %ng : index
+              scf.if %vl {
+                %k = vector.extract %gv[%it] : vector<8xi32> -> i32
+                %sh = scalar.shrui %k, %c21 : i32
+                %cl = scalar.minui %sh, %c1023 : i32
+                %bv = index.cast %cl : i32 to index
+                %bn = index.assume %bv [range(%bv, 0, 1023)] : index
+                view.atomic.reduce<addi> %c1, %h1024[%bn] {ordering = relaxed, scope = workgroup} : i32, view<1024xi32>
+              }
+            }
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %d10, %rem10, %cnt10 = func.call @qsa_histogram_rank(%lds_h, %lds_st, %c1024, %c1024, %c512_w) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+          %fl10 = scalar.shli %d10, %c21 : i32
+          // Count surviving groups >= fl10 directly from histogram rank: total = 512 - rem10 + cnt10!
+          %above10 = scalar.subi %c512_w, %rem10 : i32
+          %gt10 = scalar.addi %above10, %cnt10 : i32
+          %need_ref = scalar.cmpi ugt, %gt10, %c1024_w : i32
+          %fl_m, %gt_m = scf.if %need_ref -> (i32, i32) {
+            %h256 = buffer.view %lds_h[%origin] : buffer -> view<256xi32>
+            %is_b = index.cmp ult, %thread, %c256 : index
+            scf.if %is_b { view.store %c0, %h256[%thread] : i32, view<256xi32> }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            scf.for %gchunk = [%c0_i to %ng step %c8192] {
+              %gbase = index.add %gchunk, %t_gbase : index
+              %gv = func.call @qsa_score_packet8(%gmax_buf, %gmax_origin, %gblocks, %gbase, %ng) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+              scf.for %it = [%c0_i to %c8_i step %c1_i] unroll {
+                %pos = index.add %gbase, %it : index
+                %vl = index.cmp ult, %pos, %ng : index
+                %k = vector.extract %gv[%it] : vector<8xi32> -> i32
+                %sh = scalar.shrui %k, %c21 : i32
+                %cl = scalar.minui %sh, %c1023 : i32
+                %mt = scalar.cmpi eq, %cl, %d10 : i32
+                %ok = scalar.andi %vl, %mt : i1
+                scf.if %ok {
+                  %s2 = scalar.shrui %k, %c13 : i32
+                  %dg = scalar.andi %s2, %c255 : i32
+                  %bv = index.cast %dg : i32 to index
+                  %bn = index.assume %bv [range(%bv, 0, 255)] : index
+                  view.atomic.reduce<addi> %c1, %h256[%bn] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+                }
+              }
+            }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %d8, %rem8, %cnt8 = func.call @qsa_histogram_rank(%lds_h, %lds_st, %c256, %c1024, %rem10) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+            %d8s = scalar.shli %d8, %c13 : i32
+            %fl18 = scalar.ori %fl10, %d8s : i32
+            %above18 = scalar.subi %c512_w, %rem8 : i32
+            %gt18 = scalar.addi %above18, %cnt8 : i32
+            scf.yield %fl18, %gt18 : i32, i32
+          } else {
+            scf.yield %fl10, %gt10 : i32, i32
+          }
+          %gok_m = scalar.cmpi ule, %gt_m, %c1024_w : i32
+          scf.if %gok_m {
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %final_off = scf.for %gchunk = [%c0_i to %ng step %c8192](%base_off = %c0 : i32) -> (i32) {
+              %gbase = index.add %gchunk, %t_gbase : index
+              %gv = func.call @qsa_score_packet8(%gmax_buf, %gmax_origin, %gblocks, %gbase, %ng) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+              %gm = scf.for %it = [%c0_i to %c8_i step %c1_i](%m = %c0 : i32) -> (i32) unroll {
+                %pos = index.add %gbase, %it : index
+                %vl = index.cmp ult, %pos, %ng : index
+                %k = vector.extract %gv[%it] : vector<8xi32> -> i32
+                %ge = scalar.cmpi uge, %k, %fl_m : i32
+                %h = scalar.andi %vl, %ge : i1
+                %it_w = index.cast %it : index to i32
+                %bt = scalar.shli %c1, %it_w : i32
+                %hb = scf.select %h, %bt, %c0 : i32
+                %ngm = scalar.ori %m, %hb : i32
+                scf.yield %ngm : i32
+              }
+              %my_gc = scalar.ctpopi %gm : i32
+              %my_goff = kernel.workgroup.scan<addi> %my_gc {direction = forward, mode = exclusive} : i32
+              %chunk_tot = kernel.workgroup.reduce<addi> %my_gc : i32
+              %sl0 = scalar.addi %base_off, %my_goff : i32
+              %u1, %u2 = scf.while(%pm = %gm : i32, %sl = %sl0 : i32) -> (i32, i32) {
+                %more = scalar.cmpi ne, %pm, %c0 : i32
+                scf.condition %more, %pm, %sl : i1, i32, i32
+              } do(%pm: i32, %sl: i32) {
+                %bw = scalar.cttzi %pm : i32
+                %bi_v = index.cast %bw : i32 to index
+                %bi = index.assume %bi_v [range(%bi_v, 0, 7)] : index
+                %g_id_i = index.add %gbase, %bi : index
+                %g_id = index.cast %g_id_i : index to i32
+                %si_v = index.cast %sl : i32 to index
+                %si = index.assume %si_v [range(%si_v, 0, 1023)] : index
+                view.store %g_id, %surv_grp[%si] : i32, view<1024xi32>
+                %pm1 = scalar.subi %pm, %c1 : i32
+                %npm = scalar.andi %pm, %pm1 : i32
+                %nsl = scalar.addi %sl, %c1 : i32
+                scf.yield %npm, %nsl : i32, i32
+              }
+              %next_off = scalar.addi %base_off, %chunk_tot : i32
+              scf.yield %next_off : i32
+            }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          }
+          scf.yield %fl_m, %gt_m, %gok_m : i32, i32, i1
+        }
+
+        // Step 2b: Each thread t < f_gtot loads 1 surviving 8-block group (32B vector<8xi32>) in ONE shot!
+        %res_ok, %res_cnt = scf.if %grp_ok -> (i1, i32) {
+
+          %gtot_idx_v = index.cast %f_gtot : i32 to index
+          %gtot_idx = index.assume %gtot_idx_v [range(%gtot_idx_v, 0, 1024)] : index
+          %has_grp = index.cmp ult, %thread, %gtot_idx : index
+          %empty8 = vector.splati 0 : vector<8xi32>
+          %b_base, %b_vals, %b_mask = scf.if %has_grp -> (index, vector<8xi32>, i32) {
+            %gid_w = view.load %surv_grp[%thread] : view<1024xi32> -> i32
+            %gid_v = index.cast %gid_w : i32 to index
+            %gid = index.assume %gid_v [ge(%gid_v, 0), lt(%gid_v, %gblocks)] : index
+            %bb = index.mul %gid, %c8_i : index
+            %bv = func.call @qsa_score_packet8(%scores, %score_origin, %blocks, %bb, %complete) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+            %bm = scf.for %it = [%c0_i to %c8_i step %c1_i](%hm = %c0 : i32) -> (i32) unroll {
+              %pos = index.add %bb, %it : index
+              %vl = index.cmp ult, %pos, %complete : index
+              %k = vector.extract %bv[%it] : vector<8xi32> -> i32
+              %ge = scalar.cmpi uge, %k, %floor_T : i32
+              %h = scalar.andi %vl, %ge : i1
+              %it_w = index.cast %it : index to i32
+              %bt = scalar.shli %c1, %it_w : i32
+              %hb = scf.select %h, %bt, %c0 : i32
+              %nhm = scalar.ori %hm, %hb : i32
+              scf.yield %nhm : i32
+            }
+            scf.yield %bb, %bv, %bm : index, vector<8xi32>, i32
+          } else {
+            scf.yield %c0_i, %empty8, %c0 : index, vector<8xi32>, i32
+          }
+          %my_bc = scalar.ctpopi %b_mask : i32
+          %my_boff = kernel.workgroup.scan<addi> %my_bc {direction = forward, mode = exclusive} : i32
+          %b_tot = kernel.workgroup.reduce<addi> %my_bc : i32
+          %b_ok_lo = scalar.cmpi uge, %b_tot, %c512_w : i32
+          %b_ok_hi = scalar.cmpi ule, %b_tot, %c2048_w : i32
+          %b_ok = scalar.andi %b_ok_lo, %b_ok_hi : i1
+          scf.if %b_ok {
+            %m1, %m2 = scf.while(%pm = %b_mask : i32, %sl = %my_boff : i32) -> (i32, i32) {
+              %more = scalar.cmpi ne, %pm, %c0 : i32
+              scf.condition %more, %pm, %sl : i1, i32, i32
+            } do(%pm: i32, %sl: i32) {
+              %bw = scalar.cttzi %pm : i32
+              %bi_v = index.cast %bw : i32 to index
+              %bi = index.assume %bi_v [range(%bi_v, 0, 7)] : index
+              %k = vector.extract %b_vals[%bi] : vector<8xi32> -> i32
+              %pos = index.add %b_base, %bi : index
+              %pid = index.cast %pos : index to i32
+              %si_v = index.cast %sl : i32 to index
+              %si = index.assume %si_v [range(%si_v, 0, 2047)] : index
+              view.store %k, %surv_sc[%si] : i32, view<2048xi32>
+              view.store %pid, %surv_id[%si] : i32, view<2048xi32>
+              %pm1 = scalar.subi %pm, %c1 : i32
+              %npm = scalar.andi %pm, %pm1 : i32
+              %nsl = scalar.addi %sl, %c1 : i32
+              scf.yield %npm, %nsl : i32, i32
+            }
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          scf.yield %b_ok, %b_tot : i1, i32
+        } else {
+          %fa = scalar.constant false : i1
+          scf.yield %fa, %c0 : i1, i32
+        }
+        scf.yield %res_ok, %res_cnt : i1, i32
+      } else {
+        // complete <= 8192 (<= 32k): load all <= 8192 scores ONCE into registers (%p0),
+        // run ONE 1024-bin histogram (ZERO sample pass, ZERO re-read of DRAM!!), compact <= 2048 survivors!
+        view.store %c0, %h1024[%thread] : i32, view<1024xi32>
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %b0 = index.mul %thread, %c8_i : index
+        %p0 = func.call @qsa_score_packet8(%scores, %score_origin, %blocks, %b0, %complete) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+        %c21 = scalar.constant 21 : i32
+        %c1023 = scalar.constant 1023 : i32
+        scf.for %it = [%c0_i to %c8_i step %c1_i] unroll {
+          %pos = index.add %b0, %it : index
+          %vl = index.cmp ult, %pos, %complete : index
+          scf.if %vl {
+            %k = vector.extract %p0[%it] : vector<8xi32> -> i32
+            %sh = scalar.shrui %k, %c21 : i32
+            %cl = scalar.minui %sh, %c1023 : i32
+            %bv = index.cast %cl : i32 to index
+            %bn = index.assume %bv [range(%bv, 0, 1023)] : index
+            view.atomic.reduce<addi> %c1, %h1024[%bn] {ordering = relaxed, scope = workgroup} : i32, view<1024xi32>
+          }
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %d10, %rem10, %cnt10 = func.call @qsa_histogram_rank(%lds_h, %lds_st, %c1024, %c1024, %c512_w) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+        %fl10 = scalar.shli %d10, %c21 : i32
+        %m10 = scf.for %it = [%c0_i to %c8_i step %c1_i](%m = %c0 : i32) -> (i32) unroll {
+          %pos = index.add %b0, %it : index
+          %vl = index.cmp ult, %pos, %complete : index
+          %k = vector.extract %p0[%it] : vector<8xi32> -> i32
+          %ge = scalar.cmpi uge, %k, %fl10 : i32
+          %kp = scalar.andi %vl, %ge : i1
+          %sh = index.cast %it : index to i32
+          %bt = scalar.shli %c1, %sh : i32
+          %ad = scf.select %kp, %bt, %c0 : i32
+          %nm = scalar.ori %m, %ad : i32
+          scf.yield %nm : i32
+        }
+        %cnt0 = scalar.ctpopi %m10 : i32
+        %tot0 = kernel.workgroup.reduce<addi> %cnt0 : i32
+        %need_r32 = scalar.cmpi ugt, %tot0, %c2048_w : i32
+        %mf, %tot = scf.if %need_r32 -> (i32, i32) {
+          %h256 = buffer.view %lds_h[%origin] : buffer -> view<256xi32>
+          %is_b = index.cmp ult, %thread, %c256 : index
+          scf.if %is_b { view.store %c0, %h256[%thread] : i32, view<256xi32> }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %c13 = scalar.constant 13 : i32
+          %c255 = scalar.constant 255 : i32
+          scf.for %it = [%c0_i to %c8_i step %c1_i] unroll {
+            %pos = index.add %b0, %it : index
+            %vl = index.cmp ult, %pos, %complete : index
+            %k = vector.extract %p0[%it] : vector<8xi32> -> i32
+            %sh = scalar.shrui %k, %c21 : i32
+            %cl = scalar.minui %sh, %c1023 : i32
+            %mt = scalar.cmpi eq, %cl, %d10 : i32
+            %okm = scalar.andi %vl, %mt : i1
+            scf.if %okm {
+              %s2 = scalar.shrui %k, %c13 : i32
+              %dg = scalar.andi %s2, %c255 : i32
+              %bv = index.cast %dg : i32 to index
+              %bn = index.assume %bv [range(%bv, 0, 255)] : index
+              view.atomic.reduce<addi> %c1, %h256[%bn] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+            }
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %d8, %rem8, %cnt8 = func.call @qsa_histogram_rank(%lds_h, %lds_st, %c256, %c1024, %rem10) : (buffer, buffer, index, index, i32) -> (i32, i32, i32)
+          %d8s = scalar.shli %d8, %c13 : i32
+          %fl18 = scalar.ori %fl10, %d8s : i32
+          %m18 = scf.for %it = [%c0_i to %c8_i step %c1_i](%m = %c0 : i32) -> (i32) unroll {
+            %pos = index.add %b0, %it : index
+            %vl = index.cmp ult, %pos, %complete : index
+            %k = vector.extract %p0[%it] : vector<8xi32> -> i32
+            %ge = scalar.cmpi uge, %k, %fl18 : i32
+            %kp = scalar.andi %vl, %ge : i1
+            %sh = index.cast %it : index to i32
+            %bt = scalar.shli %c1, %sh : i32
+            %ad = scf.select %kp, %bt, %c0 : i32
+            %nm = scalar.ori %m, %ad : i32
+            scf.yield %nm : i32
+          }
+          %c18 = scalar.ctpopi %m18 : i32
+          %t18 = kernel.workgroup.reduce<addi> %c18 : i32
+          scf.yield %m18, %t18 : i32, i32
+        } else {
+          scf.yield %m10, %tot0 : i32, i32
+        }
+        %cnt = scalar.ctpopi %mf : i32
+        %slot0 = kernel.workgroup.scan<addi> %cnt {direction = forward, mode = exclusive} : i32
+        %ok_lo = scalar.cmpi uge, %tot, %c512_w : i32
+        %ok_hi = scalar.cmpi ule, %tot, %c2048_w : i32
+        %ok = scalar.andi %ok_lo, %ok_hi : i1
+        scf.if %ok {
+          %um, %us = scf.while(%pend = %mf : i32, %sw = %slot0 : i32) -> (i32, i32) {
+            %more = scalar.cmpi ne, %pend, %c0 : i32
+            scf.condition %more, %pend, %sw : i1, i32, i32
+          } do(%pend: i32, %sw: i32) {
+            %bw = scalar.cttzi %pend : i32
+            %bv = index.cast %bw : i32 to index
+            %b = index.assume %bv [range(%bv, 0, 7)] : index
+            %pos = index.add %b0, %b : index
+            %id = index.cast %pos : index to i32
+            %kv = vector.extract %p0[%b] : vector<8xi32> -> i32
+            %sv = index.cast %sw : i32 to index
+            %sl = index.assume %sv [range(%sv, 0, 2047)] : index
+            view.store %kv, %surv_sc[%sl] : i32, view<2048xi32>
+            view.store %id, %surv_id[%sl] : i32, view<2048xi32>
+            %prev = scalar.subi %pend, %c1 : i32
+            %np = scalar.andi %pend, %prev : i32
+            %ns = scalar.addi %sw, %c1 : i32
+            scf.yield %np, %ns : i32, i32
+          }
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %ok, %tot : i1, i32
+      }
+
+      scf.if %fast_ok {
+        // Step 3: Exact in-LDS top-512 refinement + 2-scan ordered compaction!
+        %scnt_v = index.cast %scnt_w : i32 to index
+        %scnt = index.assume %scnt_v [range(%scnt_v, 512, 2048)] : index
+        %s0_ref = view.load %surv_sc[0] : view<2048xi32> -> i32
+        %i0 = index.mul %thread, %c2_i : index
+        %i1 = index.add %i0, %c1_i : index
+        %v0 = index.cmp ult, %i0, %scnt : index
+        %v1 = index.cmp ult, %i1, %scnt : index
+        %x0 = scf.if %v0 -> (i32) {
+          %k = view.load %surv_sc[%i0] : view<2048xi32> -> i32
+          %d = scalar.xori %k, %s0_ref : i32
+          scf.yield %d : i32
+        } else { scf.yield %c0 : i32 }
+        %x1 = scf.if %v1 -> (i32) {
+          %k = view.load %surv_sc[%i1] : view<2048xi32> -> i32
+          %d = scalar.xori %k, %s0_ref : i32
+          scf.yield %d : i32
+        } else { scf.yield %c0 : i32 }
+        %lx = scalar.ori %x0, %x1 : i32
+        %xor_all = kernel.workgroup.reduce<ori> %lx : i32
+
+        %c24 = scalar.constant 24 : i32
+        %c16 = scalar.constant 16 : i32
+        %c8 = scalar.constant 8 : i32
+        %m_hi8 = scalar.constant -16777216 : i32
+        %m_hi16 = scalar.constant -65536 : i32
+        %m_hi24 = scalar.constant -256 : i32
+
+        %xb3 = scalar.andi %xor_all, %m_hi8 : i32
+        %sb3 = scalar.cmpi eq, %xb3, %c0 : i32
+        %p3, %w3 = scf.if %sb3 -> (i32, i32) {
+          %p = scalar.andi %s0_ref, %m_hi8 : i32
+          scf.yield %p, %c512_w : i32, i32
+        } else {
+          %dg, %rk, %ct = func.call @qsa_narrow_lds_pass(%lds_a, %scnt, %lds_h, %lds_st, %c0, %c0, %c24, %c512_w) : (buffer, index, buffer, buffer, i32, i32, i32, i32) -> (i32, i32, i32)
+          %p = scalar.shli %dg, %c24 : i32
+          scf.yield %p, %rk : i32, i32
+        }
+        %xb2 = scalar.andi %xor_all, %m_hi16 : i32
+        %sb2 = scalar.cmpi eq, %xb2, %c0 : i32
+        %p2, %w2 = scf.if %sb2 -> (i32, i32) {
+          %p = scalar.andi %s0_ref, %m_hi16 : i32
+          scf.yield %p, %w3 : i32, i32
+        } else {
+          %dg, %rk, %ct = func.call @qsa_narrow_lds_pass(%lds_a, %scnt, %lds_h, %lds_st, %p3, %m_hi8, %c16, %w3) : (buffer, index, buffer, buffer, i32, i32, i32, i32) -> (i32, i32, i32)
+          %sh = scalar.shli %dg, %c16 : i32
+          %p = scalar.ori %p3, %sh : i32
+          scf.yield %p, %rk : i32, i32
+        }
+        %xb1 = scalar.andi %xor_all, %m_hi24 : i32
+        %sb1 = scalar.cmpi eq, %xb1, %c0 : i32
+        %p1, %w1 = scf.if %sb1 -> (i32, i32) {
+          %p = scalar.andi %s0_ref, %m_hi24 : i32
+          scf.yield %p, %w2 : i32, i32
+        } else {
+          %dg, %rk, %ct = func.call @qsa_narrow_lds_pass(%lds_a, %scnt, %lds_h, %lds_st, %p2, %m_hi16, %c8, %w2) : (buffer, index, buffer, buffer, i32, i32, i32, i32) -> (i32, i32, i32)
+          %sh = scalar.shli %dg, %c8 : i32
+          %p = scalar.ori %p2, %sh : i32
+          scf.yield %p, %rk : i32, i32
+        }
+        %d0, %ties_needed, %c0c = func.call @qsa_narrow_lds_pass(%lds_a, %scnt, %lds_h, %lds_st, %p1, %m_hi24, %c0, %w1) : (buffer, index, buffer, buffer, i32, i32, i32, i32) -> (i32, i32, i32)
+        %threshold = scalar.ori %p1, %d0 : i32
+
+        %k0 = scf.if %v0 -> (i32) {
+          %k = view.load %surv_sc[%i0] : view<2048xi32> -> i32
+          scf.yield %k : i32
+        } else { scf.yield %c0 : i32 }
+        %k1 = scf.if %v1 -> (i32) {
+          %k = view.load %surv_sc[%i1] : view<2048xi32> -> i32
+          scf.yield %k : i32
+        } else { scf.yield %c0 : i32 }
+        %g0c = scalar.cmpi ugt, %k0, %threshold : i32
+        %e0c = scalar.cmpi eq, %k0, %threshold : i32
+        %g1c = scalar.cmpi ugt, %k1, %threshold : i32
+        %e1c = scalar.cmpi eq, %k1, %threshold : i32
+        %gt0 = scalar.andi %v0, %g0c : i1
+        %eq0 = scalar.andi %v0, %e0c : i1
+        %gt1 = scalar.andi %v1, %g1c : i1
+        %eq1 = scalar.andi %v1, %e1c : i1
+        %eq0_i = scalar.extui %eq0 : i1 to i32
+        %eq1_i = scalar.extui %eq1 : i1 to i32
+        %eq_pair = scalar.addi %eq0_i, %eq1_i : i32
+        %eq_pre = kernel.workgroup.scan<addi> %eq_pair {direction = forward, mode = exclusive} : i32
+        %t0_ok = scalar.cmpi ult, %eq_pre, %ties_needed : i32
+        %t0_take = scalar.andi %eq0, %t0_ok : i1
+        %eq_pre1 = scalar.addi %eq_pre, %eq0_i : i32
+        %t1_ok = scalar.cmpi ult, %eq_pre1, %ties_needed : i32
+        %t1_take = scalar.andi %eq1, %t1_ok : i1
+        %ch0 = scalar.ori %gt0, %t0_take : i1
+        %ch1 = scalar.ori %gt1, %t1_take : i1
+        %ch0_i = scalar.extui %ch0 : i1 to i32
+        %ch1_i = scalar.extui %ch1 : i1 to i32
+        %ch_pair = scalar.addi %ch0_i, %ch1_i : i32
+        %ch_pre = kernel.workgroup.scan<addi> %ch_pair {direction = forward, mode = exclusive} : i32
+        scf.if %ch0 {
+          %id = view.load %surv_id[%i0] : view<2048xi32> -> i32
+          %sl_v = index.cast %ch_pre : i32 to index
+          %sl = index.assume %sl_v [range(%sl_v, 0, 511)] : index
+          view.store %id, %output[%token, %sl] : i32, view<[%tokens]x512xi32>
+        }
+        scf.if %ch1 {
+          %id = view.load %surv_id[%i1] : view<2048xi32> -> i32
+          %sl1_w = scalar.addi %ch_pre, %ch0_i : i32
+          %sl_v = index.cast %sl1_w : i32 to index
+          %sl = index.assume %sl_v [range(%sl_v, 0, 511)] : index
+          view.store %id, %output[%token, %sl] : i32, view<[%tokens]x512xi32>
+        }
+      } else {
+        %c24 = scalar.constant 24 : i32
+        %c16 = scalar.constant 16 : i32
+        %c8 = scalar.constant 8 : i32
+        %m_hi8 = scalar.constant -16777216 : i32
+        %m_hi16 = scalar.constant -65536 : i32
+        %m_hi24 = scalar.constant -256 : i32
+        %d3, %w2, %c3 = func.call @qsa_narrow_build(%scores, %score_origin, %blocks, %complete, %lds_h, %lds_st, %c256, %threads, %c0, %c0, %c24, %c0, %c512_w) : (buffer, offset, index, index, buffer, buffer, index, index, i32, i32, i32, i32, i32) -> (i32, i32, i32)
+        %p3 = scalar.shli %d3, %c24 : i32
+        %b2 = scalar.shrui %p3, %c16 : i32
+        %d2, %w1, %c2 = func.call @qsa_narrow_build(%scores, %score_origin, %blocks, %complete, %lds_h, %lds_st, %c256, %threads, %p3, %m_hi8, %c16, %b2, %w2) : (buffer, offset, index, index, buffer, buffer, index, index, i32, i32, i32, i32, i32) -> (i32, i32, i32)
+        %p2s = scalar.shli %d2, %c16 : i32
+        %p2 = scalar.ori %p3, %p2s : i32
+        %b1 = scalar.shrui %p2, %c8 : i32
+        %d1, %w0, %c1_f = func.call @qsa_narrow_build(%scores, %score_origin, %blocks, %complete, %lds_h, %lds_st, %c256, %threads, %p2, %m_hi16, %c8, %b1, %w1) : (buffer, offset, index, index, buffer, buffer, index, index, i32, i32, i32, i32, i32) -> (i32, i32, i32)
+        %p1s = scalar.shli %d1, %c8 : i32
+        %p1 = scalar.ori %p2, %p1s : i32
+        %d0, %ties_needed, %c0c = func.call @qsa_narrow_build(%scores, %score_origin, %blocks, %complete, %lds_h, %lds_st, %c256, %threads, %p1, %m_hi24, %c0, %p1, %w0) : (buffer, offset, index, index, buffer, buffer, index, index, i32, i32, i32, i32, i32) -> (i32, i32, i32)
+        %threshold = scalar.ori %p1, %d0 : i32
+        %chunk_step = index.mul %threads, %c8_i : index
+        %u1, %u2 = scf.for %cb = [%c0_i to %complete step %chunk_step](%st = %c0 : i32, %ss = %c0 : i32) -> (i32, i32) {
+          %base = index.mul %thread, %c8_i : index
+          %first = index.add %cb, %base : index
+          %vals = func.call @qsa_score_packet8(%scores, %score_origin, %blocks, %first, %complete) : (buffer, offset, index, index, index) -> (vector<8xi32>)
+          %gt, %eq = scf.for %it = [%c0_i to %c8_i step %c1_i](%g = %c0 : i32, %e = %c0 : i32) -> (i32, i32) unroll {
+            %k = vector.extract %vals[%it] : vector<8xi32> -> i32
+            %pos = index.add %first, %it : index
+            %v = index.cmp ult, %pos, %complete : index
+            %ab = scalar.cmpi ugt, %k, %threshold : i32
+            %sm = scalar.cmpi eq, %k, %threshold : i32
+            %cg = scalar.andi %v, %ab : i1
+            %ce = scalar.andi %v, %sm : i1
+            %sh = index.cast %it : index to i32
+            %bt = scalar.shli %c1, %sh : i32
+            %gb = scf.select %cg, %bt, %c0 : i32
+            %eb = scf.select %ce, %bt, %c0 : i32
+            %ng = scalar.ori %g, %gb : i32
+            %ne = scalar.ori %e, %eb : i32
+            scf.yield %ng, %ne : i32, i32
+          }
+          %ec = scalar.ctpopi %eq : i32
+          %ep = kernel.workgroup.scan<addi> %ec {direction = forward, mode = exclusive} : i32
+          %eb_v = scalar.addi %st, %ep : i32
+          %rm = scalar.subi %ties_needed, %eb_v : i32
+          %nn = scalar.maxsi %rm, %c0 : i32
+          %al = scalar.minui %nn, %ec : i32
+          %ct = func.call pure @qsa_first_set_bits(%eq, %al) : (i32, i32) -> (i32)
+          %ch = scalar.ori %gt, %ct : i32
+          %cc = scalar.ctpopi %ch : i32
+          %cp = kernel.workgroup.scan<addi> %cc {direction = forward, mode = exclusive} : i32
+          %sb = scalar.addi %ss, %cp : i32
+          %m1, %m2 = scf.while(%pm = %ch : i32, %sl = %sb : i32) -> (i32, i32) {
+            %more = scalar.cmpi ne, %pm, %c0 : i32
+            scf.condition %more, %pm, %sl : i1, i32, i32
+          } do(%pm: i32, %sl: i32) {
+            %bw = scalar.cttzi %pm : i32
+            %bv = index.cast %bw : i32 to index
+            %bi = index.assume %bv [range(%bv, 0, 7)] : index
+            %pos = index.add %first, %bi : index
+            %id = index.cast %pos : index to i32
+            %sv = index.cast %sl : i32 to index
+            %si = index.assume %sv [range(%sv, 0, 511)] : index
+            view.store %id, %output[%token, %si] : i32, view<[%tokens]x512xi32>
+            %p1 = scalar.subi %pm, %c1 : i32
+            %np = scalar.andi %pm, %p1 : i32
+            %ns = scalar.addi %sl, %c1 : i32
+            scf.yield %np, %ns : i32, i32
+          }
+          %ct_r = kernel.workgroup.reduce<addi> %ec : i32
+          %cs_r = kernel.workgroup.reduce<addi> %cc : i32
+          %nt = scalar.addi %st, %ct_r : i32
+          %ns = scalar.addi %ss, %cs_r : i32
+          scf.yield %nt, %ns : i32, i32
+        }
+      }
+    } else {
+      %count = index.assume %complete [range(%complete, 0, 512)] : index
+      scf.for %slot = [%thread to %count step %threads] {
+        %id = index.cast %slot : index to i32
+        view.store %id, %output[%token, %slot] : i32, view<[%tokens]x512xi32>
+      }
+    }
+  }
+  kernel.return
+}

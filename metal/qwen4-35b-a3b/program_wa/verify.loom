@@ -1,0 +1,165 @@
+// Target-authoritative speculative verification. Sampling selects the
+// accepted frontier before recurrent-state replay; accepted target hidden
+// rows remain available to the predictor catch-up stage.
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+command.decl @flash_next_body() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer)
+
+command.decl @flash_next_body_range(%outputs_only: i1, %begin: index, %end: index, %stream: i1) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer)
+
+command.decl @flash_next_output_head() launch(%parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer)
+
+kernel.decl @flash_next_capture_ids() launch(%epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset)
+
+command.decl @flash_next_commit_state() launch(%parameters: buffer, %prefix_parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer, %inputs: buffer)
+
+command.decl @flash_next_commit_state_split() launch(%parameters: buffer, %prefix_parameters: buffer, %l0_capture: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer, %inputs: buffer)
+
+func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
+
+kernel.decl @qwen38_accept_spans() launch(%mixed_inputs: index, %width: index, %token_capacity: index, %packet_capacity: index, %compact_capture: i1, %epoch: buffer, %inputs: buffer, %predictions: buffer, %committed: buffer, %replay: buffer, %results: buffer)
+
+// Target sampling remains authoritative. Speculative cache writes become
+// visible only through the accepted frontier; all non-page state commits from
+// captured inputs at their original packed token offsets. Caller-owned final
+// hidden rows and accepted offsets feed the predictor's catch-up stage.
+command.def @flash_next_verify_target(%stream: i1) launch(%parameters: buffer, %prefix_parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %committed: buffer, %results: buffer) {
+  %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %width = config.get @flash_next.verification_width : index
+  %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+  %capture_stride = index.constant 518148 : offset
+  %word_bytes = index.constant 4 : offset
+  %capture_bytes = index.scale %cap_slots, %capture_stride : index, offset -> offset
+  %prediction_bytes = index.scale %tokens, %word_bytes : index, offset -> offset
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %header_bytes = index.constant 12 : offset
+  %descriptor_stride = index.constant 24 : offset
+  %descriptor_bytes = index.scale %packet_capacity, %descriptor_stride : index, offset -> offset
+  %replay_bytes = index.add %header_bytes, %descriptor_bytes : offset
+  %capture = buffer.alloca<global> align(256) %capture_bytes : buffer
+  %predictions = buffer.alloca<global> align(256) %prediction_bytes : buffer
+  %replay = buffer.alloca<global> align(256) %replay_bytes : buffer
+  %ids_prefix = index.constant 518144 : offset
+  %ids_origin = index.scale %cap_slots, %ids_prefix : index, offset -> offset
+  kernel.launch @flash_next_capture_ids(%epoch, %input_tokens, %capture, %ids_origin) : (buffer, buffer, buffer, offset)
+  scf.if %stream {
+    %outputs_only = scalar.constant false : i1
+    %begin = index.constant 0 : index
+    %split = index.constant 1 : index
+    %end = index.constant 40 : index
+    command.launch @flash_next_body_range[%outputs_only, %begin, %split, %stream](%prefix_parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @flash_next_body_range[%outputs_only, %split, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    command.launch @flash_next_body(%parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.launch @flash_next_output_head(%parameters, %epoch, %residual, %predictions) : (buffer, buffer, buffer, buffer)
+  kernel.launch @qwen38_accept_spans(%mixed_inputs, %width, %tokens, %packet_capacity, %compact, %epoch, %input_tokens, %predictions, %committed, %replay, %results) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @flash_next_commit_state(%parameters, %prefix_parameters, %capture, %replay, %rows, %state, %input_tokens) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @flash_next_verify() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %committed: buffer, %results: buffer) {
+  %stream = scalar.constant false : i1
+  command.launch @flash_next_verify_target[%stream](%parameters, %parameters, %residual, %epoch, %rows, %state, %input_tokens, %committed, %results) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Streaming stages retain the same prefix and suffix weight domains as normal
+// decoding. Capture and accepted-prefix replay stay inside one verification.
+command.def public @flash_next_verify_stream() launch(%parameters: buffer, %prefix_parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %committed: buffer, %results: buffer) {
+  %stream = scalar.constant true : i1
+  command.launch @flash_next_verify_target[%stream](%parameters, %prefix_parameters, %residual, %epoch, %rows, %state, %input_tokens, %committed, %results) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Split speculative verify prefix (Layer 0 only): runs concurrently with PLE
+// read_indirect I/O, storing Layer-0 GDN capture in the disjoint tail slice of
+// %residual (via @flash_next.l0_capture_in_residual = 1) so @join(%ready) never stalls Layer 0.
+command.def public @flash_next_verify_prefix() launch(%prefix_parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %results: buffer) {
+  %outputs_only = scalar.constant false : i1
+  %stream = scalar.constant true : i1
+  %begin = index.constant 0 : index
+  %split = index.constant 1 : index
+  command.launch @flash_next_body_range[%outputs_only, %begin, %split, %stream](%prefix_parameters, %residual, %epoch, %rows, %state, %input_tokens, %residual) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Split speculative verify suffix (Layers 1..39 + head + accept + commit_state):
+// joins after PLE read_indirect completes, reads Layer-0 GDN capture from the
+// disjoint tail slice of %residual, and executes 0-ULP identically to
+// @flash_next_verify_stream.
+command.def public @flash_next_verify_suffix() launch(%parameters: buffer, %prefix_parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %committed: buffer, %results: buffer) {
+  %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %width = config.get @flash_next.verification_width : index
+  %cap_slots, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+  %capture_stride = index.constant 518148 : offset
+  %word_bytes = index.constant 4 : offset
+  %capture_bytes = index.scale %cap_slots, %capture_stride : index, offset -> offset
+  %prediction_bytes = index.scale %tokens, %word_bytes : index, offset -> offset
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %header_bytes = index.constant 12 : offset
+  %descriptor_stride = index.constant 24 : offset
+  %descriptor_bytes = index.scale %packet_capacity, %descriptor_stride : index, offset -> offset
+  %replay_bytes = index.add %header_bytes, %descriptor_bytes : offset
+  %capture = buffer.alloca<global> align(256) %capture_bytes : buffer
+  %predictions = buffer.alloca<global> align(256) %prediction_bytes : buffer
+  %replay = buffer.alloca<global> align(256) %replay_bytes : buffer
+  %ids_prefix = index.constant 518144 : offset
+  %ids_origin = index.scale %cap_slots, %ids_prefix : index, offset -> offset
+  kernel.launch @flash_next_capture_ids(%epoch, %input_tokens, %capture, %ids_origin) : (buffer, buffer, buffer, offset)
+  %outputs_only = scalar.constant false : i1
+  %stream = scalar.constant true : i1
+  %split = index.constant 1 : index
+  %end = index.constant 40 : index
+  command.launch @flash_next_body_range[%outputs_only, %split, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @flash_next_output_head(%parameters, %epoch, %residual, %predictions) : (buffer, buffer, buffer, buffer)
+  kernel.launch @qwen38_accept_spans(%mixed_inputs, %width, %tokens, %packet_capacity, %compact, %epoch, %input_tokens, %predictions, %committed, %replay, %results) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @flash_next_commit_state_split(%parameters, %prefix_parameters, %residual, %capture, %replay, %rows, %state, %input_tokens) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Known-only streaming suffix (layers 1..47 + output head + acceptance) for
+// pure-prefill epochs in vision-mtp (%verifies == 0). Layer 0 runs separately
+// via @flash_next_ple_prefix overlapped with PLE read_indirect I/O; compiled
+// with verification_width = 0 so all capture ops and %capture (3..12 GiB) are
+// statically erased and zero empty commit_state dispatches run, while still
+// preserving full final %residual (outputs_only = false) for %warm_stage and
+// publishing identical %committed + %results feedback bank for continuations.
+command.def public @flash_next_verify_known_suffix() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %committed: buffer, %results: buffer) {
+  %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
+  %tokens = config.get @flash_next.token_count : index
+  %c1_width = index.constant 1 : index
+  %word_bytes = index.constant 4 : offset
+  %prediction_bytes = index.scale %tokens, %word_bytes : index, offset -> offset
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %header_bytes = index.constant 12 : offset
+  %descriptor_stride = index.constant 24 : offset
+  %descriptor_bytes = index.scale %packet_capacity, %descriptor_stride : index, offset -> offset
+  %replay_bytes = index.add %header_bytes, %descriptor_bytes : offset
+  %predictions = buffer.alloca<global> align(256) %prediction_bytes : buffer
+  %replay = buffer.alloca<global> align(256) %replay_bytes : buffer
+  %outputs_only = scalar.constant false : i1
+  %stream = scalar.constant true : i1
+  %split = index.constant 1 : index
+  %end = index.constant 40 : index
+  command.launch @flash_next_body_range[%outputs_only, %split, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %residual) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @flash_next_output_head(%parameters, %epoch, %residual, %predictions) : (buffer, buffer, buffer, buffer)
+  %no_compact = scalar.constant false : i1
+  kernel.launch @qwen38_accept_spans(%mixed_inputs, %c1_width, %tokens, %packet_capacity, %no_compact, %epoch, %input_tokens, %predictions, %committed, %replay, %results) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

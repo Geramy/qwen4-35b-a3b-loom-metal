@@ -1,0 +1,147 @@
+// Accepted-prefix replay for non-page state. Captured transition inputs advance
+// GDN and PLE histories only for accepted speculative spans; already
+// committed spans are absent from the replay packet.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+config.decl @flash_next.gdn_k_heads : %value: index where [range(%value, 1, 64)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
+
+func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
+
+kernel.decl @gdn_commit_clear_counters() launch(%counters: buffer)
+
+kernel.decl @gdn_commit_fused() launch(%span: buffer, %origins: buffer, %layer_ordinal: index, %state_origin: offset, %history_origin: offset, %qkv: buffer, %conv_weight: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer, %counters: buffer)
+
+kernel.decl @flash_next_commit_ple_history() launch(%history_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %arena: buffer)
+
+kernel.decl @flash_next_ple_publish_history_commit() launch(%history_origin: offset, %epoch: buffer, %rows: buffer, %tokens: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_tail_commit() launch(%tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_coordinates_commit() launch(%source_capacity: index, %origin_capacity: index, %coordinate_origin: offset, %inputs: buffer, %origins: buffer, %tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+// Single-launch fused state-only GDN commit (0-ULP identical to convolve+recur,
+// zero global %convolved/%inverse_norm/%output scratch, all 30 layers concurrent).
+command.def @flash_next_commit_gdn(%layer: index, %ordinal: index, %base_offset: offset) launch(%parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %counters: buffer, %state: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %width = config.get @flash_next.verification_width : index
+  %capacity, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+  %transition_stride = index.constant 16640 : offset
+  %qkv_stride = index.constant 16384 : offset
+  %gate_stride = index.constant 128 : offset
+  %layer_bytes = index.scale %capacity, %transition_stride : index, offset -> offset
+  %qkv_bytes = index.scale %capacity, %qkv_stride : index, offset -> offset
+  %gate_bytes = index.scale %capacity, %gate_stride : index, offset -> offset
+  %qkv_rel = index.scale %ordinal, %layer_bytes : index, offset -> offset
+  %qkv_origin = index.add %base_offset, %qkv_rel : offset
+  %alpha_origin = index.add %qkv_origin, %qkv_bytes : offset
+  %beta_origin = index.add %alpha_origin, %gate_bytes : offset
+  %qkv = buffer.view %capture[%qkv_origin] : buffer -> view<[%capacity]x8192xbf16>
+  %alpha = buffer.view %capture[%alpha_origin] : buffer -> view<[%capacity]x32xf32>
+  %beta = buffer.view %capture[%beta_origin] : buffer -> view<[%capacity]x32xf32>
+  %state_stride = index.constant 2146304 : offset
+  %history_offset = index.constant 2097152 : offset
+  %state_origin = index.scale %ordinal, %state_stride : index, offset -> offset
+  %history_origin = index.add %state_origin, %history_offset : offset
+  %conv_weight = command.parameter %parameters, "blk.{}.ssm_conv1d.weight"[%layer] : view<8192x4xf32>
+  %a = command.parameter %parameters, "blk.{}.ssm_a"[%layer] : view<32xf32>
+  %bias = command.parameter %parameters, "blk.{}.ssm_dt.bias"[%layer] : view<32xf32>
+  kernel.launch @gdn_commit_fused(%replay, %rows, %ordinal, %state_origin, %history_origin, %qkv, %conv_weight, %alpha, %beta, %a, %bias, %state, %counters) : (buffer, buffer, index, offset, offset, view<[%capacity]x8192xbf16>, view<8192x4xf32>, view<[%capacity]x32xf32>, view<[%capacity]x32xf32>, view<32xf32>, view<32xf32>, buffer, buffer)
+  command.return
+}
+
+// Layer zero belongs to the independent prefix weight domain when streaming.
+// Resident execution supplies its single domain for both operands.
+command.def @flash_next_commit_state_impl(%l0_base_offset: offset) launch(%parameters: buffer, %prefix_parameters: buffer, %l0_capture: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer, %inputs: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %width = config.get @flash_next.verification_width : index
+  %k_heads = config.get @flash_next.gdn_k_heads : index
+  %capacity, %compact = func.call pure @flash_next_capture_capacity(%tokens, %spans, %width) : (index, index, index) -> (index, i1)
+  %c30 = index.constant 30 : index
+  %counter_layer = index.mul %spans, %k_heads : index
+  %counter_words = index.mul %c30, %counter_layer : index
+  %word_bytes = index.constant 4 : offset
+  %counter_bytes = index.scale %counter_words, %word_bytes : index, offset -> offset
+  %counters = buffer.alloca<global> align(256) %counter_bytes : buffer
+  kernel.launch @gdn_commit_clear_counters(%counters) : (buffer)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %z_off = index.constant 0 : offset
+  %groups = index.constant 10 : index
+  command.concurrent {
+    scf.for %group = [%c0 to %groups step %c1] unroll {
+      %layer0 = index.mul %group, %c4 : index
+      %layer1 = index.add %layer0, %c1 : index
+      %layer2 = index.add %layer0, %c2 : index
+      %ordinal0 = index.mul %group, %c3 : index
+      %ordinal1 = index.add %ordinal0, %c1 : index
+      %ordinal2 = index.add %ordinal0, %c2 : index
+      %first = index.cmp eq, %group, %c0 : index
+      scf.if %first {
+        command.launch @flash_next_commit_gdn[%layer0, %ordinal0, %l0_base_offset](%prefix_parameters, %l0_capture, %replay, %rows, %counters, %state) : [index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+      } else {
+        command.launch @flash_next_commit_gdn[%layer0, %ordinal0, %z_off](%parameters, %capture, %replay, %rows, %counters, %state) : [index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+      }
+      command.launch @flash_next_commit_gdn[%layer1, %ordinal1, %z_off](%parameters, %capture, %replay, %rows, %counters, %state) : [index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+      command.launch @flash_next_commit_gdn[%layer2, %ordinal2, %z_off](%parameters, %capture, %replay, %rows, %counters, %state) : [index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+    %ple_prefix = index.constant 499200 : offset
+    %id_prefix = index.constant 518144 : offset
+    %ple_capture_origin = index.scale %capacity, %ple_prefix : index, offset -> offset
+    %id_capture_origin = index.scale %capacity, %id_prefix : index, offset -> offset
+    %ple = buffer.view %capture[%ple_capture_origin] : buffer -> view<[%capacity]x8192xbf16>
+    %ids = buffer.view %capture[%id_capture_origin] : buffer -> view<[%capacity]xi32>
+    %token_history = index.constant 64389120 : offset
+    %conv_history = index.constant 64389376 : offset
+    kernel.launch @flash_next_ple_publish_history_commit(%token_history, %replay, %rows, %ids, %state) : (offset, buffer, buffer, view<[%capacity]xi32>, buffer)
+    kernel.launch @flash_next_commit_ple_history(%conv_history, %replay, %rows, %ple, %state) : (offset, buffer, buffer, view<[%capacity]x8192xbf16>, buffer)
+    %qsa_prefix = index.constant 515584 : offset
+    %raw_stride = index.constant 256 : offset
+    %qsa_base = index.scale %capacity, %qsa_prefix : index, offset -> offset
+    %qsa_bytes = index.scale %capacity, %raw_stride : index, offset -> offset
+    %tail_base = index.constant 64536832 : offset
+    %tail_stride = index.constant 768 : offset
+    %coordinate_origin = index.constant 64544512 : offset
+    %final_ordinal = index.constant 9 : index
+    scf.for %ordinal = [%c0 to %groups step %c1] unroll {
+      %raw_relative = index.scale %ordinal, %qsa_bytes : index, offset -> offset
+      %raw_origin = index.add %qsa_base, %raw_relative : offset
+      %raw = buffer.view %capture[%raw_origin] : buffer -> view<[%capacity]x128xbf16>
+      %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
+      %tail_origin = index.add %tail_base, %tail_relative : offset
+      %final = index.cmp eq, %ordinal, %final_ordinal : index
+      scf.if %final {
+        kernel.launch @qsa_publish_coordinates_commit(%tokens, %tokens, %coordinate_origin, %inputs, %replay, %tail_origin, %replay, %rows, %raw, %state) : (index, index, offset, buffer, buffer, offset, buffer, buffer, view<[%capacity]x128xbf16>, buffer)
+      } else {
+        kernel.launch @qsa_publish_tail_commit(%tail_origin, %replay, %rows, %raw, %state) : (offset, buffer, buffer, view<[%capacity]x128xbf16>, buffer)
+      }
+    }
+  }
+  command.return
+}
+
+command.def public @flash_next_commit_state() launch(%parameters: buffer, %prefix_parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer, %inputs: buffer) {
+  %z_off = index.constant 0 : offset
+  command.launch @flash_next_commit_state_impl[%z_off](%parameters, %prefix_parameters, %capture, %capture, %replay, %rows, %state, %inputs) : [offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @flash_next_commit_state_split() launch(%parameters: buffer, %prefix_parameters: buffer, %l0_capture: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer, %inputs: buffer) {
+  %pkt = config.get @qwen38.packet_capacity : index
+  %l0_off = func.call pure @flash_next_l0_capture_origin(%pkt) : (index) -> (offset)
+  command.launch @flash_next_commit_state_impl[%l0_off](%parameters, %prefix_parameters, %l0_capture, %capture, %replay, %rows, %state, %inputs) : [offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

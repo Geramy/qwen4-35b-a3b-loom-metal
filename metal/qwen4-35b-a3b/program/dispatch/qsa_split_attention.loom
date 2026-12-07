@@ -1,0 +1,63 @@
+// Flash-Next qsa split attention & MALL-coherent long-context prefill composition.
+// The prepared stage supplies capacities and parameter bindings; these
+// commands own intermediate buffers and ordered device launches.
+
+config.decl @flash_next.heads : %value: index where [range(%value, 4, 64), multiple_of(%value, 4)]
+config.decl @flash_next.kv_heads : %value: index where [range(%value, 1, 32)]
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 4)]
+config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
+
+kernel.decl @qsa_attention_merge(%query_count: index) launch(%span: buffer, %query_gate: buffer, %partial_buffer: buffer, %output: buffer)
+
+kernel.decl @qsa_attention_partial(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+kernel.decl @qsa_attention_partial_tops(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+
+kernel.decl @qsa_attention_partial_pair(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+
+kernel.decl @qsa_attention_prefill(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+kernel.decl @qsa_attention_prefill_b256(%query_count: index) launch(%key_origin: offset, %value_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer)
+
+command.def public @qsa_split_attention(%query_count: index, %maximum_queries: index, %key_origin: offset, %value_origin: offset) launch(%span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer) {
+  %q_heads = config.get @flash_next.heads : index
+  %kv_heads = config.get @flash_next.kv_heads : index
+  %dot_pkt = config.get @flash_next.dot_packet : index
+  %wide_st = config.get @flash_next.wide_stage : index
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %head_partial_bytes = index.constant 16512 : offset
+  %partial_row_bytes = index.scale %q_heads, %head_partial_bytes : index, offset -> offset
+  %partial_bytes = index.scale %maximum_queries, %partial_row_bytes : index, offset -> offset
+  %partials = buffer.alloca<global> align(16) %partial_bytes : buffer
+  %is_gen_pkt = index.cmp eq, %dot_pkt, %c0 : index
+  %is_single_pkt = index.cmp eq, %dot_pkt, %c2 : index
+  %is_wide = index.cmp ne, %wide_st, %c0 : index
+  %c3_r16 = index.constant 3 : index
+  %is_dp3_r16 = index.cmp eq, %dot_pkt, %c3_r16 : index
+  %skip_r16 = scalar.ori %is_gen_pkt, %is_single_pkt : i1
+  %skip0 = scalar.ori %skip_r16, %is_dp3_r16 : i1
+  %skip_pair = scalar.ori %skip0, %is_wide : i1
+  scf.if %skip_pair {
+    kernel.launch @qsa_attention_partial_tops[%query_count](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %q_per_kv = index.div %q_heads, %kv_heads : index
+    %is_gqa8 = index.cmp eq, %q_per_kv, %c8 : index
+    scf.if %is_gqa8 {
+      %multi_q = index.cmp uge, %query_count, %c8 : index
+      %pair_q = scf.select %multi_q, %query_count, %c0 : index
+      %single_q = scf.select %multi_q, %c0, %query_count : index
+      kernel.launch @qsa_attention_partial_pair[%pair_q](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @qsa_attention_partial_tops[%single_q](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @qsa_attention_partial_tops[%query_count](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  }
+  kernel.launch @qsa_attention_merge[%query_count](%span, %query_gate, %partials, %output) : [index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @qsa_prefill_attention(%workload_count: index, %key_origin: offset, %value_origin: offset) launch(%span: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %query_gate: buffer, %arena: buffer, %selected_blocks: buffer, %output: buffer) {
+  kernel.launch @qsa_attention_prefill_b256[%workload_count](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %output) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

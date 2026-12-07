@@ -1,0 +1,57 @@
+// Metal provider of the full-vocabulary Q6_K head for one live output row
+// (Qwen4-35B-A3B UD-Q4_K_XL output.weight [2048, 248320], 1680 B/row).
+//
+// The head's WMMA kernels pad every launch to 16 output rows. On Metal the
+// 16x16x16 product runs on simdgroup_matrix, whose throughput cannot carry the
+// padded shape at decode: 2 x 16 x 2048 x 248320 = 1.63e10 FLOP per token
+// needs at least 1.5 ms at the 10.83 TFLOPS simdgroup peak, against a 0.77 ms
+// weight-streaming floor. A dot product per vocabulary row has no padded rows,
+// so one live row costs only the stream. This kernel is that dot product: one
+// wave per vocabulary row over @head_q6k_dot_row_m1, the packed-u32 row dot of
+// the draft-vocabulary heads, for all 248320 rows. The launch contract is the
+// WMMA kernels', and zero live rows launch no workgroups.
+
+func.decl pure @flash_next_output_capacity() -> (index)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @flash_next_store_logit(%expanded: i1, %rows: index, %row: index, %id: index, %sum: f32, %output: buffer)
+
+func.decl @head_q6k_dot_row_m1(%x_rows: index, %tok: index, %vocab_row: index, %lane: index, %input: buffer, %weight: buffer) -> (f32)
+
+metal.target<apple9> @head_q6_k_dot_metal {subgroup_size = 32}
+
+kernel.def target(@head_q6_k_dot_metal) @head_q6_k_dot_m1(%live_rows: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  // 248320 rows / 8 waves per workgroup.
+  %c31040 = index.constant 31040 : index
+  %active = index.cmp ugt, %live_rows, %c0 : index
+  %groups = scf.select %active, %c31040, %c0 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%expanded: i1, %x_rows: index, %epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %count = func.call readonly @flash_next_token_count(%epoch, %rows) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %has_work = index.cmp ugt, %count, %c0 : index
+  scf.if %has_work {
+    %input, %weight, %output = buffer.assume.noalias %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer
+    %xr = index.assume %x_rows [range(%x_rows, 16, 32768)] : index
+    %group = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %c1 = index.constant 1 : index
+    %c8 = index.constant 8 : index
+    %col = index.madd %group, %c8, %wave : index
+    %id = index.assume %col [range(%col, 0, 248319)] : index
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.for %tok = [%c0 to %count step %c1] {
+      %sum = func.call @head_q6k_dot_row_m1(%xr, %tok, %id, %lane, %input, %weight) : (index, index, index, index, buffer, buffer) -> (f32)
+      scf.if %leader {
+        func.call @flash_next_store_logit(%expanded, %rows, %tok, %id, %sum, %output) : (i1, index, index, index, f32, buffer)
+      }
+    }
+  }
+  kernel.return
+}

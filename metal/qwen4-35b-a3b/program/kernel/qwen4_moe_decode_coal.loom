@@ -1,0 +1,157 @@
+// Unified 0.000-ULP Routed MoE decode entries for Qwen4-35B-A3B (Dev Push #8).
+// All M=1..4096 paths execute the exact same F16 WMMA + f32_deq=true / w32 Q6_K
+// arithmetic as @q4_moe_{gate,down}_* in qwen4_moe_prefill.loom (0-ULP bitwise).
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.moe.hidden_size : %value: index where [range(%value, 256, 16384)]
+config.decl @flash_next.moe.expert_count : %value: index where [range(%value, 1, 512)]
+config.decl @flash_next.moe.ffn_size : %value: index where [range(%value, 128, 8192)]
+config.decl @flash_next.moe.top_k : %value: index where [range(%value, 1, 16)]
+
+metal.target<apple9> @q4_dc_w32 {subgroup_size = 32}
+
+func.decl @flash_next_token_count(%span: buffer, %capacity: index) -> (index)
+func.decl pure inline @q4_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
+func.decl inline @q4_moe_gate_qk(%q5: i1, %f32_deq: i1, %m1_lds: i1, %input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+func.decl inline @q4_moe_down_q5k(%f32_deq: i1, %m1_lds: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+func.decl inline @q4_moe_down_q6k_w32(%m1_lds: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+// Build an 8-record workgroup-local tasks table for M=1 directly from ids[0, 0..7]
+// so M=1 invokes the exact same @q4_moe_{gate_qk,down_q5k,down_q6k_w32} body as M>=2.
+func.def inline @q4_m1_fill_tasks(%span: buffer, %ids: buffer, %tasks: buffer) {
+  %capacity = config.get @flash_next.token_count : index
+  %top_k = config.get @flash_next.moe.top_k : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c128 = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %records_origin = index.constant 4 : offset
+  %rcap = index.constant 8 : index
+  %end = func.call @flash_next_token_count(%span, %capacity) : (buffer, index) -> (index)
+  %live = index.cmp ugt, %end, %c0 : index
+  %tid = kernel.workitem.id<x> : index
+  %is_t0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is_t0 {
+    %hdr = buffer.view %tasks[%origin] : buffer -> view<1xi32>
+    %c0_32 = scalar.constant 0 : i32
+    %tk_32 = index.cast %top_k : index to i32
+    %cnt_32 = scf.select %live, %tk_32, %c0_32 : i32
+    view.store %cnt_32, %hdr[0] : i32, view<1xi32>
+  }
+  %is_slot = index.cmp ult, %tid, %top_k : index
+  %do_slot = scalar.andi %live, %is_slot : i1
+  scf.if %do_slot {
+    %iv = buffer.view %ids[%origin] : buffer -> view<[%capacity]x[%top_k]xi32>
+    %recs = buffer.view %tasks[%records_origin] : buffer -> view<[%rcap]x130xi32>
+    %s_ok = index.assume %tid [ge(%tid, 0), lt(%tid, %top_k)] : index
+    %rec_ok = index.assume %tid [ge(%tid, 0), lt(%tid, %rcap)] : index
+    %exp = view.load %iv[%c0, %s_ok] : view<[%capacity]x[%top_k]xi32> -> i32
+    %one32 = scalar.constant 1 : i32
+    %slot32 = index.cast %s_ok : index to i32
+    view.store %exp, %recs[%rec_ok, 0] : i32, view<[%rcap]x130xi32>
+    view.store %one32, %recs[%rec_ok, 1] : i32, view<[%rcap]x130xi32>
+    view.store %slot32, %recs[%rec_ok, 2] : i32, view<[%rcap]x130xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_gate_coal_m1_q4k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c64 = index.constant 64 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c64, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%span: buffer, %input: buffer, %ids: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %tbytes = index.constant 4164 : offset
+  %tasks = buffer.alloca<workgroup> align(16) %tbytes : buffer
+  func.call @q4_m1_fill_tasks(%span, %ids, %tasks) : (buffer, buffer, buffer)
+  %f = scalar.constant false : i1 %tr = scalar.constant true : i1
+  func.call @q4_moe_gate_qk(%f, %tr, %tr, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_gate_coal_m1_q5k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c64 = index.constant 64 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c64, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%span: buffer, %input: buffer, %ids: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %tbytes = index.constant 4164 : offset
+  %tasks = buffer.alloca<workgroup> align(16) %tbytes : buffer
+  func.call @q4_m1_fill_tasks(%span, %ids, %tasks) : (buffer, buffer, buffer)
+  %tr = scalar.constant true : i1
+  func.call @q4_moe_gate_qk(%tr, %tr, %tr, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_gate_coal_q4k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c1024 = index.constant 1024 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c1024, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%input: buffer, %tasks: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %f = scalar.constant false : i1 %tr = scalar.constant true : i1
+  func.call @q4_moe_gate_qk(%f, %tr, %f, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_gate_coal_q5k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c1024 = index.constant 1024 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c1024, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%input: buffer, %tasks: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %tr = scalar.constant true : i1 %fl = scalar.constant false : i1
+  func.call @q4_moe_gate_qk(%tr, %tr, %fl, %input, %tasks, %gate, %up, %output) : (i1, i1, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_down_coal_q5k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c1024 = index.constant 1024 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c1024, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%input: buffer, %tasks: buffer, %weight: buffer, %output: buffer) {
+  %tr = scalar.constant true : i1 %fl = scalar.constant false : i1
+  func.call @q4_moe_down_q5k(%tr, %fl, %input, %tasks, %weight, %output) : (i1, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_down_coal_q6k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c1024 = index.constant 1024 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c1024, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%input: buffer, %tasks: buffer, %weight: buffer, %output: buffer) {
+  %fl = scalar.constant false : i1
+  func.call @q4_moe_down_q6k_w32(%fl, %input, %tasks, %weight, %output) : (i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_down_coal_m1_q5k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c128, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%span: buffer, %input: buffer, %ids: buffer, %weight: buffer, %output: buffer) {
+  %tbytes = index.constant 4164 : offset
+  %tasks = buffer.alloca<workgroup> align(16) %tbytes : buffer
+  func.call @q4_m1_fill_tasks(%span, %ids, %tasks) : (buffer, buffer, buffer)
+  %tr = scalar.constant true : i1
+  func.call @q4_moe_down_q5k(%tr, %tr, %input, %tasks, %weight, %output) : (i1, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@q4_dc_w32) @q4_down_coal_m1_q6k(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %wgs = scf.select %live, %c128, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%span: buffer, %input: buffer, %ids: buffer, %weight: buffer, %output: buffer) {
+  %tbytes = index.constant 4164 : offset
+  %tasks = buffer.alloca<workgroup> align(16) %tbytes : buffer
+  func.call @q4_m1_fill_tasks(%span, %ids, %tasks) : (buffer, buffer, buffer)
+  %tr = scalar.constant true : i1
+  func.call @q4_moe_down_q6k_w32(%tr, %input, %tasks, %weight, %output) : (i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}

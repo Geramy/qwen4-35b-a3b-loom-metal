@@ -1,0 +1,168 @@
+// Flash-Next routing command composition (Qwen4-35B-A3B: 256 experts, top-8, H=2048).
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 4)]
+
+kernel.decl @q4_route_c8_le4(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+kernel.decl @route_project_single(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+
+kernel.decl @q4_route_wmma_small(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+
+kernel.decl @q4_route_matrix(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+kernel.decl @q4_route_matrix_ks4(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+kernel.decl @q4_route_matrix_tops(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+
+func.decl pure @q4_route_rows(%rows: index) -> (index, index)
+
+command.def public @route_project(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer) {
+  %dp = config.get @flash_next.dot_packet : index
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %is_narrow = index.cmp ne, %dp, %c0 : index
+  scf.if %is_narrow {
+    // dot_packet != 0 (M<=16): 0 dead @q4_route_matrix launches!
+    // dot_packet == 2|3 (M<=4, 0-LDS shared_le15): 88-VGPR 512B-coalesced @q4_route_c8_le4 (+37-50% faster!)
+    // dot_packet == 1|4 (M=5..16, 9KiB-LDS shared_m9_16): 8KiB-LDS @q4_route_wmma_small (0 WGP LDS contention!)
+    %is_dp2 = index.cmp eq, %dp, %c2 : index
+    %is_dp3 = index.cmp eq, %dp, %c3 : index
+    %is_le4 = scalar.ori %is_dp2, %is_dp3 : i1
+    scf.if %is_le4 {
+      kernel.launch @route_project_single[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @q4_route_wmma_small[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  } else {
+    kernel.launch @q4_route_matrix_tops[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+kernel.decl @route_top10(%active_rows: index) launch(%span_arg: buffer, %logits_arg: buffer, %ids_arg: buffer, %weights_arg: buffer)
+
+kernel.decl @q4_route_zero_counter(%enabled: i1) launch(%counter_arg: buffer)
+
+kernel.decl @q4_route_fused_top10(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer, %ids_arg: buffer, %weights_arg: buffer, %counter_arg: buffer)
+
+func.decl pure @flash_next_shared_overlap() -> (i1)
+
+command.decl @flash_next_shared_expert_gate_up(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %shared_hidden: buffer)
+
+command.decl @flash_next_shared_expert_down(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %shared_hidden: buffer, %shared: buffer)
+
+command.def public @flash_next_route(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %row_bytes = index.constant 1024 : offset
+  %bytes = index.scale %tokens, %row_bytes : index, offset -> offset
+  %logits = buffer.alloca<global> align(256) %bytes : buffer
+  %route_weight = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<256x2048xf32>
+  %shared_weight = command.parameter %parameters, "blk.{}.ffn_gate_inp_shexp.weight"[%layer] : view<2048xf32>
+  %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
+  %dp_r = config.get @flash_next.dot_packet : index
+  %c0_r = index.constant 0 : index
+  %is_narrow_r = index.cmp ne, %dp_r, %c0_r : index
+  %narrow_overlap = scalar.andi %overlap, %is_narrow_r : i1
+  scf.if %narrow_overlap {
+    // Decode Stage-1 FFN pipeline (dot_packet != 0, 0.000-ULP):
+    // Overlap (route_project -> route_top10) concurrently with shared_gate_up,
+    // eliminating 40 serial barriers/pass between shared_gate_up and route_top10!
+    // shared_expert_down moves into @flash_next_experts alongside routed MoE.
+    command.concurrent {
+      command.serial {
+        command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+        kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+      }
+      command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+    }
+  } else {
+    scf.if %overlap {
+      command.concurrent {
+        command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+        command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+      }
+    } else {
+      command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+    }
+    command.concurrent {
+      kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+      command.serial {
+        scf.if %overlap {
+          command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+        }
+      }
+    }
+  }
+  command.return
+}
+
+
+command.def public @flash_next_route_cnt(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %cnt_buf: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %row_bytes = index.constant 1024 : offset
+  %bytes = index.scale %tokens, %row_bytes : index, offset -> offset
+  %logits = buffer.alloca<global> align(256) %bytes : buffer
+  %route_weight = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<256x2048xf32>
+  %shared_weight = command.parameter %parameters, "blk.{}.ffn_gate_inp_shexp.weight"[%layer] : view<2048xf32>
+  %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
+  %dp_r = config.get @flash_next.dot_packet : index
+  %c0_r = index.constant 0 : index
+  %c2_r = index.constant 2 : index
+  %c3_r = index.constant 3 : index
+  %c64_r = index.constant 64 : index
+  %is_dp2 = index.cmp eq, %dp_r, %c2_r : index
+  %is_dp3 = index.cmp eq, %dp_r, %c3_r : index
+  %is_le4_dp = scalar.ori %is_dp2, %is_dp3 : i1
+  %le64_r = index.cmp ule, %workload_count, %c64_r : index
+  %use_fused_0 = scalar.andi %is_le4_dp, %le64_r : i1
+  %use_fused = scalar.andi %overlap, %use_fused_0 : i1
+  %is_narrow_r = index.cmp ne, %dp_r, %c0_r : index
+  %narrow_overlap = scalar.andi %overlap, %is_narrow_r : i1
+  scf.if %use_fused {
+    // dot_packet == 2|3 (M<=4 decode: dec_ud, dec_ball, dec32k, dec128k):
+    // 1-launch 64-VGPR vec4 @q4_route_fused_top10 || shared_gate_up (eliminates 39 route_top10 launches + 39 barriers!)
+    scf.if %is_le4_dp {
+      command.concurrent {
+        command.serial {
+          kernel.launch @route_project_single[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+          kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+        }
+        command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+      }
+    } else {
+      command.concurrent {
+        kernel.launch @q4_route_fused_top10[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate, %ids, %weights, %cnt_buf) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer, buffer, buffer, buffer)
+        command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+      }
+    }
+  } else {
+    scf.if %narrow_overlap {
+      // dot_packet == 1|4 (streams4 M=5..16): keep 8KiB-LDS q4_route_wmma_small (0 WGP LDS contention w/ shared_m9_16) + vec4 @route_top10!
+      command.concurrent {
+        command.serial {
+          command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+          kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+        }
+        command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+      }
+    } else {
+      scf.if %overlap {
+        command.concurrent {
+          command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+          command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+        }
+      } else {
+        command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+      }
+      command.concurrent {
+        kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+        command.serial {
+          scf.if %overlap {
+            command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+          }
+        }
+      }
+    }
+  }
+  command.return
+}

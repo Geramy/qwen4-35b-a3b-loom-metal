@@ -1,0 +1,226 @@
+// Metal providers of the one-live-row dense Q8_0 decode projections over the
+// prepared four-channel layout (split scale and code planes, 136 B per group
+// per K32 block), selected by dot_packet 2 (one-token packets) only.
+//
+// The shipped M=1 kernels (@q8_dec_g4_le4_8w, @q8_dec_qkvz_le4_8w) contract
+// each K32 block as a 16x16x16 product with the single activation row padded
+// to 16, then pick and shuffle the useful lanes. On Metal that product runs on
+// simdgroup_matrix at 1/16 utilisation and the kernels stream their weights
+// at about a tenth of the DRAM rate. A row dot needs no padding: one wave per
+// four-channel group, each lane taking whole K32 blocks through
+// @flash_next_q8_projection_partial (the prepared-layout row dot of
+// kernel/q8.loom: BF16-exact codes, F32 block scale after each block dot),
+// then a subgroup sum per channel. The summation order differs from the
+// matrix kernels; M > 1 packets keep them. Launch contracts are the shipped
+// kernels', so the dispatch swaps only the kernel symbol.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+func.decl @flash_next_gdn_decode_clear(%counter_words: index, %thread: index, %counters: buffer)
+
+func.decl @flash_next_q8_projection_partial(%prepared: i1, %width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+metal.target<apple9> @q8_m1_dot_metal {subgroup_size = 32}
+
+// One wave computes output channels 4*grp .. 4*grp+3 for every live token.
+func.def inline @q8_m1_group4(%k: index, %n: index, %out_cap: index, %end: index, %grp: index, %lane: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %prepared = scalar.constant true : i1
+  %o0 = index.constant 0 : offset
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %row0 = index.mul %grp, %c4 : index
+  %row1 = index.add %row0, %c1 : index
+  %row2 = index.add %row0, %c2 : index
+  %row3 = index.add %row0, %c3 : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  %ov = buffer.view %output[%o0] : buffer -> view<[%out_cap]x[%n]xbf16>
+  scf.for %tok = [%c0 to %end step %c1] {
+    %next = index.add %tok, %c1 : index
+    %p0 = func.call @flash_next_q8_projection_partial(%prepared, %k, %c1, %c1, %tok, %next, %row0, %lane, %c32, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %p1 = func.call @flash_next_q8_projection_partial(%prepared, %k, %c1, %c1, %tok, %next, %row1, %lane, %c32, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %p2 = func.call @flash_next_q8_projection_partial(%prepared, %k, %c1, %c1, %tok, %next, %row2, %lane, %c32, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %p3 = func.call @flash_next_q8_projection_partial(%prepared, %k, %c1, %c1, %tok, %next, %row3, %lane, %c32, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %s0 = vector.extract %p0[%c0] : vector<[%c1]xf32> -> f32
+    %s1 = vector.extract %p1[%c0] : vector<[%c1]xf32> -> f32
+    %s2 = vector.extract %p2[%c0] : vector<[%c1]xf32> -> f32
+    %s3 = vector.extract %p3[%c0] : vector<[%c1]xf32> -> f32
+    %v0 = vector.insert %s0 into %zero4[%c0] : f32, vector<4xf32>
+    %v1 = vector.insert %s1 into %v0[%c1] : f32, vector<4xf32>
+    %v2 = vector.insert %s2 into %v1[%c2] : f32, vector<4xf32>
+    %v3 = vector.insert %s3 into %v2[%c3] : f32, vector<4xf32>
+    %sums = kernel.subgroup.reduce<addf> %v3 : vector<4xf32>
+    scf.if %leader {
+      %t = index.assume %tok [ge(%tok, 0), lt(%tok, %out_cap)] : index
+      %r0 = index.assume %row0 [ge(%row0, 0), lt(%row0, %n)] : index
+      %r1 = index.assume %row1 [ge(%row1, 0), lt(%row1, %n)] : index
+      %r2 = index.assume %row2 [ge(%row2, 0), lt(%row2, %n)] : index
+      %r3 = index.assume %row3 [ge(%row3, 0), lt(%row3, %n)] : index
+      %e0 = vector.extract %sums[%c0] : vector<4xf32> -> f32
+      %e1 = vector.extract %sums[%c1] : vector<4xf32> -> f32
+      %e2 = vector.extract %sums[%c2] : vector<4xf32> -> f32
+      %e3 = vector.extract %sums[%c3] : vector<4xf32> -> f32
+      %b0 = scalar.fptrunc %e0 : f32 to bf16
+      %b1 = scalar.fptrunc %e1 : f32 to bf16
+      %b2 = scalar.fptrunc %e2 : f32 to bf16
+      %b3 = scalar.fptrunc %e3 : f32 to bf16
+      view.store %b0, %ov[%t, %r0] : bf16, view<[%out_cap]x[%n]xbf16>
+      view.store %b1, %ov[%t, %r1] : bf16, view<[%out_cap]x[%n]xbf16>
+      view.store %b2, %ov[%t, %r2] : bf16, view<[%out_cap]x[%n]xbf16>
+      view.store %b3, %ov[%t, %r3] : bf16, view<[%out_cap]x[%n]xbf16>
+    }
+  }
+  func.return
+}
+
+// Launch contract of @q8_dec_g4_le4_8w: 8 waves x 4 channels = 32 channels per workgroup.
+kernel.def target(@q8_m1_dot_metal) @q8_m1_rowdot(%active_rows: index, %outputs_arg: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %n = index.assume %outputs_arg [range(%outputs_arg, 32, 1048576), multiple_of(%outputs_arg, 32)] : index
+  %active = index.cmp ugt, %active_rows, %c0 : index
+  %w_act = index.div %n, %c32 : index
+  %wgs = scf.select %active, %w_act, %c0 : index
+  %thr = index.constant 256 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%thr, %c1, %c1) : index
+} launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %cap = config.get @flash_next.token_count : index
+  %k = index.assume %inputs_arg [range(%inputs_arg, 512, 32768), multiple_of(%inputs_arg, 128)] : index
+  %n = index.assume %outputs_arg [range(%outputs_arg, 32, 1048576), multiple_of(%outputs_arg, 32)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %hv = buffer.view %span[%o0] : buffer -> view<3xi32>
+  %ew = view.load %hv[0] : view<3xi32> -> i32
+  %ev = index.cast %ew : i32 to index
+  %end = index.assume %ev [range(%ev, 0, %cap)] : index
+  %has_work = index.cmp ugt, %end, %c0 : index
+  scf.if %has_work {
+    %wg = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %grp = index.madd %wg, %c8, %wave : index
+    func.call @q8_m1_group4(%k, %n, %cap, %end, %grp, %lane, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// Launch contract of @q8_dec_qkvz_le4_8w: workgroup 0 clears the GDN decode
+// counters; workgroups below qkv_width/32 project QKV, the rest Z.
+kernel.def target(@q8_m1_dot_metal) @q8_m1_rowdot_qkvz(%active_rows: index, %qkv_width: index, %z_width: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %qw = index.assume %qkv_width [range(%qkv_width, 32, 1048576), multiple_of(%qkv_width, 32)] : index
+  %zw = index.assume %z_width [range(%z_width, 32, 1048576), multiple_of(%z_width, 32)] : index
+  %tot = index.add %qw, %zw : index
+  %active = index.cmp ugt, %active_rows, %c0 : index
+  %w_act = index.div %tot, %c32 : index
+  %wgs = scf.select %active, %w_act, %c0 : index
+  %thr = index.constant 256 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%thr, %c1, %c1) : index
+} launch(%qkv_cap: index, %inputs_arg: index, %qkv_w_arg: index, %z_w_arg: index, %counter_words: index, %span_arg: buffer, %input_arg: buffer, %qkv_w_buf: buffer, %z_w_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %counter_arg: buffer) {
+  %span, %input, %qw_b, %zw_b, %qkv, %z, %counters = buffer.assume.noalias %span_arg, %input_arg, %qkv_w_buf, %z_w_buf, %qkv_arg, %z_arg, %counter_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %cap = config.get @flash_next.token_count : index
+  %qcap = index.assume %qkv_cap [range(%qkv_cap, 1, %cap)] : index
+  %k = index.assume %inputs_arg [range(%inputs_arg, 512, 32768), multiple_of(%inputs_arg, 128)] : index
+  %qw = index.assume %qkv_w_arg [range(%qkv_w_arg, 32, 1048576), multiple_of(%qkv_w_arg, 32)] : index
+  %zw = index.assume %z_w_arg [range(%z_w_arg, 32, 1048576), multiple_of(%z_w_arg, 32)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %wg = kernel.workgroup.id<x> : index
+  %wi = kernel.workitem.id<x> : index
+  %is_wg0 = index.cmp eq, %wg, %c0 : index
+  scf.if %is_wg0 {
+    func.call @flash_next_gdn_decode_clear(%counter_words, %wi, %counters) : (index, index, buffer)
+  }
+  %hv = buffer.view %span[%o0] : buffer -> view<3xi32>
+  %ew = view.load %hv[0] : view<3xi32> -> i32
+  %ev = index.cast %ew : i32 to index
+  %end = index.assume %ev [range(%ev, 0, %qcap)] : index
+  %has_work = index.cmp ugt, %end, %c0 : index
+  scf.if %has_work {
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %q_wgs = index.div %qw, %c32 : index
+    %is_qkv = index.cmp ult, %wg, %q_wgs : index
+    scf.if %is_qkv {
+      %grp = index.madd %wg, %c8, %wave : index
+      func.call @q8_m1_group4(%k, %qw, %qcap, %end, %grp, %lane, %input, %qw_b, %qkv) : (index, index, index, index, index, index, buffer, buffer, buffer)
+    } else {
+      %zwg = index.sub %wg, %q_wgs : index
+      %zgrp = index.madd %zwg, %c8, %wave : index
+      func.call @q8_m1_group4(%k, %zw, %cap, %end, %zgrp, %lane, %input, %zw_b, %z) : (index, index, index, index, index, index, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
+
+// Launch contract of @gdn_beta_alpha_q8 for packets of up to four rows. That
+// kernel tiles the 2 x v_heads output channels by 16 and pads the rows to 16,
+// so the whole projection runs on 2 x v_heads / 16 workgroups (4 for Qwen4)
+// at 44 us per launch. Here one wave owns one output channel (rows below
+// v_heads are beta, the rest alpha; raw F32 like the shipped kernel) and the
+// lanes take K32 blocks through @flash_next_q8_projection_partial, in either
+// weight layout.
+kernel.def target(@q8_m1_dot_metal) @gdn_beta_alpha_rowdot(%active_rows: index, %v_heads: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %vh = index.assume %v_heads [range(%v_heads, 16, 128), multiple_of(%v_heads, 16)] : index
+  %channels = index.mul %vh, %c2 : index
+  %active = index.cmp ugt, %active_rows, %c0 : index
+  %w_act = index.div %channels, %c8 : index
+  %wgs = scf.select %active, %w_act, %c0 : index
+  %thr = index.constant 256 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%thr, %c1, %c1) : index
+} launch(%split_scales: i1, %inputs_arg: index, %v_heads_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %beta_arg: buffer, %alpha_arg: buffer) {
+  %span, %input, %weight, %beta, %alpha = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %beta_arg, %alpha_arg : buffer, buffer, buffer, buffer, buffer
+  %cap = config.get @flash_next.token_count : index
+  %k = index.assume %inputs_arg [range(%inputs_arg, 256, 16384), multiple_of(%inputs_arg, 256)] : index
+  %vh = index.assume %v_heads_arg [range(%v_heads_arg, 16, 128), multiple_of(%v_heads_arg, 16)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %hv = buffer.view %span[%o0] : buffer -> view<3xi32>
+  %ew = view.load %hv[0] : view<3xi32> -> i32
+  %ev = index.cast %ew : i32 to index
+  %end = index.assume %ev [range(%ev, 0, %cap)] : index
+  %wg = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %ch = index.madd %wg, %c8, %wave : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  %is_beta = index.cmp ult, %ch, %vh : index
+  %alpha_ch = index.sub %ch, %vh : index
+  %beta_v = buffer.view %beta[%o0] : buffer -> view<[%cap]x[%vh]xf32>
+  %alpha_v = buffer.view %alpha[%o0] : buffer -> view<[%cap]x[%vh]xf32>
+  scf.for %tok = [%c0 to %end step %c1] {
+    %next = index.add %tok, %c1 : index
+    %p = func.call @flash_next_q8_projection_partial(%split_scales, %k, %c1, %c1, %tok, %next, %ch, %lane, %c32, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %s = vector.extract %p[%c0] : vector<[%c1]xf32> -> f32
+    %sum = kernel.subgroup.reduce<addf> %s : f32
+    scf.if %leader {
+      %t = index.assume %tok [ge(%tok, 0), lt(%tok, %cap)] : index
+      scf.if %is_beta {
+        %bc = index.assume %ch [ge(%ch, 0), lt(%ch, %vh)] : index
+        view.store %sum, %beta_v[%t, %bc] : f32, view<[%cap]x[%vh]xf32>
+      } else {
+        %ac = index.assume %alpha_ch [ge(%alpha_ch, 0), lt(%alpha_ch, %vh)] : index
+        view.store %sum, %alpha_v[%t, %ac] : f32, view<[%cap]x[%vh]xf32>
+      }
+    }
+  }
+  kernel.return
+}

@@ -1,0 +1,104 @@
+// Metal provider of the one-live-row hyper-connection down projection
+// (low-rank rows plus the four injection rows), selected by dot_packet 2
+// (one-token packets) only.
+//
+// @hc_down_le15_mma_fast contracts each K block as a 16x16x16 product with the
+// live rows padded to 16; on Metal that product runs on simdgroup_matrix and
+// the kernel streams its 2.2 MB of Q8_0 weights at about a tenth of the DRAM
+// rate. Here one wave owns one output row and its lanes take whole K32 blocks
+// through @flash_next_q8_batch_partial (the interleaved-GGUF row dot of
+// kernel/q8.loom that @hc_down also uses), then a subgroup sum. The
+// publications are @hc_down_le15_mma_fast's: low-rank bf16(s/4 * sigmoid(s/4)),
+// injection f32 2 * sigmoid(s/4). The summation order differs from the matrix
+// kernel; packets with more than one row keep it. The launch contract is the
+// shipped kernel's, so the dispatch swaps only the kernel symbol.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.hidden : %value: index where [range(%value, 256, 16384), multiple_of(%value, 256)]
+config.decl @flash_next.hc_rank : %value: index where [range(%value, 32, 2048), multiple_of(%value, 32)]
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+metal.target<apple9> @hc_m1_dot_metal {subgroup_size = 32}
+
+// Launch contract of @hc_down_le15_mma_fast: rank/8 workgroups of 8 waves for
+// the low-rank rows, one more whose first four waves take the injection rows.
+kernel.def target(@hc_m1_dot_metal) @hc_down_m1_rowdot(%active_rows: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %rank = config.get @flash_next.hc_rank : index
+  %proj_wgs = index.div %rank, %c8 : index
+  %tot_wgs = index.add %proj_wgs, %c1 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %groups = scf.select %live, %tot_wgs, %c0 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %normalized_arg: buffer, %down_weight_arg: buffer, %injection_weight_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer) {
+  %span, %normalized, %down_weight, %injection_weight, %lowrank, %injection = buffer.assume.noalias %span_arg, %normalized_arg, %down_weight_arg, %injection_weight_arg, %lowrank_arg, %injection_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %hidden = config.get @flash_next.hidden : index
+  %rank = config.get @flash_next.hc_rank : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %o0 = index.constant 0 : offset
+  %width = index.mul %hidden, %c4 : index
+  %wg = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %row = index.madd %wg, %c8, %wave : index
+  %is_projection = index.cmp ult, %row, %rank : index
+  %inj_row = index.sub %row, %rank : index
+  %is_injection_wg = index.cmp uge, %row, %rank : index
+  %inj_live = index.cmp ult, %inj_row, %c4 : index
+  %is_injection = scalar.andi %is_injection_wg, %inj_live : i1
+  %leader = index.cmp eq, %lane, %c0 : index
+  %quarter = scalar.constant 0.25 : f32
+  %one = scalar.constant 1.0 : f32
+  %two = scalar.constant 2.0 : f32
+  scf.if %is_projection {
+    %ov = buffer.view %lowrank[%o0] : buffer -> view<[%tokens]x[%rank]xbf16>
+    scf.for %tok = [%c0 to %end step %c1] {
+      %next = index.add %tok, %c1 : index
+      %part = func.call @flash_next_q8_batch_partial(%width, %c1, %c1, %tok, %next, %row, %lane, %c32, %normalized, %down_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+      %lane_sum = vector.extract %part[%c0] : vector<[%c1]xf32> -> f32
+      %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
+      scf.if %leader {
+        %sc = scalar.mulf %sum, %quarter : f32
+        %ng = scalar.negf %sc : f32
+        %ex = scalar.expf<afn> %ng : f32
+        %dn = scalar.addf %one, %ex : f32
+        %ac = scalar.divf %sc, %dn : f32
+        %pk = scalar.fptrunc %ac : f32 to bf16
+        %t = index.assume %tok [ge(%tok, 0), lt(%tok, %tokens)] : index
+        %r = index.assume %row [ge(%row, 0), lt(%row, %rank)] : index
+        view.store %pk, %ov[%t, %r] : bf16, view<[%tokens]x[%rank]xbf16>
+      }
+    }
+  }
+  scf.if %is_injection {
+    %iov = buffer.view %injection[%o0] : buffer -> view<[%tokens]x4xf32>
+    scf.for %tok = [%c0 to %end step %c1] {
+      %next = index.add %tok, %c1 : index
+      %part = func.call @flash_next_q8_batch_partial(%width, %c1, %c1, %tok, %next, %inj_row, %lane, %c32, %normalized, %injection_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+      %lane_sum = vector.extract %part[%c0] : vector<[%c1]xf32> -> f32
+      %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
+      scf.if %leader {
+        %sc = scalar.mulf %sum, %quarter : f32
+        %ng = scalar.negf %sc : f32
+        %ex = scalar.expf<afn> %ng : f32
+        %dn = scalar.addf %one, %ex : f32
+        %gt = scalar.divf %two, %dn : f32
+        %t = index.assume %tok [ge(%tok, 0), lt(%tok, %tokens)] : index
+        %s = index.assume %inj_row [ge(%inj_row, 0), lt(%inj_row, %c4)] : index
+        view.store %gt, %iov[%t, %s] : f32, view<[%tokens]x4xf32>
+      }
+    }
+  }
+  kernel.return
+}

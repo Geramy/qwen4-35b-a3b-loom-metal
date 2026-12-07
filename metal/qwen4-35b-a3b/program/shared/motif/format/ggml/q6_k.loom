@@ -1,0 +1,155 @@
+// GGML Q6_K six-bit quantized superblock accessors.
+//
+// Reference: block_q6_K and dequantize_row_q6_K in llama.cpp
+// (ggml/src/ggml-common.h, ggml/src/ggml-quants.c), and @g_q6_k_values from
+// AMD Loom Qwen3.6 package.
+//
+// Each 210-byte superblock encodes 256 values in eight 32-value groups
+// (two 128-value halves x four 32-value groups; sixteen 16-value sub-blocks):
+//   [  0..127]: ql[128]   (low 4 bits, two 64-byte halves; nibbles split by j/2)
+//   [128..191]: qh[64]    (high 2 bits, two 32-byte halves; 2-bit shift = j*2)
+//   [192..207]: scales[16] (signed i8, one per 16 values)
+//   [208..209]: d         (f16 superblock scale)
+// Value: d * float(scales[sub]) * (float(low4 | (high2 << 4)) - 32.0).
+
+func.def public inline @ggml_q6_k_load_group32(%weight: buffer, %block_origin: offset, %group_value: index) -> (vector<32xf32>) {
+  %group = index.assume %group_value [range(%group_value, 0, 7)] : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %qh_base = index.constant 128 : index
+  %sc_base = index.constant 192 : index
+  %d_bytes = index.constant 208 : offset
+  %thirty_two = vector.splatf 32.0 : vector<32xf32>
+  %low_mask = vector.splati 15 : vector<32xi8>
+  %two_bits = vector.splati 3 : vector<32xi8>
+  %four8 = vector.splati 4 : vector<32xi8>
+  %half = index.div %group, %c4 : index
+  %j = index.rem %group, %c4 : index
+  %j_low = index.rem %j, %c2 : index
+  %j_high = index.div %j, %c2 : index
+  %ql_half = index.mul %half, %c64 : index
+  %ql_part = index.mul %j_low, %c32 : index
+  %ql_index = index.add %ql_half, %ql_part : index
+  %qh_half = index.mul %half, %c32 : index
+  %qh_index = index.add %qh_base, %qh_half : index
+  %sc_half = index.mul %half, %c8 : index
+  %sc_j = index.mul %j, %c2 : index
+  %sc_index = index.add %sc_base, %sc_half : index
+  %sc_off_idx = index.add %sc_index, %sc_j : index
+  %ql_add = index.cast %ql_index : index to offset
+  %qh_add = index.cast %qh_index : index to offset
+  %sc_add = index.cast %sc_off_idx : index to offset
+  %ql_origin = index.add %block_origin, %ql_add : offset
+  %qh_origin = index.add %block_origin, %qh_add : offset
+  %sc_origin = index.add %block_origin, %sc_add : offset
+  %d_origin = index.add %block_origin, %d_bytes : offset
+  %ql_view = buffer.view %weight[%ql_origin] : buffer -> view<32xi8>
+  %qh_view = buffer.view %weight[%qh_origin] : buffer -> view<32xi8>
+  %sc_view = buffer.view %weight[%sc_origin] : buffer -> view<2xi8>
+  %d_view = buffer.view %weight[%d_origin] : buffer -> view<1xf16>
+  %ql = vector.load %ql_view[0] : view<32xi8> -> vector<32xi8>
+  %qh = vector.load %qh_view[0] : view<32xi8> -> vector<32xi8>
+  %sc = vector.load %sc_view[0] : view<2xi8> -> vector<2xi8>
+  %d_half = view.load %d_view[0] : view<1xf16> -> f16
+  %d = scalar.extf %d_half : f16 to f32
+  %shift_low = index.mul %j_high, %c4 : index
+  %shift_high = index.mul %j, %c2 : index
+  %shift_low32 = index.cast %shift_low : index to i32
+  %shift_high32 = index.cast %shift_high : index to i32
+  %shift_low8 = scalar.trunci %shift_low32 : i32 to i8
+  %shift_high8 = scalar.trunci %shift_high32 : i32 to i8
+  %shift_low_v = vector.splat %shift_low8 : vector<32xi8>
+  %shift_high_v = vector.splat %shift_high8 : vector<32xi8>
+  %ql_shifted = vector.shrui %ql, %shift_low_v : vector<32xi8>
+  %low = vector.andi %ql_shifted, %low_mask : vector<32xi8>
+  %qh_shifted = vector.shrui %qh, %shift_high_v : vector<32xi8>
+  %qh_bits = vector.andi %qh_shifted, %two_bits : vector<32xi8>
+  %high = vector.shli %qh_bits, %four8 : vector<32xi8>
+  %combined = vector.ori %low, %high : vector<32xi8>
+  %codes = vector.uitofp %combined : vector<32xi8> to vector<32xf32>
+  %centered = vector.subf %codes, %thirty_two : vector<32xf32>
+  %s0_i8 = vector.extract %sc[0] : vector<2xi8> -> i8
+  %s1_i8 = vector.extract %sc[1] : vector<2xi8> -> i8
+  %s0f = scalar.sitofp %s0_i8 : i8 to f32
+  %s1f = scalar.sitofp %s1_i8 : i8 to f32
+  %s0 = scalar.mulf %s0f, %d : f32
+  %s1 = scalar.mulf %s1f, %d : f32
+  %s0_v = vector.splat %s0 : vector<16xf32>
+  %s1_v = vector.splat %s1 : vector<16xf32>
+  %scale_v = vector.concat<0> %s0_v, %s1_v : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+  %values = vector.mulf %centered, %scale_v : vector<32xf32>
+  func.return %values : vector<32xf32>
+}
+
+// Loads one 16-value sub-block (sub in [0, 15]) from a 210-byte Q6_K superblock.
+func.def public inline @ggml_q6_k_load_sub16(%weight: buffer, %block_origin: offset, %sub_value: index) -> (vector<16xf32>) {
+  %sub = index.assume %sub_value [range(%sub_value, 0, 15)] : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %qh_base = index.constant 128 : index
+  %sc_base = index.constant 192 : index
+  %d_bytes = index.constant 208 : offset
+  %thirty_two = vector.splatf 32.0 : vector<16xf32>
+  %low_mask = vector.splati 15 : vector<16xi8>
+  %two_bits = vector.splati 3 : vector<16xi8>
+  %four8 = vector.splati 4 : vector<16xi8>
+  %group = index.div %sub, %c2 : index
+  %sub_half = index.rem %sub, %c2 : index
+  %half = index.div %group, %c4 : index
+  %j = index.rem %group, %c4 : index
+  %j_low = index.rem %j, %c2 : index
+  %j_high = index.div %j, %c2 : index
+  %sub_off = index.mul %sub_half, %c16 : index
+  %ql_half = index.mul %half, %c64 : index
+  %ql_part = index.mul %j_low, %c32 : index
+  %ql_g = index.add %ql_half, %ql_part : index
+  %ql_index = index.add %ql_g, %sub_off : index
+  %qh_half = index.mul %half, %c32 : index
+  %qh_g = index.add %qh_base, %qh_half : index
+  %qh_index = index.add %qh_g, %sub_off : index
+  %sc_index = index.add %sc_base, %sub : index
+  %ql_add = index.cast %ql_index : index to offset
+  %qh_add = index.cast %qh_index : index to offset
+  %sc_add = index.cast %sc_index : index to offset
+  %ql_origin = index.add %block_origin, %ql_add : offset
+  %qh_origin = index.add %block_origin, %qh_add : offset
+  %sc_origin = index.add %block_origin, %sc_add : offset
+  %d_origin = index.add %block_origin, %d_bytes : offset
+  %ql_view = buffer.view %weight[%ql_origin] : buffer -> view<16xi8>
+  %qh_view = buffer.view %weight[%qh_origin] : buffer -> view<16xi8>
+  %sc_view = buffer.view %weight[%sc_origin] : buffer -> view<1xi8>
+  %d_view = buffer.view %weight[%d_origin] : buffer -> view<1xf16>
+  %ql = vector.load %ql_view[0] : view<16xi8> -> vector<16xi8>
+  %qh = vector.load %qh_view[0] : view<16xi8> -> vector<16xi8>
+  %sc_i8 = view.load %sc_view[0] : view<1xi8> -> i8
+  %d_half = view.load %d_view[0] : view<1xf16> -> f16
+  %d = scalar.extf %d_half : f16 to f32
+  %sf = scalar.sitofp %sc_i8 : i8 to f32
+  %scale = scalar.mulf %sf, %d : f32
+  %scale_v = vector.splat %scale : vector<16xf32>
+  %shift_low = index.mul %j_high, %c4 : index
+  %shift_high = index.mul %j, %c2 : index
+  %shift_low32 = index.cast %shift_low : index to i32
+  %shift_high32 = index.cast %shift_high : index to i32
+  %shift_low8 = scalar.trunci %shift_low32 : i32 to i8
+  %shift_high8 = scalar.trunci %shift_high32 : i32 to i8
+  %shift_low_v = vector.splat %shift_low8 : vector<16xi8>
+  %shift_high_v = vector.splat %shift_high8 : vector<16xi8>
+  %ql_shifted = vector.shrui %ql, %shift_low_v : vector<16xi8>
+  %low = vector.andi %ql_shifted, %low_mask : vector<16xi8>
+  %qh_shifted = vector.shrui %qh, %shift_high_v : vector<16xi8>
+  %qh_bits = vector.andi %qh_shifted, %two_bits : vector<16xi8>
+  %high = vector.shli %qh_bits, %four8 : vector<16xi8>
+  %combined = vector.ori %low, %high : vector<16xi8>
+  %codes = vector.uitofp %combined : vector<16xi8> to vector<16xf32>
+  %centered = vector.subf %codes, %thirty_two : vector<16xf32>
+  %values = vector.mulf %centered, %scale_v : vector<16xf32>
+  func.return %values : vector<16xf32>
+}

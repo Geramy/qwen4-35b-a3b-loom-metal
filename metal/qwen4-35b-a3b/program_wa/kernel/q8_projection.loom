@@ -1,0 +1,288 @@
+// Q8 launch policy and concrete matrix entries. Capacity selects physical
+// tile geometry; the caller's sampled live count selects dot versus matrix
+// execution and sizes the grid. No projection reloads the launch observation.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 4)]
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+metal.target<apple9> @flash_next_q8_wave32 {subgroup_size = 32}
+
+kernel.decl @flash_next_linear_q8(%workload_count: index, %configured_outputs: index) launch(%split_scales: i1, %inputs: index, %outputs: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @flash_next_linear_q8_wide(%workload_count: index, %configured_outputs: index) launch(%split_scales: i1, %inputs: index, %outputs: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @flash_next_linear_q8_narrow(%workload_count: index, %configured_outputs: index) launch(%split_scales: i1, %inputs: index, %outputs: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+template.decl @flash_next.q8_schedule(%split_scales: i1, %capacity: index, %input_width: index, %output_width: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+// The same crossover applies to capacity specialization and live selection.
+func.def public pure inline @flash_next_q8_uses_matrix(%count: index, %outputs: index) -> (i1) {
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c512 = index.constant 512 : index
+  %small_batch = index.cmp ult, %count, %c16 : index
+  %few_columns = index.cmp ule, %outputs, %c512 : index
+  %few_rows = index.cmp ult, %count, %c64 : index
+  %small_grid = scalar.andi %few_columns, %few_rows : i1
+  %use_dot = scalar.ori %small_batch, %small_grid : i1
+  %yes = scalar.constant true : i1
+  %use_matrix = scalar.xori %use_dot, %yes : i1
+  func.return %use_matrix : i1
+}
+
+// The command caller supplies exact dimensions. The policy balances output
+// reuse against the number of independent workgroups: narrow output grids need
+// smaller tiles, while large token cohorts reuse wider weight panels.
+// These values disappear into each materialized kernel and its launch config.
+func.def public pure inline @flash_next_q8_geometry(%capacity: index, %outputs: index) -> (i1, index, index, index, index) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %use_matrix = func.call pure @flash_next_q8_uses_matrix(%capacity, %outputs) : (index, index) -> (i1)
+  %ok_256 = index.cmp uge, %outputs, %c256 : index
+  %rows, %columns, %wave_rows, %wave_columns = scf.if %ok_256 -> (index, index, index, index) {
+    %big_m = index.cmp uge, %capacity, %c128 : index
+    %r_pf = scf.select %big_m, %c128, %c64 : index
+    scf.yield %r_pf, %c256, %c1, %c8 : index, index, index, index
+  } else {
+    %under32 = index.cmp ult, %capacity, %c32 : index
+    %under64 = index.cmp ult, %capacity, %c64 : index
+    %small_rows = scf.select %under32, %c16, %c32 : index
+    %r_lo = scf.select %under64, %small_rows, %c64 : index
+    %small_wr = scf.select %under32, %c1, %c2 : index
+    %wr_lo = scf.select %under64, %small_wr, %c4 : index
+    %wc_lo = scf.select %under32, %c4, %c2 : index
+    scf.yield %r_lo, %c64, %wr_lo, %wc_lo : index, index, index, index
+  }
+  func.return %use_matrix, %rows, %columns, %wave_rows, %wave_columns : i1, index, index, index, index
+}
+
+// Fixed physical launch sizes keep workitem and subgroup bounds available
+// in each device entry. Both entries instantiate the same schedule family.
+kernel.def target(@flash_next_q8_wave32) @flash_next_q8_matrix_128(%workload_count: index, %outputs: index, %tile_rows: index, %tile_columns: index) {
+  %capacity = config.get @flash_next.token_count : index
+  %count = index.assume %workload_count [range(%workload_count, 0, %capacity)] : index
+  %c1 = index.constant 1 : index
+  %row_rounding = index.sub %tile_rows, %c1 : index
+  %column_rounding = index.sub %tile_columns, %c1 : index
+  %rounded_rows = index.add %count, %row_rounding : index
+  %rounded_columns = index.add %outputs, %column_rounding : index
+  %row_tiles = index.div %rounded_rows, %tile_rows : index
+  %column_tiles = index.div %rounded_columns, %tile_columns : index
+  %panels = index.mul %row_tiles, %column_tiles : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%split_scales: i1, %inputs: index, %outputs: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %depth: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %capacity = config.get @flash_next.token_count : index
+  template.apply<@flash_next.q8_schedule>(%split_scales, %capacity, %inputs, %outputs, %tile_rows, %tile_columns, %wave_rows, %wave_columns, %depth, %span, %input, %weight, %output) : (i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@flash_next_q8_wave32) @flash_next_q8_matrix_256(%workload_count: index, %outputs: index, %tile_rows: index, %tile_columns: index) {
+  %capacity = config.get @flash_next.token_count : index
+  %count = index.assume %workload_count [range(%workload_count, 0, %capacity)] : index
+  %c1 = index.constant 1 : index
+  %row_rounding = index.sub %tile_rows, %c1 : index
+  %column_rounding = index.sub %tile_columns, %c1 : index
+  %rounded_rows = index.add %count, %row_rounding : index
+  %rounded_columns = index.add %outputs, %column_rounding : index
+  %row_tiles = index.div %rounded_rows, %tile_rows : index
+  %column_tiles = index.div %rounded_columns, %tile_columns : index
+  %panels = index.mul %row_tiles, %column_tiles : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%split_scales: i1, %inputs: index, %outputs: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %depth: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %capacity = config.get @flash_next.token_count : index
+  template.apply<@flash_next.q8_schedule>(%split_scales, %capacity, %inputs, %outputs, %tile_rows, %tile_columns, %wave_rows, %wave_columns, %depth, %span, %input, %weight, %output) : (i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+
+kernel.decl @q8_dec_sk8_le5(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_raw_le5(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_kv512_sk8_le5(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_k512_le5(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_sk8_le5_4w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_m16_nodup_1w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_m16_nodup_2w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_g2_m1_8w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_g4_le4_8w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_m1_rowdot(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @dtq8_m32s16u1(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_g4_le4_4w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_g4_le4_2w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_m16_nodup_4w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+// Single-launch M=1..5 DRAM-roof router (ZERO extra zero-grid dispatches for M<=5!).
+template.decl @flash_next.dense_q8_small_m(%split_scales: i1, %dot_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer)
+
+template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_scales: i1, %dot_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer) {
+  %cap = config.get @flash_next.token_count : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c512 = index.constant 512 : index
+  %c1024 = index.constant 1024 : index
+  %c2048 = index.constant 2048 : index
+  %true_v = scalar.constant true : i1
+  %k_ge1024 = index.cmp uge, %inputs, %c1024 : index
+  %k_ge512 = index.cmp uge, %inputs, %c512 : index
+  %use_split = scalar.andi %split_scales, %k_ge512 : i1
+  %not_ss = scalar.xori %split_scales, %true_v : i1
+  %use_raw = scalar.andi %not_ss, %k_ge512 : i1
+  %fast_ok = scalar.ori %use_split, %use_raw : i1
+  scf.if %fast_ok {
+    %is_le5 = index.cmp ule, %dot_count, %c4 : index
+    %r_le5 = scf.select %is_le5, %dot_count, %c0 : index
+    %r_fb = scf.select %is_le5, %c0, %dot_count : index
+    scf.if %use_split {
+      %dp_q = config.get @flash_next.dot_packet : index
+      %c2_q = index.constant 2 : index
+      %c3_q = index.constant 3 : index
+      %is_dp2_q = index.cmp eq, %dp_q, %c2_q : index
+      %is_dp3_q = index.cmp eq, %dp_q, %c3_q : index
+      %is_rowdot_q = scalar.ori %is_dp2_q, %is_dp3_q : i1
+      scf.if %is_rowdot_q {
+        // dec_ud (M==1): 88-VGPR 2-row/wave x 8-K-block @q8_dec_g2_m1_8w for N<=2048 (195.8 GB/s ssm_out/attn_out, 2.12x kv512!)
+        %is_wide_m1 = index.cmp ugt, %outputs, %c2048 : index
+        scf.if %is_wide_m1 {
+          kernel.launch @dtq8_m32s16u1[%dot_count, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+        } else {
+          kernel.launch @dtq8_m32s16u1[%dot_count, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+        }
+      } else {
+        scf.if %is_dp3_q {
+          // dec_ball (M<=4): ALWAYS 88-VGPR 1-pass g4_le4 (2w on N<=512 [1.82x vs kv512], 4w on N<=2048, 8w on N>2048!)
+          %n_le512_3 = index.cmp ule, %outputs, %c512 : index
+          scf.if %n_le512_3 {
+            kernel.launch @q8_dec_g4_le4_2w[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+          } else {
+            %n_gt2k_3 = index.cmp ugt, %outputs, %c2048 : index
+            scf.if %n_gt2k_3 {
+              kernel.launch @q8_dec_g4_le4_8w[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+            } else {
+              kernel.launch @q8_dec_g4_le4_4w[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+            }
+          }
+        } else {
+          scf.if %k_ge1024 {
+            %k_ge2k_kv = index.cmp uge, %inputs, %c2048 : index
+            %n_le512_kv = index.cmp ule, %outputs, %c512 : index
+            %use_kv_sk8 = scalar.andi %k_ge2k_kv, %n_le512_kv : i1
+            scf.if %use_kv_sk8 {
+              kernel.launch @q8_dec_kv512_sk8_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+            } else {
+              %is_wide_le5 = index.cmp ugt, %outputs, %c2048 : index
+              scf.if %is_wide_le5 {
+                kernel.launch @q8_dec_sk8_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+              } else {
+                kernel.launch @q8_dec_sk8_le5_4w[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+              }
+            }
+          } else {
+            kernel.launch @q8_dec_k512_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+          }
+        }
+      }
+    } else {
+      kernel.launch @q8_dec_raw_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+    }
+    %dp_sm = config.get @flash_next.dot_packet : index
+    %c2_dp = index.constant 2 : index
+    %c3_dp = index.constant 3 : index
+    %dp_is2 = index.cmp eq, %dp_sm, %c2_dp : index
+    %dp_is3 = index.cmp eq, %dp_sm, %c3_dp : index
+    %dp_le4 = scalar.ori %dp_is2, %dp_is3 : i1
+    %not_dp_le4 = scalar.xori %dp_le4, %true_v : i1
+    %cap_gt5 = index.cmp ugt, %cap, %c4 : index
+    %need_fb = scalar.andi %cap_gt5, %not_dp_le4 : i1
+    scf.if %need_fb {
+      %dp_is_narrow = index.cmp ne, %dp_sm, %c0 : index
+      %use_nodup = scalar.andi %use_split, %dp_is_narrow : i1
+      scf.if %use_nodup {
+        %is_narrow_nd = index.cmp ule, %outputs, %c512 : index
+        scf.if %is_narrow_nd {
+          kernel.launch @q8_dec_m16_nodup_1w[%r_fb, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+        } else {
+          %is_wide_nd = index.cmp ugt, %outputs, %c2048 : index
+          scf.if %is_wide_nd {
+            kernel.launch @q8_dec_m16_nodup_4w[%r_fb, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+          } else {
+            kernel.launch @q8_dec_m16_nodup_2w[%r_fb, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+          }
+        }
+      } else {
+        %is_narrow = index.cmp ule, %outputs, %c512 : index
+        scf.if %is_narrow {
+          kernel.launch @flash_next_linear_q8_narrow[%r_fb, %outputs](%split_scales, %inputs, %outputs, %span, %input, %weight, %output) : [index, index](i1, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+        } else {
+          %is_wide = index.cmp ugt, %outputs, %c2048 : index
+          scf.if %is_wide {
+            kernel.launch @flash_next_linear_q8_wide[%r_fb, %outputs](%split_scales, %inputs, %outputs, %span, %input, %weight, %output) : [index, index](i1, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+          } else {
+            kernel.launch @flash_next_linear_q8[%r_fb, %outputs](%split_scales, %inputs, %outputs, %span, %input, %weight, %output) : [index, index](i1, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+          }
+        }
+      }
+    }
+  } else {
+    %is_narrow = index.cmp ule, %outputs, %c512 : index
+    scf.if %is_narrow {
+      kernel.launch @flash_next_linear_q8_narrow[%dot_count, %outputs](%split_scales, %inputs, %outputs, %span, %input, %weight, %output) : [index, index](i1, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+    } else {
+      %is_wide = index.cmp ugt, %outputs, %c2048 : index
+      scf.if %is_wide {
+        kernel.launch @flash_next_linear_q8_wide[%dot_count, %outputs](%split_scales, %inputs, %outputs, %span, %input, %weight, %output) : [index, index](i1, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+      } else {
+        kernel.launch @flash_next_linear_q8[%dot_count, %outputs](%split_scales, %inputs, %outputs, %span, %input, %weight, %output) : [index, index](i1, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+      }
+    }
+  }
+  template.return
+}
+
+template.decl @flash_next.project_dense_q8(%split_scales: i1, %workload_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer)
+
+template.def<@flash_next.project_dense_q8> @flash_next_project_dense_q8(%split_scales: i1, %workload_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer) {
+  %capacity = config.get @flash_next.token_count : index
+  %dp_p = config.get @flash_next.dot_packet : index
+  %c0_p = index.constant 0 : index
+  %dp_gen = index.cmp eq, %dp_p, %c0_p : index
+  %matrix_geo, %rows, %columns, %wave_rows, %wave_columns = func.call pure @flash_next_q8_geometry(%capacity, %outputs) : (index, index) -> (i1, index, index, index, index)
+  %matrix = scalar.andi %matrix_geo, %dp_gen : i1
+  scf.if %matrix {
+    %live_matrix = func.call pure @flash_next_q8_uses_matrix(%workload_count, %outputs) : (index, index) -> (i1)
+    %c0 = index.constant 0 : index
+    %matrix_count = scf.select %live_matrix, %workload_count, %c0 : index
+    %dot_count = scf.select %live_matrix, %c0, %workload_count : index
+    %single = index.constant 1 : index
+    %double = index.constant 2 : index
+    %wide_rows = index.constant 128 : index
+    %use_overlap = index.cmp eq, %rows, %wide_rows : index
+    %depth = scf.select %use_overlap, %double, %single : index
+    %wave_count = index.mul %wave_rows, %wave_columns : index
+    %c4 = index.constant 4 : index
+    %four_waves = index.cmp eq, %wave_count, %c4 : index
+    scf.if %four_waves {
+      kernel.launch @flash_next_q8_matrix_128[%matrix_count, %outputs, %rows, %columns](%split_scales, %inputs, %outputs, %rows, %columns, %wave_rows, %wave_columns, %depth, %span, %input, %weight, %output) : [index, index, index, index](i1, index, index, index, index, index, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+    } else {
+      kernel.launch @flash_next_q8_matrix_256[%matrix_count, %outputs, %rows, %columns](%split_scales, %inputs, %outputs, %rows, %columns, %wave_rows, %wave_columns, %depth, %span, %input, %weight, %output) : [index, index, index, index](i1, index, index, index, index, index, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+    }
+    // Compile-time shape-routed single-launch F16 decode (0-ULP to M>=16, eliminates
+    // the second zero-WG launch overhead across all 187 dense-Q8 calls/pass).
+    template.apply<@flash_next.dense_q8_small_m>(%split_scales, %dot_count, %inputs, %outputs, %blocks, %span, %input, %weight, %output) : (i1, index, index, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+  } else {
+    template.apply<@flash_next.dense_q8_small_m>(%split_scales, %workload_count, %inputs, %outputs, %blocks, %span, %input, %weight, %output) : (i1, index, index, index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+  }
+  template.return
+}

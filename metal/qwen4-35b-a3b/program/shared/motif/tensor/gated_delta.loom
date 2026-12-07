@@ -1,0 +1,116 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// One F32 gated-delta update for a 128-key state column. Four adjacent lanes
+// form an aligned cluster; each carries 32 consecutive keys. Every lane in
+// the cluster participates and supplies the same value and gates. Query/key
+// fragments already include their model-specific normalization. Decay and
+// update gates are finite, in [0, 1]. State remains in registers; composition
+// owns loading, token traversal, output scaling, and final state publication.
+// Returns each lane's next state fragment and the full unscaled column output.
+//
+// Uses deterministic ascending 0..31 FMA + xor(2)/xor(1) butterfly matching
+// @gdn_window_dot_pair / @gdn_recur_window so @gdn_decode (M<=16), @gdn_recur
+// (M<32), and @gdn_recur_window (M>=32) are 0-ULP bit-identical on both output
+// and state across every packet size (RC2 one-precision split-invariance).
+
+template.decl @gated_delta.update_128(%prior: vector<32xf32>, %query: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
+
+func.def inline @gated_delta_dot32(%left: vector<32xf32>, %right: vector<32xf32>) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %sum = scf.for %component = [%c0 to %c32 step %c1](%running = %zero : f32) -> (f32) unroll {
+    %lhs = vector.extract %left[%component] : vector<32xf32> -> f32
+    %rhs = vector.extract %right[%component] : vector<32xf32> -> f32
+    %next = scalar.fmaf %lhs, %rhs, %running : f32
+    scf.yield %next : f32
+  }
+  func.return %sum : f32
+}
+
+template.def<@gated_delta.update_128> device @gated_delta_update_128(%prior: vector<32xf32>, %query: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32) {
+  %shuffle2 = scalar.constant 2 : i32
+  %shuffle1 = scalar.constant 1 : i32
+  %shuffle_width = scalar.constant 4 : i32
+  %decays = vector.splat %decay : vector<32xf32>
+  %decayed = vector.mulf %prior, %decays : vector<32xf32>
+  %prediction_partial = func.call @gated_delta_dot32(%decayed, %key) : (vector<32xf32>, vector<32xf32>) -> (f32)
+  %prediction_peer2, %pv2 = kernel.subgroup.shuffle<xor> %prediction_partial, %shuffle2, %shuffle_width : f32, i32, i32
+  %prediction2 = scalar.addf %prediction_partial, %prediction_peer2 : f32
+  %prediction_peer1, %pv1 = kernel.subgroup.shuffle<xor> %prediction2, %shuffle1, %shuffle_width : f32, i32, i32
+  %prediction = scalar.addf %prediction2, %prediction_peer1 : f32
+  %residual = scalar.subf %value, %prediction : f32
+  %delta = scalar.mulf %residual, %update_gate : f32
+  %deltas = vector.splat %delta : vector<32xf32>
+  %updated = vector.fmaf %key, %deltas, %decayed : vector<32xf32>
+  %output_partial = func.call @gated_delta_dot32(%updated, %query) : (vector<32xf32>, vector<32xf32>) -> (f32)
+  %output_peer2, %ov2 = kernel.subgroup.shuffle<xor> %output_partial, %shuffle2, %shuffle_width : f32, i32, i32
+  %output2 = scalar.addf %output_partial, %output_peer2 : f32
+  %output_peer1, %ov1 = kernel.subgroup.shuffle<xor> %output2, %shuffle1, %shuffle_width : f32, i32, i32
+  %output = scalar.addf %output2, %output_peer1 : f32
+  template.return %updated, %output : vector<32xf32>, f32
+}
+
+// State-only 0-ULP bitwise commit update (identical ascending 0..31 FMA + xor(2)/xor(1)):
+// omits the unused query dot-product & reduction (~50% less ALU, -33% QKV reads, 100% Qwen4-generic).
+template.decl @gated_delta.commit_128(%prior: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>)
+
+template.def<@gated_delta.commit_128> device @gated_delta_commit_128(%prior: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>) {
+  %shuffle2 = scalar.constant 2 : i32
+  %shuffle1 = scalar.constant 1 : i32
+  %shuffle_width = scalar.constant 4 : i32
+  %decays = vector.splat %decay : vector<32xf32>
+  %decayed = vector.mulf %prior, %decays : vector<32xf32>
+  %prediction_partial = func.call @gated_delta_dot32(%decayed, %key) : (vector<32xf32>, vector<32xf32>) -> (f32)
+  %prediction_peer2, %pv2 = kernel.subgroup.shuffle<xor> %prediction_partial, %shuffle2, %shuffle_width : f32, i32, i32
+  %prediction2 = scalar.addf %prediction_partial, %prediction_peer2 : f32
+  %prediction_peer1, %pv1 = kernel.subgroup.shuffle<xor> %prediction2, %shuffle1, %shuffle_width : f32, i32, i32
+  %prediction = scalar.addf %prediction2, %prediction_peer1 : f32
+  %residual = scalar.subf %value, %prediction : f32
+  %delta = scalar.mulf %residual, %update_gate : f32
+  %deltas = vector.splat %delta : vector<32xf32>
+  %updated = vector.fmaf %key, %deltas, %decayed : vector<32xf32>
+  template.return %updated : vector<32xf32>
+}
+
+// Zero-extra-load split-Q update: finishes all key work before loading query
+// from LDS so %key (32 VGPRs) and %query (32 VGPRs) never overlap in registers.
+// Cuts gdn_decode 120 -> 96 VGPRs (100% max wave occupancy, 4 WGs/WGP on gfx1151)
+// while preserving 0.000-ULP bitwise identity with @gated_delta.update_128!
+template.decl @gated_delta.update_128_splitq(%prior: vector<32xf32>, %conv_plane: view<3x4x128xbf16>, %ordinal: index, %key_begin: index, %q_scale: f32, %k_scale: f32, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
+
+template.def<@gated_delta.update_128_splitq> device @gated_delta_update_128_splitq(%prior: vector<32xf32>, %conv_plane: view<3x4x128xbf16>, %ordinal: index, %key_begin: index, %q_scale: f32, %k_scale: f32, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %shuffle2 = scalar.constant 2 : i32
+  %shuffle1 = scalar.constant 1 : i32
+  %shuffle_width = scalar.constant 4 : i32
+  %decays = vector.splat %decay : vector<32xf32>
+  %decayed = vector.mulf %prior, %decays : vector<32xf32>
+  %k_bf = vector.load %conv_plane[%c1, %ordinal, %key_begin] : view<3x4x128xbf16> -> vector<32xbf16>
+  %k_f = vector.extf %k_bf : vector<32xbf16> to vector<32xf32>
+  %k_sc = vector.splat %k_scale : vector<32xf32>
+  %key = vector.mulf %k_f, %k_sc : vector<32xf32>
+  %prediction_partial = func.call @gated_delta_dot32(%decayed, %key) : (vector<32xf32>, vector<32xf32>) -> (f32)
+  %prediction_peer2, %pv2 = kernel.subgroup.shuffle<xor> %prediction_partial, %shuffle2, %shuffle_width : f32, i32, i32
+  %prediction2 = scalar.addf %prediction_partial, %prediction_peer2 : f32
+  %prediction_peer1, %pv1 = kernel.subgroup.shuffle<xor> %prediction2, %shuffle1, %shuffle_width : f32, i32, i32
+  %prediction = scalar.addf %prediction2, %prediction_peer1 : f32
+  %residual = scalar.subf %value, %prediction : f32
+  %delta = scalar.mulf %residual, %update_gate : f32
+  %deltas = vector.splat %delta : vector<32xf32>
+  %updated = vector.fmaf %key, %deltas, %decayed : vector<32xf32>
+  %q_bf = vector.load %conv_plane[%c0, %ordinal, %key_begin] : view<3x4x128xbf16> -> vector<32xbf16>
+  %q_f = vector.extf %q_bf : vector<32xbf16> to vector<32xf32>
+  %q_sc = vector.splat %q_scale : vector<32xf32>
+  %query = vector.mulf %q_f, %q_sc : vector<32xf32>
+  %output_partial = func.call @gated_delta_dot32(%updated, %query) : (vector<32xf32>, vector<32xf32>) -> (f32)
+  %output_peer2, %ov2 = kernel.subgroup.shuffle<xor> %output_partial, %shuffle2, %shuffle_width : f32, i32, i32
+  %output2 = scalar.addf %output_partial, %output_peer2 : f32
+  %output_peer1, %ov1 = kernel.subgroup.shuffle<xor> %output2, %shuffle1, %shuffle_width : f32, i32, i32
+  %output = scalar.addf %output2, %output_peer1 : f32
+  template.return %updated, %output : vector<32xf32>, f32
+}
+

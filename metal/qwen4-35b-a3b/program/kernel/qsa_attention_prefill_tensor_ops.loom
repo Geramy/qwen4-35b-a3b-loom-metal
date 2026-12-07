@@ -1,0 +1,2563 @@
+// Metal neural-accelerator body of the sparse QSA prefill attention
+// @qsa_attention_prefill (qsa_split_attention.loom). The shipped kernel's
+// launch region applies @flash_next.qsa_attention_prefill_body, whose default
+// provider is the shipped body, unchanged; this provider is chosen where the
+// target lowers the 32x32x32 BF16 and F16 tensor operations natively (Apple
+// family 10). Same grid (query_count x kv_heads workgroups), 128 threads and
+// arguments as the shipped body.
+//
+// Contract (the shipped kernel's): for token t, query head h of KV head g and
+// its visible block set B(t) (all complete blocks, or its 512 selected blocks
+// once more than 512 are complete, plus the causal tail block),
+//   out[t, h, :] = bf16(bf16(sum_k p_k v_k / sum_k p_k) / (1 + exp(-gate)))
+//   p_k = exp((q.k_k - max) / 16) over the keys k of B(t).
+// Q.K^T and P.V are 32x32x32 tensor operations with F32 accumulation (BF16
+// Q and K; F16 P and V), with an online F32 softmax. Results are not
+// bitwise those of the shipped body (different summation order); they match
+// an F64 reference within the BF16 output rounding.
+//
+// Query tiling. A work item (tile, group) is the 32 rows of eight
+// consecutive packed tokens (tile) times four query heads (group: heads
+// 4*group..4*group+3 of the KV head, G = ceil(heads per KV head / 4) groups;
+// rows of heads past the KV head's last are computed but never stored).
+// Workgroup x visits items x, x + workgroup count, ... below
+// ceil(live tokens / 8) * G, so coverage holds for any head ratio and grid. Rows sharing a resident row form a segment;
+// a segment visits the union of its tokens' block sets, built per window of
+// 512 logical blocks in workgroup memory as ascending (block, membership)
+// descriptors, so every K/V block is loaded once per tile instead of once
+// per token. A token's mask comes from the descriptor (selected or complete
+// block) or its causal tail. Values of keys no segment token sees are zeroed
+// before arithmetic; scores of keys a row does not see never enter the
+// softmax.
+//
+// SIMD group w owns output channels 64w..64w+63. Each step covers 32 keys
+// (eight descriptors): every group contracts its two 32-channel slices of
+// Q.K^T, the four partial score tiles are summed in a fixed order through
+// workgroup memory (so all groups hold identical scores), and each group
+// applies the softmax and its two P.V products. Operand layout (every 32x32
+// operand a row-major grid of 16x16 blocks, lane L holding element e of
+// block b at row ((L/2)%4) + 4*(L/16) + 8*((e%8)/4) and column
+// 4*(L%2) + 8*((L/8)%2) + e%4, element 8*b+e) and the contraction-index
+// permutation 4*(k%8) + p(k/8), p = (0, 2, 1, 3), are those of
+// q8_matrix_tensor_ops.loom. With score column n holding key 4*(n%8) + p(n/8)
+// of the step, the score accumulator is directly the P operand, and each
+// lane's V rows are the four keys of one cache block (one 8-byte load per
+// channel) while its K columns are 8-byte runs of one key.
+//
+// Workgroup memory (24,864 bytes): partial scores 16,384; window membership
+// bytes 4,096; descriptors 2,048; physical blocks 2,048; token table 128;
+// scan totals 16.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.context_capacity : %value: index where [range(%value, 64, 1048576), multiple_of(%value, 64)]
+
+config.decl @flash_next.heads : %value: index where [range(%value, 1, 128)]
+
+config.decl @flash_next.kv_heads : %value: index where [range(%value, 1, 32)]
+
+config.decl @flash_next.pool_capacity : %value: index where [range(%value, 64, 2147483584), multiple_of(%value, 64)]
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @flash_next_token_binding(%mapping: buffer, %token: index) -> (index, index, index, index)
+
+func.decl @flash_next_physical_token(%rows: buffer, %row: index, %position: index) -> (index)
+
+func.decl @flash_next_cache_origin(%rows: buffer, %row: index, %plane_origin: offset) -> (offset)
+
+template.decl @flash_next.qsa_attention_prefill_body(%key_origin: offset, %value_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %gates: buffer, %arena: buffer, %selected: buffer, %output: buffer)
+
+template.def<@flash_next.qsa_attention_prefill_body> device requires [#target.matrix.mma<m = 32, n = 32, k = 32, lhs = bf16, rhs = bf16, accumulator = f32>, #target.matrix.mma<m = 32, n = 32, k = 32, lhs = f16, rhs = f16, accumulator = f32>] priority(40) @qsa_attention_prefill_tensor_ops(%key_origin: offset, %value_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %gates: buffer, %arena: buffer, %selected: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c10 = index.constant 10 : index
+  %c11 = index.constant 11 : index
+  %c12 = index.constant 12 : index
+  %c13 = index.constant 13 : index
+  %c14 = index.constant 14 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c17 = index.constant 17 : index
+  %c18 = index.constant 18 : index
+  %c19 = index.constant 19 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c384 = index.constant 384 : index
+  %c511 = index.constant 511 : index
+  %c512 = index.constant 512 : index
+  %i0 = scalar.constant 0 : i32
+  %i1 = scalar.constant 1 : i32
+  %i2 = scalar.constant 2 : i32
+  %i3 = scalar.constant 3 : i32
+  %i4 = scalar.constant 4 : i32
+  %i5 = scalar.constant 5 : i32
+  %i6 = scalar.constant 6 : i32
+  %i7 = scalar.constant 7 : i32
+  %i8 = scalar.constant 8 : i32
+  %i9 = scalar.constant 9 : i32
+  %i10 = scalar.constant 10 : i32
+  %i11 = scalar.constant 11 : i32
+  %i12 = scalar.constant 12 : i32
+  %i13 = scalar.constant 13 : i32
+  %i14 = scalar.constant 14 : i32
+  %i15 = scalar.constant 15 : i32
+  %i16 = scalar.constant 16 : i32
+  %i21 = scalar.constant 21 : i32
+  %i31 = scalar.constant 31 : i32
+  %i32 = scalar.constant 32 : i32
+  %i255 = scalar.constant 255 : i32
+  %i512 = scalar.constant 512 : i32
+  %i_mask8 = scalar.constant -8 : i32
+  %i_big = scalar.constant 2147483647 : i32
+  %i_pad = scalar.constant -4096 : i32
+  %one_i8 = scalar.constant 1 : i8
+  %origin = index.constant 0 : offset
+  %f0 = scalar.constant 0.0 : f32
+  %f1 = scalar.constant 1.0 : f32
+  %lowest = scalar.constant -1e+30 : f32
+  %scale = scalar.constant 0.0625 : f32
+  %z4f = vector.splatf 0.0 : vector<4xf32>
+  %low4 = vector.splatf -1e+30 : vector<4xf32>
+  %scale4 = vector.splatf 0.0625 : vector<4xf32>
+  %one4 = vector.splatf 1.0 : vector<4xf32>
+  %z4h = vector.splatf 0.0 : vector<4xf16>
+  %z4i = vector.splati 0 : vector<4xi32>
+  %one4i = vector.splati 1 : vector<4xi32>
+  %ff4i = vector.splati 255 : vector<4xi32>
+  %sh12_4i = vector.splati 12 : vector<4xi32>
+  %iota4i = vector.from_elements %i0, %i1, %i2, %i3 : vector<4xi32>
+  %z32f = vector.splatf 0.0 : vector<32xf32>
+  %zacc = vector.fragment<init> %z32f shape [%c32, %c32] : vector<32xf32>
+  %zq2 = vector.splatf 0.0 : vector<2xbf16>
+  %tokens = config.get @flash_next.token_count : index
+  %cap = config.get @flash_next.context_capacity : index
+  %cfg_heads = config.get @flash_next.heads : index
+  %pool = config.get @flash_next.pool_capacity : index
+  %pblocks = index.div %pool, %c4 : index
+  %end = func.call @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
+  %wgx = kernel.workgroup.id<x> : index
+  %kvh = kernel.workgroup.id<y> : index
+  %sg0 = kernel.subgroup.id : index
+  %sg = index.assume %sg0 [range(%sg0, 0, 3)] : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %tid = index.madd %sg, %c32, %lane : index
+  %cfg_kv = config.get @flash_next.kv_heads : index
+  %qpk = index.div %cfg_heads, %cfg_kv : index
+  %qpk_p3 = index.add %qpk, %c3 : index
+  %ngrp = index.div %qpk_p3, %c4 : index
+  %wgn = kernel.workgroup.count<x> : index
+  %end_p7 = index.add %end, %c7 : index
+  %ntiles = index.div %end_p7, %c8 : index
+  %nitems = index.mul %ntiles, %ngrp : index
+  %half_lane = index.div %lane, %c2 : index
+  %row_low = index.rem %half_lane, %c4 : index
+  %row_quad = index.div %lane, %c16 : index
+  %r0 = index.madd %row_quad, %c4, %row_low : index
+  %cp = index.rem %lane, %c2 : index
+  %lane_oct = index.div %lane, %c8 : index
+  %ch = index.rem %lane_oct, %c2 : index
+  %cp4 = index.mul %cp, %c4 : index
+  %lc0 = index.madd %ch, %c8, %cp4 : index
+  %r0_i = index.cast %r0 : index to i32
+  %r0_hi = index.div %r0, %c4 : index
+  %r0_lo = index.rem %r0, %c4 : index
+  %r0_e0 = index.mul %r0_lo, %c4 : index
+  %r0_e = index.assume %r0_e0 [range(%r0_e0, 0, 12)] : index
+  %ch2 = index.mul %ch, %c2 : index
+  %ch2_i = index.cast %ch2 : index to i32
+  %ch2p1_i = scalar.addi %ch2_i, %i1 : i32
+  %cp16 = index.mul %cp, %c16 : index
+  %qd_lane = index.add %cp16, %ch2 : index
+  %sg2 = index.mul %sg, %c2 : index
+  %head_base0 = index.mul %kvh, %qpk : index
+  %shared_bytes = index.constant 24864 : offset
+  %shared = buffer.alloca<workgroup> align(16) %shared_bytes : buffer
+  %xs = buffer.view %shared[%origin] : buffer -> view<4x8x32x4xf32>
+  %planes_off = index.constant 16384 : offset
+  %planes = buffer.view %shared[%planes_off] : buffer -> view<512x8xi8>
+  %planes_w = buffer.view %shared[%planes_off] : buffer -> view<1024xi32>
+  %desc_off = index.constant 20480 : offset
+  %desc = buffer.view %shared[%desc_off] : buffer -> view<512xi32>
+  %phys_off = index.constant 22528 : offset
+  %physv = buffer.view %shared[%phys_off] : buffer -> view<512xi32>
+  %tab_off = index.constant 24576 : offset
+  %tab = buffer.view %shared[%tab_off] : buffer -> view<4x8xi32>
+  %tot_off = index.constant 24704 : offset
+  %tots = buffer.view %shared[%tot_off] : buffer -> view<4xi32>
+  %q_view = buffer.view %queries[%origin] : buffer -> view<[%tokens]x[%cfg_heads]x256xbf16>
+  %gate_v = buffer.view %gates[%origin] : buffer -> view<[%tokens]x[%cfg_heads]x512xbf16>
+  %out_v = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%cfg_heads]x256xbf16>
+  %sel_v = buffer.view %selected[%origin] : buffer -> view<[%tokens]x512xi32>
+  scf.for %item = [%wgx to %nitems step %wgn] {
+    %tile = index.div %item, %ngrp : index
+    %grp = index.rem %item, %ngrp : index
+    %tok0 = index.mul %tile, %c8 : index
+    %grp4 = index.mul %grp, %c4 : index
+    %head_base = index.add %head_base0, %grp4 : index
+    %is_tab = index.cmp ult, %tid, %c8 : index
+    scf.if %is_tab {
+      %tt = index.add %tok0, %tid : index
+      %tt_live = index.cmp ult, %tt, %end : index
+      %t_comp, %t_tail, %t_flags, %t_row = scf.if %tt_live -> (i32, i32, i32, i32) {
+        %tt_ok = index.assume %tt [ge(%tt, 0), lt(%tt, %tokens)] : index
+        %position, %row, %begin, %first = func.call @flash_next_token_binding(%mapping, %tt_ok) : (buffer, index) -> (index, index, index, index)
+        %vis_val = index.add %position, %c1 : index
+        %vis = index.assume %vis_val [range(%vis_val, 1, %cap)] : index
+        %complete = index.div %vis, %c4 : index
+        %tail = index.rem %vis, %c4 : index
+        %sparse = index.cmp ugt, %complete, %c512 : index
+        %comp_w = index.cast %complete : index to i32
+        %tail_w = index.cast %tail : index to i32
+        %sp_w = scf.select %sparse, %i3, %i1 : i32
+        %row_w = index.cast %row : index to i32
+        scf.yield %comp_w, %tail_w, %sp_w, %row_w : i32, i32, i32, i32
+      } else {
+        scf.yield %i0, %i0, %i0, %i0 : i32, i32, i32, i32
+      }
+      %tid_ok = index.assume %tid [range(%tid, 0, 7)] : index
+      view.store %t_comp, %tab[%c0, %tid_ok] : i32, view<4x8xi32>
+      view.store %t_tail, %tab[%c1, %tid_ok] : i32, view<4x8xi32>
+      view.store %t_flags, %tab[%c2, %tid_ok] : i32, view<4x8xi32>
+      view.store %t_row, %tab[%c3, %tid_ok] : i32, view<4x8xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %comp_0 = view.load %tab[%c0, %c0] : view<4x8xi32> -> i32
+    %tail_0 = view.load %tab[%c1, %c0] : view<4x8xi32> -> i32
+    %flag_0 = view.load %tab[%c2, %c0] : view<4x8xi32> -> i32
+    %row_0 = view.load %tab[%c3, %c0] : view<4x8xi32> -> i32
+    %live_0_b = scalar.andi %flag_0, %i1 : i32
+    %sp_0_s = scalar.shrui %flag_0, %i1 : i32
+    %sp_0 = scalar.cmpi ne, %sp_0_s, %i0 : i32
+    %live_0_m = scalar.shli %live_0_b, %i0 : i32
+    %has_tail_0 = scalar.cmpi ugt, %tail_0, %i0 : i32
+    %ht_0 = scf.select %has_tail_0, %i1, %i0 : i32
+    %nblk_0 = scalar.addi %comp_0, %ht_0 : i32
+    %comp_1 = view.load %tab[%c0, %c1] : view<4x8xi32> -> i32
+    %tail_1 = view.load %tab[%c1, %c1] : view<4x8xi32> -> i32
+    %flag_1 = view.load %tab[%c2, %c1] : view<4x8xi32> -> i32
+    %row_1 = view.load %tab[%c3, %c1] : view<4x8xi32> -> i32
+    %live_1_b = scalar.andi %flag_1, %i1 : i32
+    %sp_1_s = scalar.shrui %flag_1, %i1 : i32
+    %sp_1 = scalar.cmpi ne, %sp_1_s, %i0 : i32
+    %live_1_m = scalar.shli %live_1_b, %i1 : i32
+    %has_tail_1 = scalar.cmpi ugt, %tail_1, %i0 : i32
+    %ht_1 = scf.select %has_tail_1, %i1, %i0 : i32
+    %nblk_1 = scalar.addi %comp_1, %ht_1 : i32
+    %comp_2 = view.load %tab[%c0, %c2] : view<4x8xi32> -> i32
+    %tail_2 = view.load %tab[%c1, %c2] : view<4x8xi32> -> i32
+    %flag_2 = view.load %tab[%c2, %c2] : view<4x8xi32> -> i32
+    %row_2 = view.load %tab[%c3, %c2] : view<4x8xi32> -> i32
+    %live_2_b = scalar.andi %flag_2, %i1 : i32
+    %sp_2_s = scalar.shrui %flag_2, %i1 : i32
+    %sp_2 = scalar.cmpi ne, %sp_2_s, %i0 : i32
+    %live_2_m = scalar.shli %live_2_b, %i2 : i32
+    %has_tail_2 = scalar.cmpi ugt, %tail_2, %i0 : i32
+    %ht_2 = scf.select %has_tail_2, %i1, %i0 : i32
+    %nblk_2 = scalar.addi %comp_2, %ht_2 : i32
+    %comp_3 = view.load %tab[%c0, %c3] : view<4x8xi32> -> i32
+    %tail_3 = view.load %tab[%c1, %c3] : view<4x8xi32> -> i32
+    %flag_3 = view.load %tab[%c2, %c3] : view<4x8xi32> -> i32
+    %row_3 = view.load %tab[%c3, %c3] : view<4x8xi32> -> i32
+    %live_3_b = scalar.andi %flag_3, %i1 : i32
+    %sp_3_s = scalar.shrui %flag_3, %i1 : i32
+    %sp_3 = scalar.cmpi ne, %sp_3_s, %i0 : i32
+    %live_3_m = scalar.shli %live_3_b, %i3 : i32
+    %has_tail_3 = scalar.cmpi ugt, %tail_3, %i0 : i32
+    %ht_3 = scf.select %has_tail_3, %i1, %i0 : i32
+    %nblk_3 = scalar.addi %comp_3, %ht_3 : i32
+    %comp_4 = view.load %tab[%c0, %c4] : view<4x8xi32> -> i32
+    %tail_4 = view.load %tab[%c1, %c4] : view<4x8xi32> -> i32
+    %flag_4 = view.load %tab[%c2, %c4] : view<4x8xi32> -> i32
+    %row_4 = view.load %tab[%c3, %c4] : view<4x8xi32> -> i32
+    %live_4_b = scalar.andi %flag_4, %i1 : i32
+    %sp_4_s = scalar.shrui %flag_4, %i1 : i32
+    %sp_4 = scalar.cmpi ne, %sp_4_s, %i0 : i32
+    %live_4_m = scalar.shli %live_4_b, %i4 : i32
+    %has_tail_4 = scalar.cmpi ugt, %tail_4, %i0 : i32
+    %ht_4 = scf.select %has_tail_4, %i1, %i0 : i32
+    %nblk_4 = scalar.addi %comp_4, %ht_4 : i32
+    %comp_5 = view.load %tab[%c0, %c5] : view<4x8xi32> -> i32
+    %tail_5 = view.load %tab[%c1, %c5] : view<4x8xi32> -> i32
+    %flag_5 = view.load %tab[%c2, %c5] : view<4x8xi32> -> i32
+    %row_5 = view.load %tab[%c3, %c5] : view<4x8xi32> -> i32
+    %live_5_b = scalar.andi %flag_5, %i1 : i32
+    %sp_5_s = scalar.shrui %flag_5, %i1 : i32
+    %sp_5 = scalar.cmpi ne, %sp_5_s, %i0 : i32
+    %live_5_m = scalar.shli %live_5_b, %i5 : i32
+    %has_tail_5 = scalar.cmpi ugt, %tail_5, %i0 : i32
+    %ht_5 = scf.select %has_tail_5, %i1, %i0 : i32
+    %nblk_5 = scalar.addi %comp_5, %ht_5 : i32
+    %comp_6 = view.load %tab[%c0, %c6] : view<4x8xi32> -> i32
+    %tail_6 = view.load %tab[%c1, %c6] : view<4x8xi32> -> i32
+    %flag_6 = view.load %tab[%c2, %c6] : view<4x8xi32> -> i32
+    %row_6 = view.load %tab[%c3, %c6] : view<4x8xi32> -> i32
+    %live_6_b = scalar.andi %flag_6, %i1 : i32
+    %sp_6_s = scalar.shrui %flag_6, %i1 : i32
+    %sp_6 = scalar.cmpi ne, %sp_6_s, %i0 : i32
+    %live_6_m = scalar.shli %live_6_b, %i6 : i32
+    %has_tail_6 = scalar.cmpi ugt, %tail_6, %i0 : i32
+    %ht_6 = scf.select %has_tail_6, %i1, %i0 : i32
+    %nblk_6 = scalar.addi %comp_6, %ht_6 : i32
+    %comp_7 = view.load %tab[%c0, %c7] : view<4x8xi32> -> i32
+    %tail_7 = view.load %tab[%c1, %c7] : view<4x8xi32> -> i32
+    %flag_7 = view.load %tab[%c2, %c7] : view<4x8xi32> -> i32
+    %row_7 = view.load %tab[%c3, %c7] : view<4x8xi32> -> i32
+    %live_7_b = scalar.andi %flag_7, %i1 : i32
+    %sp_7_s = scalar.shrui %flag_7, %i1 : i32
+    %sp_7 = scalar.cmpi ne, %sp_7_s, %i0 : i32
+    %live_7_m = scalar.shli %live_7_b, %i7 : i32
+    %has_tail_7 = scalar.cmpi ugt, %tail_7, %i0 : i32
+    %ht_7 = scf.select %has_tail_7, %i1, %i0 : i32
+    %nblk_7 = scalar.addi %comp_7, %ht_7 : i32
+    %lm01 = scalar.ori %live_0_m, %live_1_m : i32
+    %lm23 = scalar.ori %live_2_m, %live_3_m : i32
+    %lm45 = scalar.ori %live_4_m, %live_5_m : i32
+    %lm67 = scalar.ori %live_6_m, %live_7_m : i32
+    %lm03 = scalar.ori %lm01, %lm23 : i32
+    %lm47 = scalar.ori %lm45, %lm67 : i32
+    %live_mask = scalar.ori %lm03, %lm47 : i32
+    %my_tok_raw = index.add %tok0, %r0 : index
+    %my_live = index.cmp ult, %my_tok_raw, %end : index
+    %my_tok_c = scf.select %my_live, %my_tok_raw, %tok0 : index
+    %my_tok = index.assume %my_tok_c [ge(%my_tok_c, 0), lt(%my_tok_c, %tokens)] : index
+    %r0_tab = index.assume %r0 [range(%r0, 0, 7)] : index
+    %my_comp_all = view.load %tab[%c0, %r0_tab] : view<4x8xi32> -> i32
+    %my_tail_all = view.load %tab[%c1, %r0_tab] : view<4x8xi32> -> i32
+    %qg_0 = index.add %grp4, %c0 : index
+    %hv_0 = index.cmp ult, %qg_0, %qpk : index
+    %qh_0_add = index.add %head_base, %c0 : index
+    %qh_0_raw = scf.select %hv_0, %qh_0_add, %head_base0 : index
+    %qh_0 = index.assume %qh_0_raw [ge(%qh_0_raw, 0), lt(%qh_0_raw, %cfg_heads)] : index
+    %qg_1 = index.add %grp4, %c1 : index
+    %hv_1 = index.cmp ult, %qg_1, %qpk : index
+    %qh_1_add = index.add %head_base, %c1 : index
+    %qh_1_raw = scf.select %hv_1, %qh_1_add, %head_base0 : index
+    %qh_1 = index.assume %qh_1_raw [ge(%qh_1_raw, 0), lt(%qh_1_raw, %cfg_heads)] : index
+    %qg_2 = index.add %grp4, %c2 : index
+    %hv_2 = index.cmp ult, %qg_2, %qpk : index
+    %qh_2_add = index.add %head_base, %c2 : index
+    %qh_2_raw = scf.select %hv_2, %qh_2_add, %head_base0 : index
+    %qh_2 = index.assume %qh_2_raw [ge(%qh_2_raw, 0), lt(%qh_2_raw, %cfg_heads)] : index
+    %qg_3 = index.add %grp4, %c3 : index
+    %hv_3 = index.cmp ult, %qg_3, %qpk : index
+    %qh_3_add = index.add %head_base, %c3 : index
+    %qh_3_raw = scf.select %hv_3, %qh_3_add, %head_base0 : index
+    %qh_3 = index.assume %qh_3_raw [ge(%qh_3_raw, 0), lt(%qh_3_raw, %cfg_heads)] : index
+    %qc_0_raw = index.add %sg2, %c0 : index
+    %qc_0 = index.mul %qc_0_raw, %c32 : index
+    %qd_0 = index.add %qc_0, %qd_lane : index
+    %q2_0_0_0_d0 = index.add %qd_0, %c0 : index
+    %q2_0_0_0_d = index.assume %q2_0_0_0_d0 [range(%q2_0_0_0_d0, 0, 254)] : index
+    %q2_0_0_1_d0 = index.add %qd_0, %c4 : index
+    %q2_0_0_1_d = index.assume %q2_0_0_1_d0 [range(%q2_0_0_1_d0, 0, 254)] : index
+    %q2_0_0_2_d0 = index.add %qd_0, %c8 : index
+    %q2_0_0_2_d = index.assume %q2_0_0_2_d0 [range(%q2_0_0_2_d0, 0, 254)] : index
+    %q2_0_0_3_d0 = index.add %qd_0, %c12 : index
+    %q2_0_0_3_d = index.assume %q2_0_0_3_d0 [range(%q2_0_0_3_d0, 0, 254)] : index
+    %q2_0_1_0_d0 = index.add %qd_0, %c0 : index
+    %q2_0_1_0_d = index.assume %q2_0_1_0_d0 [range(%q2_0_1_0_d0, 0, 254)] : index
+    %q2_0_1_1_d0 = index.add %qd_0, %c4 : index
+    %q2_0_1_1_d = index.assume %q2_0_1_1_d0 [range(%q2_0_1_1_d0, 0, 254)] : index
+    %q2_0_1_2_d0 = index.add %qd_0, %c8 : index
+    %q2_0_1_2_d = index.assume %q2_0_1_2_d0 [range(%q2_0_1_2_d0, 0, 254)] : index
+    %q2_0_1_3_d0 = index.add %qd_0, %c12 : index
+    %q2_0_1_3_d = index.assume %q2_0_1_3_d0 [range(%q2_0_1_3_d0, 0, 254)] : index
+    %q2_0_2_0_d0 = index.add %qd_0, %c0 : index
+    %q2_0_2_0_d = index.assume %q2_0_2_0_d0 [range(%q2_0_2_0_d0, 0, 254)] : index
+    %q2_0_2_1_d0 = index.add %qd_0, %c4 : index
+    %q2_0_2_1_d = index.assume %q2_0_2_1_d0 [range(%q2_0_2_1_d0, 0, 254)] : index
+    %q2_0_2_2_d0 = index.add %qd_0, %c8 : index
+    %q2_0_2_2_d = index.assume %q2_0_2_2_d0 [range(%q2_0_2_2_d0, 0, 254)] : index
+    %q2_0_2_3_d0 = index.add %qd_0, %c12 : index
+    %q2_0_2_3_d = index.assume %q2_0_2_3_d0 [range(%q2_0_2_3_d0, 0, 254)] : index
+    %q2_0_3_0_d0 = index.add %qd_0, %c0 : index
+    %q2_0_3_0_d = index.assume %q2_0_3_0_d0 [range(%q2_0_3_0_d0, 0, 254)] : index
+    %q2_0_3_1_d0 = index.add %qd_0, %c4 : index
+    %q2_0_3_1_d = index.assume %q2_0_3_1_d0 [range(%q2_0_3_1_d0, 0, 254)] : index
+    %q2_0_3_2_d0 = index.add %qd_0, %c8 : index
+    %q2_0_3_2_d = index.assume %q2_0_3_2_d0 [range(%q2_0_3_2_d0, 0, 254)] : index
+    %q2_0_3_3_d0 = index.add %qd_0, %c12 : index
+    %q2_0_3_3_d = index.assume %q2_0_3_3_d0 [range(%q2_0_3_3_d0, 0, 254)] : index
+    %qa_0_0, %qa_0_1, %qa_0_2, %qa_0_3, %qa_0_4, %qa_0_5, %qa_0_6, %qa_0_7, %qa_0_8, %qa_0_9, %qa_0_10, %qa_0_11, %qa_0_12, %qa_0_13, %qa_0_14, %qa_0_15 = scf.if %my_live -> (vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>) {
+      %q2_0_0_0_l = vector.load %q_view[%my_tok, %qh_0, %q2_0_0_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_0_1_l = vector.load %q_view[%my_tok, %qh_0, %q2_0_0_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_0_2_l = vector.load %q_view[%my_tok, %qh_0, %q2_0_0_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_0_3_l = vector.load %q_view[%my_tok, %qh_0, %q2_0_0_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_1_0_l = vector.load %q_view[%my_tok, %qh_1, %q2_0_1_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_1_1_l = vector.load %q_view[%my_tok, %qh_1, %q2_0_1_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_1_2_l = vector.load %q_view[%my_tok, %qh_1, %q2_0_1_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_1_3_l = vector.load %q_view[%my_tok, %qh_1, %q2_0_1_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_2_0_l = vector.load %q_view[%my_tok, %qh_2, %q2_0_2_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_2_1_l = vector.load %q_view[%my_tok, %qh_2, %q2_0_2_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_2_2_l = vector.load %q_view[%my_tok, %qh_2, %q2_0_2_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_2_3_l = vector.load %q_view[%my_tok, %qh_2, %q2_0_2_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_3_0_l = vector.load %q_view[%my_tok, %qh_3, %q2_0_3_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_3_1_l = vector.load %q_view[%my_tok, %qh_3, %q2_0_3_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_3_2_l = vector.load %q_view[%my_tok, %qh_3, %q2_0_3_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_0_3_3_l = vector.load %q_view[%my_tok, %qh_3, %q2_0_3_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      scf.yield %q2_0_0_0_l, %q2_0_0_1_l, %q2_0_0_2_l, %q2_0_0_3_l, %q2_0_1_0_l, %q2_0_1_1_l, %q2_0_1_2_l, %q2_0_1_3_l, %q2_0_2_0_l, %q2_0_2_1_l, %q2_0_2_2_l, %q2_0_2_3_l, %q2_0_3_0_l, %q2_0_3_1_l, %q2_0_3_2_l, %q2_0_3_3_l : vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>
+    } else {
+      scf.yield %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2 : vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>
+    }
+    %qe_0_0_0 = vector.extract %qa_0_0[0] : vector<2xbf16> -> bf16
+    %qe_0_0_1 = vector.extract %qa_0_1[0] : vector<2xbf16> -> bf16
+    %qe_0_0_2 = vector.extract %qa_0_2[0] : vector<2xbf16> -> bf16
+    %qe_0_0_3 = vector.extract %qa_0_3[0] : vector<2xbf16> -> bf16
+    %qk_0_0 = vector.from_elements %qe_0_0_0, %qe_0_0_1, %qe_0_0_2, %qe_0_0_3 : vector<4xbf16>
+    %qe_0_1_0 = vector.extract %qa_0_4[0] : vector<2xbf16> -> bf16
+    %qe_0_1_1 = vector.extract %qa_0_5[0] : vector<2xbf16> -> bf16
+    %qe_0_1_2 = vector.extract %qa_0_6[0] : vector<2xbf16> -> bf16
+    %qe_0_1_3 = vector.extract %qa_0_7[0] : vector<2xbf16> -> bf16
+    %qk_0_1 = vector.from_elements %qe_0_1_0, %qe_0_1_1, %qe_0_1_2, %qe_0_1_3 : vector<4xbf16>
+    %qe_0_2_0 = vector.extract %qa_0_0[1] : vector<2xbf16> -> bf16
+    %qe_0_2_1 = vector.extract %qa_0_1[1] : vector<2xbf16> -> bf16
+    %qe_0_2_2 = vector.extract %qa_0_2[1] : vector<2xbf16> -> bf16
+    %qe_0_2_3 = vector.extract %qa_0_3[1] : vector<2xbf16> -> bf16
+    %qk_0_2 = vector.from_elements %qe_0_2_0, %qe_0_2_1, %qe_0_2_2, %qe_0_2_3 : vector<4xbf16>
+    %qe_0_3_0 = vector.extract %qa_0_4[1] : vector<2xbf16> -> bf16
+    %qe_0_3_1 = vector.extract %qa_0_5[1] : vector<2xbf16> -> bf16
+    %qe_0_3_2 = vector.extract %qa_0_6[1] : vector<2xbf16> -> bf16
+    %qe_0_3_3 = vector.extract %qa_0_7[1] : vector<2xbf16> -> bf16
+    %qk_0_3 = vector.from_elements %qe_0_3_0, %qe_0_3_1, %qe_0_3_2, %qe_0_3_3 : vector<4xbf16>
+    %qe_0_4_0 = vector.extract %qa_0_8[0] : vector<2xbf16> -> bf16
+    %qe_0_4_1 = vector.extract %qa_0_9[0] : vector<2xbf16> -> bf16
+    %qe_0_4_2 = vector.extract %qa_0_10[0] : vector<2xbf16> -> bf16
+    %qe_0_4_3 = vector.extract %qa_0_11[0] : vector<2xbf16> -> bf16
+    %qk_0_4 = vector.from_elements %qe_0_4_0, %qe_0_4_1, %qe_0_4_2, %qe_0_4_3 : vector<4xbf16>
+    %qe_0_5_0 = vector.extract %qa_0_12[0] : vector<2xbf16> -> bf16
+    %qe_0_5_1 = vector.extract %qa_0_13[0] : vector<2xbf16> -> bf16
+    %qe_0_5_2 = vector.extract %qa_0_14[0] : vector<2xbf16> -> bf16
+    %qe_0_5_3 = vector.extract %qa_0_15[0] : vector<2xbf16> -> bf16
+    %qk_0_5 = vector.from_elements %qe_0_5_0, %qe_0_5_1, %qe_0_5_2, %qe_0_5_3 : vector<4xbf16>
+    %qe_0_6_0 = vector.extract %qa_0_8[1] : vector<2xbf16> -> bf16
+    %qe_0_6_1 = vector.extract %qa_0_9[1] : vector<2xbf16> -> bf16
+    %qe_0_6_2 = vector.extract %qa_0_10[1] : vector<2xbf16> -> bf16
+    %qe_0_6_3 = vector.extract %qa_0_11[1] : vector<2xbf16> -> bf16
+    %qk_0_6 = vector.from_elements %qe_0_6_0, %qe_0_6_1, %qe_0_6_2, %qe_0_6_3 : vector<4xbf16>
+    %qe_0_7_0 = vector.extract %qa_0_12[1] : vector<2xbf16> -> bf16
+    %qe_0_7_1 = vector.extract %qa_0_13[1] : vector<2xbf16> -> bf16
+    %qe_0_7_2 = vector.extract %qa_0_14[1] : vector<2xbf16> -> bf16
+    %qe_0_7_3 = vector.extract %qa_0_15[1] : vector<2xbf16> -> bf16
+    %qk_0_7 = vector.from_elements %qe_0_7_0, %qe_0_7_1, %qe_0_7_2, %qe_0_7_3 : vector<4xbf16>
+    %qv_0_c0_0 = vector.concat<0> %qk_0_0, %qk_0_1 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_0_c0_1 = vector.concat<0> %qk_0_2, %qk_0_3 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_0_c0_2 = vector.concat<0> %qk_0_4, %qk_0_5 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_0_c0_3 = vector.concat<0> %qk_0_6, %qk_0_7 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_0_c1_0 = vector.concat<0> %qv_0_c0_0, %qv_0_c0_1 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+    %qv_0_c1_1 = vector.concat<0> %qv_0_c0_2, %qv_0_c0_3 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+    %qv_0 = vector.concat<0> %qv_0_c1_0, %qv_0_c1_1 : vector<16xbf16>, vector<16xbf16> -> vector<32xbf16>
+    %qfrag_0 = vector.fragment<lhs> %qv_0 shape [%c32, %c32] : vector<32xbf16>
+    %qc_1_raw = index.add %sg2, %c1 : index
+    %qc_1 = index.mul %qc_1_raw, %c32 : index
+    %qd_1 = index.add %qc_1, %qd_lane : index
+    %q2_1_0_0_d0 = index.add %qd_1, %c0 : index
+    %q2_1_0_0_d = index.assume %q2_1_0_0_d0 [range(%q2_1_0_0_d0, 0, 254)] : index
+    %q2_1_0_1_d0 = index.add %qd_1, %c4 : index
+    %q2_1_0_1_d = index.assume %q2_1_0_1_d0 [range(%q2_1_0_1_d0, 0, 254)] : index
+    %q2_1_0_2_d0 = index.add %qd_1, %c8 : index
+    %q2_1_0_2_d = index.assume %q2_1_0_2_d0 [range(%q2_1_0_2_d0, 0, 254)] : index
+    %q2_1_0_3_d0 = index.add %qd_1, %c12 : index
+    %q2_1_0_3_d = index.assume %q2_1_0_3_d0 [range(%q2_1_0_3_d0, 0, 254)] : index
+    %q2_1_1_0_d0 = index.add %qd_1, %c0 : index
+    %q2_1_1_0_d = index.assume %q2_1_1_0_d0 [range(%q2_1_1_0_d0, 0, 254)] : index
+    %q2_1_1_1_d0 = index.add %qd_1, %c4 : index
+    %q2_1_1_1_d = index.assume %q2_1_1_1_d0 [range(%q2_1_1_1_d0, 0, 254)] : index
+    %q2_1_1_2_d0 = index.add %qd_1, %c8 : index
+    %q2_1_1_2_d = index.assume %q2_1_1_2_d0 [range(%q2_1_1_2_d0, 0, 254)] : index
+    %q2_1_1_3_d0 = index.add %qd_1, %c12 : index
+    %q2_1_1_3_d = index.assume %q2_1_1_3_d0 [range(%q2_1_1_3_d0, 0, 254)] : index
+    %q2_1_2_0_d0 = index.add %qd_1, %c0 : index
+    %q2_1_2_0_d = index.assume %q2_1_2_0_d0 [range(%q2_1_2_0_d0, 0, 254)] : index
+    %q2_1_2_1_d0 = index.add %qd_1, %c4 : index
+    %q2_1_2_1_d = index.assume %q2_1_2_1_d0 [range(%q2_1_2_1_d0, 0, 254)] : index
+    %q2_1_2_2_d0 = index.add %qd_1, %c8 : index
+    %q2_1_2_2_d = index.assume %q2_1_2_2_d0 [range(%q2_1_2_2_d0, 0, 254)] : index
+    %q2_1_2_3_d0 = index.add %qd_1, %c12 : index
+    %q2_1_2_3_d = index.assume %q2_1_2_3_d0 [range(%q2_1_2_3_d0, 0, 254)] : index
+    %q2_1_3_0_d0 = index.add %qd_1, %c0 : index
+    %q2_1_3_0_d = index.assume %q2_1_3_0_d0 [range(%q2_1_3_0_d0, 0, 254)] : index
+    %q2_1_3_1_d0 = index.add %qd_1, %c4 : index
+    %q2_1_3_1_d = index.assume %q2_1_3_1_d0 [range(%q2_1_3_1_d0, 0, 254)] : index
+    %q2_1_3_2_d0 = index.add %qd_1, %c8 : index
+    %q2_1_3_2_d = index.assume %q2_1_3_2_d0 [range(%q2_1_3_2_d0, 0, 254)] : index
+    %q2_1_3_3_d0 = index.add %qd_1, %c12 : index
+    %q2_1_3_3_d = index.assume %q2_1_3_3_d0 [range(%q2_1_3_3_d0, 0, 254)] : index
+    %qa_1_0, %qa_1_1, %qa_1_2, %qa_1_3, %qa_1_4, %qa_1_5, %qa_1_6, %qa_1_7, %qa_1_8, %qa_1_9, %qa_1_10, %qa_1_11, %qa_1_12, %qa_1_13, %qa_1_14, %qa_1_15 = scf.if %my_live -> (vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>) {
+      %q2_1_0_0_l = vector.load %q_view[%my_tok, %qh_0, %q2_1_0_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_0_1_l = vector.load %q_view[%my_tok, %qh_0, %q2_1_0_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_0_2_l = vector.load %q_view[%my_tok, %qh_0, %q2_1_0_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_0_3_l = vector.load %q_view[%my_tok, %qh_0, %q2_1_0_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_1_0_l = vector.load %q_view[%my_tok, %qh_1, %q2_1_1_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_1_1_l = vector.load %q_view[%my_tok, %qh_1, %q2_1_1_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_1_2_l = vector.load %q_view[%my_tok, %qh_1, %q2_1_1_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_1_3_l = vector.load %q_view[%my_tok, %qh_1, %q2_1_1_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_2_0_l = vector.load %q_view[%my_tok, %qh_2, %q2_1_2_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_2_1_l = vector.load %q_view[%my_tok, %qh_2, %q2_1_2_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_2_2_l = vector.load %q_view[%my_tok, %qh_2, %q2_1_2_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_2_3_l = vector.load %q_view[%my_tok, %qh_2, %q2_1_2_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_3_0_l = vector.load %q_view[%my_tok, %qh_3, %q2_1_3_0_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_3_1_l = vector.load %q_view[%my_tok, %qh_3, %q2_1_3_1_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_3_2_l = vector.load %q_view[%my_tok, %qh_3, %q2_1_3_2_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      %q2_1_3_3_l = vector.load %q_view[%my_tok, %qh_3, %q2_1_3_3_d] : view<[%tokens]x[%cfg_heads]x256xbf16> -> vector<2xbf16>
+      scf.yield %q2_1_0_0_l, %q2_1_0_1_l, %q2_1_0_2_l, %q2_1_0_3_l, %q2_1_1_0_l, %q2_1_1_1_l, %q2_1_1_2_l, %q2_1_1_3_l, %q2_1_2_0_l, %q2_1_2_1_l, %q2_1_2_2_l, %q2_1_2_3_l, %q2_1_3_0_l, %q2_1_3_1_l, %q2_1_3_2_l, %q2_1_3_3_l : vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>
+    } else {
+      scf.yield %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2, %zq2 : vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>, vector<2xbf16>
+    }
+    %qe_1_0_0 = vector.extract %qa_1_0[0] : vector<2xbf16> -> bf16
+    %qe_1_0_1 = vector.extract %qa_1_1[0] : vector<2xbf16> -> bf16
+    %qe_1_0_2 = vector.extract %qa_1_2[0] : vector<2xbf16> -> bf16
+    %qe_1_0_3 = vector.extract %qa_1_3[0] : vector<2xbf16> -> bf16
+    %qk_1_0 = vector.from_elements %qe_1_0_0, %qe_1_0_1, %qe_1_0_2, %qe_1_0_3 : vector<4xbf16>
+    %qe_1_1_0 = vector.extract %qa_1_4[0] : vector<2xbf16> -> bf16
+    %qe_1_1_1 = vector.extract %qa_1_5[0] : vector<2xbf16> -> bf16
+    %qe_1_1_2 = vector.extract %qa_1_6[0] : vector<2xbf16> -> bf16
+    %qe_1_1_3 = vector.extract %qa_1_7[0] : vector<2xbf16> -> bf16
+    %qk_1_1 = vector.from_elements %qe_1_1_0, %qe_1_1_1, %qe_1_1_2, %qe_1_1_3 : vector<4xbf16>
+    %qe_1_2_0 = vector.extract %qa_1_0[1] : vector<2xbf16> -> bf16
+    %qe_1_2_1 = vector.extract %qa_1_1[1] : vector<2xbf16> -> bf16
+    %qe_1_2_2 = vector.extract %qa_1_2[1] : vector<2xbf16> -> bf16
+    %qe_1_2_3 = vector.extract %qa_1_3[1] : vector<2xbf16> -> bf16
+    %qk_1_2 = vector.from_elements %qe_1_2_0, %qe_1_2_1, %qe_1_2_2, %qe_1_2_3 : vector<4xbf16>
+    %qe_1_3_0 = vector.extract %qa_1_4[1] : vector<2xbf16> -> bf16
+    %qe_1_3_1 = vector.extract %qa_1_5[1] : vector<2xbf16> -> bf16
+    %qe_1_3_2 = vector.extract %qa_1_6[1] : vector<2xbf16> -> bf16
+    %qe_1_3_3 = vector.extract %qa_1_7[1] : vector<2xbf16> -> bf16
+    %qk_1_3 = vector.from_elements %qe_1_3_0, %qe_1_3_1, %qe_1_3_2, %qe_1_3_3 : vector<4xbf16>
+    %qe_1_4_0 = vector.extract %qa_1_8[0] : vector<2xbf16> -> bf16
+    %qe_1_4_1 = vector.extract %qa_1_9[0] : vector<2xbf16> -> bf16
+    %qe_1_4_2 = vector.extract %qa_1_10[0] : vector<2xbf16> -> bf16
+    %qe_1_4_3 = vector.extract %qa_1_11[0] : vector<2xbf16> -> bf16
+    %qk_1_4 = vector.from_elements %qe_1_4_0, %qe_1_4_1, %qe_1_4_2, %qe_1_4_3 : vector<4xbf16>
+    %qe_1_5_0 = vector.extract %qa_1_12[0] : vector<2xbf16> -> bf16
+    %qe_1_5_1 = vector.extract %qa_1_13[0] : vector<2xbf16> -> bf16
+    %qe_1_5_2 = vector.extract %qa_1_14[0] : vector<2xbf16> -> bf16
+    %qe_1_5_3 = vector.extract %qa_1_15[0] : vector<2xbf16> -> bf16
+    %qk_1_5 = vector.from_elements %qe_1_5_0, %qe_1_5_1, %qe_1_5_2, %qe_1_5_3 : vector<4xbf16>
+    %qe_1_6_0 = vector.extract %qa_1_8[1] : vector<2xbf16> -> bf16
+    %qe_1_6_1 = vector.extract %qa_1_9[1] : vector<2xbf16> -> bf16
+    %qe_1_6_2 = vector.extract %qa_1_10[1] : vector<2xbf16> -> bf16
+    %qe_1_6_3 = vector.extract %qa_1_11[1] : vector<2xbf16> -> bf16
+    %qk_1_6 = vector.from_elements %qe_1_6_0, %qe_1_6_1, %qe_1_6_2, %qe_1_6_3 : vector<4xbf16>
+    %qe_1_7_0 = vector.extract %qa_1_12[1] : vector<2xbf16> -> bf16
+    %qe_1_7_1 = vector.extract %qa_1_13[1] : vector<2xbf16> -> bf16
+    %qe_1_7_2 = vector.extract %qa_1_14[1] : vector<2xbf16> -> bf16
+    %qe_1_7_3 = vector.extract %qa_1_15[1] : vector<2xbf16> -> bf16
+    %qk_1_7 = vector.from_elements %qe_1_7_0, %qe_1_7_1, %qe_1_7_2, %qe_1_7_3 : vector<4xbf16>
+    %qv_1_c0_0 = vector.concat<0> %qk_1_0, %qk_1_1 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_1_c0_1 = vector.concat<0> %qk_1_2, %qk_1_3 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_1_c0_2 = vector.concat<0> %qk_1_4, %qk_1_5 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_1_c0_3 = vector.concat<0> %qk_1_6, %qk_1_7 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+    %qv_1_c1_0 = vector.concat<0> %qv_1_c0_0, %qv_1_c0_1 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+    %qv_1_c1_1 = vector.concat<0> %qv_1_c0_2, %qv_1_c0_3 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+    %qv_1 = vector.concat<0> %qv_1_c1_0, %qv_1_c1_1 : vector<16xbf16>, vector<16xbf16> -> vector<32xbf16>
+    %qfrag_1 = vector.fragment<lhs> %qv_1 shape [%c32, %c32] : vector<32xbf16>
+    %seg_left, %fo_0, %fo_1, %fm_0, %fm_1, %fm_2, %fm_3, %fl_0, %fl_1, %fl_2, %fl_3 = scf.while(%rem = %live_mask : i32, %so_0 = %z32f : vector<32xf32>, %so_1 = %z32f : vector<32xf32>, %sm_0 = %lowest : f32, %sm_1 = %lowest : f32, %sm_2 = %lowest : f32, %sm_3 = %lowest : f32, %sl_0 = %f0 : f32, %sl_1 = %f0 : f32, %sl_2 = %f0 : f32, %sl_3 = %f0 : f32) -> (i32, vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32) {
+      %more = scalar.cmpi ne, %rem, %i0 : i32
+      scf.condition %more, %rem, %so_0, %so_1, %sm_0, %sm_1, %sm_2, %sm_3, %sl_0, %sl_1, %sl_2, %sl_3 : i1, i32, vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32
+    } do(%rem: i32, %o_0: vector<32xf32>, %o_1: vector<32xf32>, %m_0: f32, %m_1: f32, %m_2: f32, %m_3: f32, %l_0: f32, %l_1: f32, %l_2: f32, %l_3: f32) {
+      %lead = scalar.cttzi %rem : i32
+      %lead_i = index.cast %lead : i32 to index
+      %lead_ok = index.assume %lead_i [range(%lead_i, 0, 7)] : index
+      %seg_row_w = view.load %tab[%c3, %lead_ok] : view<4x8xi32> -> i32
+      %rb_0 = scalar.shrui %rem, %i0 : i32
+      %rb1_0 = scalar.andi %rb_0, %i1 : i32
+      %rs_0 = scalar.cmpi eq, %row_0, %seg_row_w : i32
+      %rsb_0 = scf.select %rs_0, %rb1_0, %i0 : i32
+      %in_0 = scalar.cmpi ne, %rsb_0, %i0 : i32
+      %sbit_0 = scalar.shli %rsb_0, %i0 : i32
+      %rb_1 = scalar.shrui %rem, %i1 : i32
+      %rb1_1 = scalar.andi %rb_1, %i1 : i32
+      %rs_1 = scalar.cmpi eq, %row_1, %seg_row_w : i32
+      %rsb_1 = scf.select %rs_1, %rb1_1, %i0 : i32
+      %in_1 = scalar.cmpi ne, %rsb_1, %i0 : i32
+      %sbit_1 = scalar.shli %rsb_1, %i1 : i32
+      %rb_2 = scalar.shrui %rem, %i2 : i32
+      %rb1_2 = scalar.andi %rb_2, %i1 : i32
+      %rs_2 = scalar.cmpi eq, %row_2, %seg_row_w : i32
+      %rsb_2 = scf.select %rs_2, %rb1_2, %i0 : i32
+      %in_2 = scalar.cmpi ne, %rsb_2, %i0 : i32
+      %sbit_2 = scalar.shli %rsb_2, %i2 : i32
+      %rb_3 = scalar.shrui %rem, %i3 : i32
+      %rb1_3 = scalar.andi %rb_3, %i1 : i32
+      %rs_3 = scalar.cmpi eq, %row_3, %seg_row_w : i32
+      %rsb_3 = scf.select %rs_3, %rb1_3, %i0 : i32
+      %in_3 = scalar.cmpi ne, %rsb_3, %i0 : i32
+      %sbit_3 = scalar.shli %rsb_3, %i3 : i32
+      %rb_4 = scalar.shrui %rem, %i4 : i32
+      %rb1_4 = scalar.andi %rb_4, %i1 : i32
+      %rs_4 = scalar.cmpi eq, %row_4, %seg_row_w : i32
+      %rsb_4 = scf.select %rs_4, %rb1_4, %i0 : i32
+      %in_4 = scalar.cmpi ne, %rsb_4, %i0 : i32
+      %sbit_4 = scalar.shli %rsb_4, %i4 : i32
+      %rb_5 = scalar.shrui %rem, %i5 : i32
+      %rb1_5 = scalar.andi %rb_5, %i1 : i32
+      %rs_5 = scalar.cmpi eq, %row_5, %seg_row_w : i32
+      %rsb_5 = scf.select %rs_5, %rb1_5, %i0 : i32
+      %in_5 = scalar.cmpi ne, %rsb_5, %i0 : i32
+      %sbit_5 = scalar.shli %rsb_5, %i5 : i32
+      %rb_6 = scalar.shrui %rem, %i6 : i32
+      %rb1_6 = scalar.andi %rb_6, %i1 : i32
+      %rs_6 = scalar.cmpi eq, %row_6, %seg_row_w : i32
+      %rsb_6 = scf.select %rs_6, %rb1_6, %i0 : i32
+      %in_6 = scalar.cmpi ne, %rsb_6, %i0 : i32
+      %sbit_6 = scalar.shli %rsb_6, %i6 : i32
+      %rb_7 = scalar.shrui %rem, %i7 : i32
+      %rb1_7 = scalar.andi %rb_7, %i1 : i32
+      %rs_7 = scalar.cmpi eq, %row_7, %seg_row_w : i32
+      %rsb_7 = scf.select %rs_7, %rb1_7, %i0 : i32
+      %in_7 = scalar.cmpi ne, %rsb_7, %i0 : i32
+      %sbit_7 = scalar.shli %rsb_7, %i7 : i32
+      %seg_t0_0 = scalar.ori %sbit_0, %sbit_1 : i32
+      %seg_t0_1 = scalar.ori %sbit_2, %sbit_3 : i32
+      %seg_t0_2 = scalar.ori %sbit_4, %sbit_5 : i32
+      %seg_t0_3 = scalar.ori %sbit_6, %sbit_7 : i32
+      %seg_t1_0 = scalar.ori %seg_t0_0, %seg_t0_1 : i32
+      %seg_t1_1 = scalar.ori %seg_t0_2, %seg_t0_3 : i32
+      %seg = scalar.ori %seg_t1_0, %seg_t1_1 : i32
+      %seg_not = scalar.xori %seg, %i255 : i32
+      %rem_next = scalar.andi %rem, %seg_not : i32
+      %seg_row_v = index.cast %seg_row_w : i32 to index
+      %seg_row = index.assume %seg_row_v [range(%seg_row_v, 0, 2147483647)] : index
+      %key_base = func.call @flash_next_cache_origin(%rows, %seg_row, %key_origin) : (buffer, index, offset) -> (offset)
+      %val_base = func.call @flash_next_cache_origin(%rows, %seg_row, %value_origin) : (buffer, index, offset) -> (offset)
+      %kv_head_stride = index.constant 4096 : offset
+      %kh_off = index.scale %kvh, %kv_head_stride : index, offset -> offset
+      %key_h_base = index.add %key_base, %kh_off : offset
+      %val_h_base = index.add %val_base, %kh_off : offset
+      %key_h_lay = encoding.layout.strided [4096, 64, 16, 1] : encoding<layout>
+      %val_h_lay = encoding.layout.strided [4096, 4, 1] : encoding<layout>
+      %keys_h = buffer.view %arena[%key_h_base] : buffer -> view<[%pblocks]x16x4x16xbf16, %key_h_lay>
+      %vals_h = buffer.view %arena[%val_h_base] : buffer -> view<[%pblocks]x256x4xf16, %val_h_lay>
+      %fb_ptok = func.call @flash_next_physical_token(%rows, %seg_row, %c0) : (buffer, index, index) -> (index)
+      %fb_pblk = index.div %fb_ptok, %c4 : index
+      %fb_phys = index.cast %fb_pblk : index to i32
+      %my_in_s = scalar.shrui %seg, %r0_i : i32
+      %my_in_b = scalar.andi %my_in_s, %i1 : i32
+      %my_in = scalar.cmpi ne, %my_in_b, %i0 : i32
+      %my_comp = scf.select %my_in, %my_comp_all, %i_big : i32
+      %my_tail = scf.select %my_in, %my_tail_all, %i0 : i32
+      %my_comp4 = vector.splat %my_comp : vector<4xi32>
+      %tlk_0_c = scalar.cmpi ult, %ch2_i, %my_tail : i32
+      %tlk_0 = scf.select %tlk_0_c, %i1, %i0 : i32
+      %tl4_0 = vector.splat %tlk_0 : vector<4xi32>
+      %tlk_1_c = scalar.cmpi ult, %ch2p1_i, %my_tail : i32
+      %tlk_1 = scf.select %tlk_1_c, %i1, %i0 : i32
+      %tl4_1 = vector.splat %tlk_1 : vector<4xi32>
+      %r0_4i = vector.splat %r0_i : vector<4xi32>
+      %nbs_0 = scf.select %in_0, %nblk_0, %i0 : i32
+      %nbs_1 = scf.select %in_1, %nblk_1, %i0 : i32
+      %nbs_2 = scf.select %in_2, %nblk_2, %i0 : i32
+      %nbs_3 = scf.select %in_3, %nblk_3, %i0 : i32
+      %nbs_4 = scf.select %in_4, %nblk_4, %i0 : i32
+      %nbs_5 = scf.select %in_5, %nblk_5, %i0 : i32
+      %nbs_6 = scf.select %in_6, %nblk_6, %i0 : i32
+      %nbs_7 = scf.select %in_7, %nblk_7, %i0 : i32
+      %maxc_w_t0_0 = scalar.maxui %nbs_0, %nbs_1 : i32
+      %maxc_w_t0_1 = scalar.maxui %nbs_2, %nbs_3 : i32
+      %maxc_w_t0_2 = scalar.maxui %nbs_4, %nbs_5 : i32
+      %maxc_w_t0_3 = scalar.maxui %nbs_6, %nbs_7 : i32
+      %maxc_w_t1_0 = scalar.maxui %maxc_w_t0_0, %maxc_w_t0_1 : i32
+      %maxc_w_t1_1 = scalar.maxui %maxc_w_t0_2, %maxc_w_t0_3 : i32
+      %maxc_w = scalar.maxui %maxc_w_t1_0, %maxc_w_t1_1 : i32
+      %maxc = index.cast %maxc_w : i32 to index
+      %maxc_p = index.add %maxc, %c511 : index
+      %nwin = index.div %maxc_p, %c512 : index
+      %xo_0, %xo_1, %xm_0, %xm_1, %xm_2, %xm_3, %xl_0, %xl_1, %xl_2, %xl_3 = scf.for %win = [%c0 to %nwin step %c1](%wo_0 = %o_0 : vector<32xf32>, %wo_1 = %o_1 : vector<32xf32>, %wm_0 = %m_0 : f32, %wm_1 = %m_1 : f32, %wm_2 = %m_2 : f32, %wm_3 = %m_3 : f32, %wl_0 = %l_0 : f32, %wl_1 = %l_1 : f32, %wl_2 = %l_2 : f32, %wl_3 = %l_3 : f32) -> (vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32) {
+        %w0 = index.mul %win, %c512 : index
+        %w0_i = index.cast %w0 : index to i32
+        %clr0 = index.mul %tid, %c8 : index
+        %clr0_ok = index.assume %clr0 [range(%clr0, 0, 1016)] : index
+        %clr1_raw = index.add %clr0, %c4 : index
+        %clr1_ok = index.assume %clr1_raw [range(%clr1_raw, 0, 1020)] : index
+        vector.store %z4i, %planes_w[%clr0_ok] : vector<4xi32>, view<1024xi32>
+        vector.store %z4i, %planes_w[%clr1_ok] : vector<4xi32>, view<1024xi32>
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %scan_0 = scalar.andi %in_0, %sp_0 : i1
+        scf.if %scan_0 {
+          %stok_0_raw = index.add %tok0, %c0 : index
+          %stok_0 = index.assume %stok_0_raw [ge(%stok_0_raw, 0), lt(%stok_0_raw, %tokens)] : index
+          %s_0_0_e0 = index.add %tid, %c0 : index
+          %s_0_0_e = index.assume %s_0_0_e0 [range(%s_0_0_e0, 0, 511)] : index
+          %s_0_0_id = view.load %sel_v[%stok_0, %s_0_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_0_0_rel = scalar.subi %s_0_0_id, %w0_i : i32
+          %s_0_0_in = scalar.cmpi ult, %s_0_0_rel, %i512 : i32
+          scf.if %s_0_0_in {
+            %s_0_0_ri = index.cast %s_0_0_rel : i32 to index
+            %s_0_0_rok = index.assume %s_0_0_ri [range(%s_0_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_0_0_rok, %c0] : i8, view<512x8xi8>
+          }
+          %s_0_1_e0 = index.add %tid, %c128 : index
+          %s_0_1_e = index.assume %s_0_1_e0 [range(%s_0_1_e0, 0, 511)] : index
+          %s_0_1_id = view.load %sel_v[%stok_0, %s_0_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_0_1_rel = scalar.subi %s_0_1_id, %w0_i : i32
+          %s_0_1_in = scalar.cmpi ult, %s_0_1_rel, %i512 : i32
+          scf.if %s_0_1_in {
+            %s_0_1_ri = index.cast %s_0_1_rel : i32 to index
+            %s_0_1_rok = index.assume %s_0_1_ri [range(%s_0_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_0_1_rok, %c0] : i8, view<512x8xi8>
+          }
+          %s_0_2_e0 = index.add %tid, %c256 : index
+          %s_0_2_e = index.assume %s_0_2_e0 [range(%s_0_2_e0, 0, 511)] : index
+          %s_0_2_id = view.load %sel_v[%stok_0, %s_0_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_0_2_rel = scalar.subi %s_0_2_id, %w0_i : i32
+          %s_0_2_in = scalar.cmpi ult, %s_0_2_rel, %i512 : i32
+          scf.if %s_0_2_in {
+            %s_0_2_ri = index.cast %s_0_2_rel : i32 to index
+            %s_0_2_rok = index.assume %s_0_2_ri [range(%s_0_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_0_2_rok, %c0] : i8, view<512x8xi8>
+          }
+          %s_0_3_e0 = index.add %tid, %c384 : index
+          %s_0_3_e = index.assume %s_0_3_e0 [range(%s_0_3_e0, 0, 511)] : index
+          %s_0_3_id = view.load %sel_v[%stok_0, %s_0_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_0_3_rel = scalar.subi %s_0_3_id, %w0_i : i32
+          %s_0_3_in = scalar.cmpi ult, %s_0_3_rel, %i512 : i32
+          scf.if %s_0_3_in {
+            %s_0_3_ri = index.cast %s_0_3_rel : i32 to index
+            %s_0_3_rok = index.assume %s_0_3_ri [range(%s_0_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_0_3_rok, %c0] : i8, view<512x8xi8>
+          }
+        }
+        %scan_1 = scalar.andi %in_1, %sp_1 : i1
+        scf.if %scan_1 {
+          %stok_1_raw = index.add %tok0, %c1 : index
+          %stok_1 = index.assume %stok_1_raw [ge(%stok_1_raw, 0), lt(%stok_1_raw, %tokens)] : index
+          %s_1_0_e0 = index.add %tid, %c0 : index
+          %s_1_0_e = index.assume %s_1_0_e0 [range(%s_1_0_e0, 0, 511)] : index
+          %s_1_0_id = view.load %sel_v[%stok_1, %s_1_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_1_0_rel = scalar.subi %s_1_0_id, %w0_i : i32
+          %s_1_0_in = scalar.cmpi ult, %s_1_0_rel, %i512 : i32
+          scf.if %s_1_0_in {
+            %s_1_0_ri = index.cast %s_1_0_rel : i32 to index
+            %s_1_0_rok = index.assume %s_1_0_ri [range(%s_1_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_1_0_rok, %c1] : i8, view<512x8xi8>
+          }
+          %s_1_1_e0 = index.add %tid, %c128 : index
+          %s_1_1_e = index.assume %s_1_1_e0 [range(%s_1_1_e0, 0, 511)] : index
+          %s_1_1_id = view.load %sel_v[%stok_1, %s_1_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_1_1_rel = scalar.subi %s_1_1_id, %w0_i : i32
+          %s_1_1_in = scalar.cmpi ult, %s_1_1_rel, %i512 : i32
+          scf.if %s_1_1_in {
+            %s_1_1_ri = index.cast %s_1_1_rel : i32 to index
+            %s_1_1_rok = index.assume %s_1_1_ri [range(%s_1_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_1_1_rok, %c1] : i8, view<512x8xi8>
+          }
+          %s_1_2_e0 = index.add %tid, %c256 : index
+          %s_1_2_e = index.assume %s_1_2_e0 [range(%s_1_2_e0, 0, 511)] : index
+          %s_1_2_id = view.load %sel_v[%stok_1, %s_1_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_1_2_rel = scalar.subi %s_1_2_id, %w0_i : i32
+          %s_1_2_in = scalar.cmpi ult, %s_1_2_rel, %i512 : i32
+          scf.if %s_1_2_in {
+            %s_1_2_ri = index.cast %s_1_2_rel : i32 to index
+            %s_1_2_rok = index.assume %s_1_2_ri [range(%s_1_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_1_2_rok, %c1] : i8, view<512x8xi8>
+          }
+          %s_1_3_e0 = index.add %tid, %c384 : index
+          %s_1_3_e = index.assume %s_1_3_e0 [range(%s_1_3_e0, 0, 511)] : index
+          %s_1_3_id = view.load %sel_v[%stok_1, %s_1_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_1_3_rel = scalar.subi %s_1_3_id, %w0_i : i32
+          %s_1_3_in = scalar.cmpi ult, %s_1_3_rel, %i512 : i32
+          scf.if %s_1_3_in {
+            %s_1_3_ri = index.cast %s_1_3_rel : i32 to index
+            %s_1_3_rok = index.assume %s_1_3_ri [range(%s_1_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_1_3_rok, %c1] : i8, view<512x8xi8>
+          }
+        }
+        %scan_2 = scalar.andi %in_2, %sp_2 : i1
+        scf.if %scan_2 {
+          %stok_2_raw = index.add %tok0, %c2 : index
+          %stok_2 = index.assume %stok_2_raw [ge(%stok_2_raw, 0), lt(%stok_2_raw, %tokens)] : index
+          %s_2_0_e0 = index.add %tid, %c0 : index
+          %s_2_0_e = index.assume %s_2_0_e0 [range(%s_2_0_e0, 0, 511)] : index
+          %s_2_0_id = view.load %sel_v[%stok_2, %s_2_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_2_0_rel = scalar.subi %s_2_0_id, %w0_i : i32
+          %s_2_0_in = scalar.cmpi ult, %s_2_0_rel, %i512 : i32
+          scf.if %s_2_0_in {
+            %s_2_0_ri = index.cast %s_2_0_rel : i32 to index
+            %s_2_0_rok = index.assume %s_2_0_ri [range(%s_2_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_2_0_rok, %c2] : i8, view<512x8xi8>
+          }
+          %s_2_1_e0 = index.add %tid, %c128 : index
+          %s_2_1_e = index.assume %s_2_1_e0 [range(%s_2_1_e0, 0, 511)] : index
+          %s_2_1_id = view.load %sel_v[%stok_2, %s_2_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_2_1_rel = scalar.subi %s_2_1_id, %w0_i : i32
+          %s_2_1_in = scalar.cmpi ult, %s_2_1_rel, %i512 : i32
+          scf.if %s_2_1_in {
+            %s_2_1_ri = index.cast %s_2_1_rel : i32 to index
+            %s_2_1_rok = index.assume %s_2_1_ri [range(%s_2_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_2_1_rok, %c2] : i8, view<512x8xi8>
+          }
+          %s_2_2_e0 = index.add %tid, %c256 : index
+          %s_2_2_e = index.assume %s_2_2_e0 [range(%s_2_2_e0, 0, 511)] : index
+          %s_2_2_id = view.load %sel_v[%stok_2, %s_2_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_2_2_rel = scalar.subi %s_2_2_id, %w0_i : i32
+          %s_2_2_in = scalar.cmpi ult, %s_2_2_rel, %i512 : i32
+          scf.if %s_2_2_in {
+            %s_2_2_ri = index.cast %s_2_2_rel : i32 to index
+            %s_2_2_rok = index.assume %s_2_2_ri [range(%s_2_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_2_2_rok, %c2] : i8, view<512x8xi8>
+          }
+          %s_2_3_e0 = index.add %tid, %c384 : index
+          %s_2_3_e = index.assume %s_2_3_e0 [range(%s_2_3_e0, 0, 511)] : index
+          %s_2_3_id = view.load %sel_v[%stok_2, %s_2_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_2_3_rel = scalar.subi %s_2_3_id, %w0_i : i32
+          %s_2_3_in = scalar.cmpi ult, %s_2_3_rel, %i512 : i32
+          scf.if %s_2_3_in {
+            %s_2_3_ri = index.cast %s_2_3_rel : i32 to index
+            %s_2_3_rok = index.assume %s_2_3_ri [range(%s_2_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_2_3_rok, %c2] : i8, view<512x8xi8>
+          }
+        }
+        %scan_3 = scalar.andi %in_3, %sp_3 : i1
+        scf.if %scan_3 {
+          %stok_3_raw = index.add %tok0, %c3 : index
+          %stok_3 = index.assume %stok_3_raw [ge(%stok_3_raw, 0), lt(%stok_3_raw, %tokens)] : index
+          %s_3_0_e0 = index.add %tid, %c0 : index
+          %s_3_0_e = index.assume %s_3_0_e0 [range(%s_3_0_e0, 0, 511)] : index
+          %s_3_0_id = view.load %sel_v[%stok_3, %s_3_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_3_0_rel = scalar.subi %s_3_0_id, %w0_i : i32
+          %s_3_0_in = scalar.cmpi ult, %s_3_0_rel, %i512 : i32
+          scf.if %s_3_0_in {
+            %s_3_0_ri = index.cast %s_3_0_rel : i32 to index
+            %s_3_0_rok = index.assume %s_3_0_ri [range(%s_3_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_3_0_rok, %c3] : i8, view<512x8xi8>
+          }
+          %s_3_1_e0 = index.add %tid, %c128 : index
+          %s_3_1_e = index.assume %s_3_1_e0 [range(%s_3_1_e0, 0, 511)] : index
+          %s_3_1_id = view.load %sel_v[%stok_3, %s_3_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_3_1_rel = scalar.subi %s_3_1_id, %w0_i : i32
+          %s_3_1_in = scalar.cmpi ult, %s_3_1_rel, %i512 : i32
+          scf.if %s_3_1_in {
+            %s_3_1_ri = index.cast %s_3_1_rel : i32 to index
+            %s_3_1_rok = index.assume %s_3_1_ri [range(%s_3_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_3_1_rok, %c3] : i8, view<512x8xi8>
+          }
+          %s_3_2_e0 = index.add %tid, %c256 : index
+          %s_3_2_e = index.assume %s_3_2_e0 [range(%s_3_2_e0, 0, 511)] : index
+          %s_3_2_id = view.load %sel_v[%stok_3, %s_3_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_3_2_rel = scalar.subi %s_3_2_id, %w0_i : i32
+          %s_3_2_in = scalar.cmpi ult, %s_3_2_rel, %i512 : i32
+          scf.if %s_3_2_in {
+            %s_3_2_ri = index.cast %s_3_2_rel : i32 to index
+            %s_3_2_rok = index.assume %s_3_2_ri [range(%s_3_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_3_2_rok, %c3] : i8, view<512x8xi8>
+          }
+          %s_3_3_e0 = index.add %tid, %c384 : index
+          %s_3_3_e = index.assume %s_3_3_e0 [range(%s_3_3_e0, 0, 511)] : index
+          %s_3_3_id = view.load %sel_v[%stok_3, %s_3_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_3_3_rel = scalar.subi %s_3_3_id, %w0_i : i32
+          %s_3_3_in = scalar.cmpi ult, %s_3_3_rel, %i512 : i32
+          scf.if %s_3_3_in {
+            %s_3_3_ri = index.cast %s_3_3_rel : i32 to index
+            %s_3_3_rok = index.assume %s_3_3_ri [range(%s_3_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_3_3_rok, %c3] : i8, view<512x8xi8>
+          }
+        }
+        %scan_4 = scalar.andi %in_4, %sp_4 : i1
+        scf.if %scan_4 {
+          %stok_4_raw = index.add %tok0, %c4 : index
+          %stok_4 = index.assume %stok_4_raw [ge(%stok_4_raw, 0), lt(%stok_4_raw, %tokens)] : index
+          %s_4_0_e0 = index.add %tid, %c0 : index
+          %s_4_0_e = index.assume %s_4_0_e0 [range(%s_4_0_e0, 0, 511)] : index
+          %s_4_0_id = view.load %sel_v[%stok_4, %s_4_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_4_0_rel = scalar.subi %s_4_0_id, %w0_i : i32
+          %s_4_0_in = scalar.cmpi ult, %s_4_0_rel, %i512 : i32
+          scf.if %s_4_0_in {
+            %s_4_0_ri = index.cast %s_4_0_rel : i32 to index
+            %s_4_0_rok = index.assume %s_4_0_ri [range(%s_4_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_4_0_rok, %c4] : i8, view<512x8xi8>
+          }
+          %s_4_1_e0 = index.add %tid, %c128 : index
+          %s_4_1_e = index.assume %s_4_1_e0 [range(%s_4_1_e0, 0, 511)] : index
+          %s_4_1_id = view.load %sel_v[%stok_4, %s_4_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_4_1_rel = scalar.subi %s_4_1_id, %w0_i : i32
+          %s_4_1_in = scalar.cmpi ult, %s_4_1_rel, %i512 : i32
+          scf.if %s_4_1_in {
+            %s_4_1_ri = index.cast %s_4_1_rel : i32 to index
+            %s_4_1_rok = index.assume %s_4_1_ri [range(%s_4_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_4_1_rok, %c4] : i8, view<512x8xi8>
+          }
+          %s_4_2_e0 = index.add %tid, %c256 : index
+          %s_4_2_e = index.assume %s_4_2_e0 [range(%s_4_2_e0, 0, 511)] : index
+          %s_4_2_id = view.load %sel_v[%stok_4, %s_4_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_4_2_rel = scalar.subi %s_4_2_id, %w0_i : i32
+          %s_4_2_in = scalar.cmpi ult, %s_4_2_rel, %i512 : i32
+          scf.if %s_4_2_in {
+            %s_4_2_ri = index.cast %s_4_2_rel : i32 to index
+            %s_4_2_rok = index.assume %s_4_2_ri [range(%s_4_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_4_2_rok, %c4] : i8, view<512x8xi8>
+          }
+          %s_4_3_e0 = index.add %tid, %c384 : index
+          %s_4_3_e = index.assume %s_4_3_e0 [range(%s_4_3_e0, 0, 511)] : index
+          %s_4_3_id = view.load %sel_v[%stok_4, %s_4_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_4_3_rel = scalar.subi %s_4_3_id, %w0_i : i32
+          %s_4_3_in = scalar.cmpi ult, %s_4_3_rel, %i512 : i32
+          scf.if %s_4_3_in {
+            %s_4_3_ri = index.cast %s_4_3_rel : i32 to index
+            %s_4_3_rok = index.assume %s_4_3_ri [range(%s_4_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_4_3_rok, %c4] : i8, view<512x8xi8>
+          }
+        }
+        %scan_5 = scalar.andi %in_5, %sp_5 : i1
+        scf.if %scan_5 {
+          %stok_5_raw = index.add %tok0, %c5 : index
+          %stok_5 = index.assume %stok_5_raw [ge(%stok_5_raw, 0), lt(%stok_5_raw, %tokens)] : index
+          %s_5_0_e0 = index.add %tid, %c0 : index
+          %s_5_0_e = index.assume %s_5_0_e0 [range(%s_5_0_e0, 0, 511)] : index
+          %s_5_0_id = view.load %sel_v[%stok_5, %s_5_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_5_0_rel = scalar.subi %s_5_0_id, %w0_i : i32
+          %s_5_0_in = scalar.cmpi ult, %s_5_0_rel, %i512 : i32
+          scf.if %s_5_0_in {
+            %s_5_0_ri = index.cast %s_5_0_rel : i32 to index
+            %s_5_0_rok = index.assume %s_5_0_ri [range(%s_5_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_5_0_rok, %c5] : i8, view<512x8xi8>
+          }
+          %s_5_1_e0 = index.add %tid, %c128 : index
+          %s_5_1_e = index.assume %s_5_1_e0 [range(%s_5_1_e0, 0, 511)] : index
+          %s_5_1_id = view.load %sel_v[%stok_5, %s_5_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_5_1_rel = scalar.subi %s_5_1_id, %w0_i : i32
+          %s_5_1_in = scalar.cmpi ult, %s_5_1_rel, %i512 : i32
+          scf.if %s_5_1_in {
+            %s_5_1_ri = index.cast %s_5_1_rel : i32 to index
+            %s_5_1_rok = index.assume %s_5_1_ri [range(%s_5_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_5_1_rok, %c5] : i8, view<512x8xi8>
+          }
+          %s_5_2_e0 = index.add %tid, %c256 : index
+          %s_5_2_e = index.assume %s_5_2_e0 [range(%s_5_2_e0, 0, 511)] : index
+          %s_5_2_id = view.load %sel_v[%stok_5, %s_5_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_5_2_rel = scalar.subi %s_5_2_id, %w0_i : i32
+          %s_5_2_in = scalar.cmpi ult, %s_5_2_rel, %i512 : i32
+          scf.if %s_5_2_in {
+            %s_5_2_ri = index.cast %s_5_2_rel : i32 to index
+            %s_5_2_rok = index.assume %s_5_2_ri [range(%s_5_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_5_2_rok, %c5] : i8, view<512x8xi8>
+          }
+          %s_5_3_e0 = index.add %tid, %c384 : index
+          %s_5_3_e = index.assume %s_5_3_e0 [range(%s_5_3_e0, 0, 511)] : index
+          %s_5_3_id = view.load %sel_v[%stok_5, %s_5_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_5_3_rel = scalar.subi %s_5_3_id, %w0_i : i32
+          %s_5_3_in = scalar.cmpi ult, %s_5_3_rel, %i512 : i32
+          scf.if %s_5_3_in {
+            %s_5_3_ri = index.cast %s_5_3_rel : i32 to index
+            %s_5_3_rok = index.assume %s_5_3_ri [range(%s_5_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_5_3_rok, %c5] : i8, view<512x8xi8>
+          }
+        }
+        %scan_6 = scalar.andi %in_6, %sp_6 : i1
+        scf.if %scan_6 {
+          %stok_6_raw = index.add %tok0, %c6 : index
+          %stok_6 = index.assume %stok_6_raw [ge(%stok_6_raw, 0), lt(%stok_6_raw, %tokens)] : index
+          %s_6_0_e0 = index.add %tid, %c0 : index
+          %s_6_0_e = index.assume %s_6_0_e0 [range(%s_6_0_e0, 0, 511)] : index
+          %s_6_0_id = view.load %sel_v[%stok_6, %s_6_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_6_0_rel = scalar.subi %s_6_0_id, %w0_i : i32
+          %s_6_0_in = scalar.cmpi ult, %s_6_0_rel, %i512 : i32
+          scf.if %s_6_0_in {
+            %s_6_0_ri = index.cast %s_6_0_rel : i32 to index
+            %s_6_0_rok = index.assume %s_6_0_ri [range(%s_6_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_6_0_rok, %c6] : i8, view<512x8xi8>
+          }
+          %s_6_1_e0 = index.add %tid, %c128 : index
+          %s_6_1_e = index.assume %s_6_1_e0 [range(%s_6_1_e0, 0, 511)] : index
+          %s_6_1_id = view.load %sel_v[%stok_6, %s_6_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_6_1_rel = scalar.subi %s_6_1_id, %w0_i : i32
+          %s_6_1_in = scalar.cmpi ult, %s_6_1_rel, %i512 : i32
+          scf.if %s_6_1_in {
+            %s_6_1_ri = index.cast %s_6_1_rel : i32 to index
+            %s_6_1_rok = index.assume %s_6_1_ri [range(%s_6_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_6_1_rok, %c6] : i8, view<512x8xi8>
+          }
+          %s_6_2_e0 = index.add %tid, %c256 : index
+          %s_6_2_e = index.assume %s_6_2_e0 [range(%s_6_2_e0, 0, 511)] : index
+          %s_6_2_id = view.load %sel_v[%stok_6, %s_6_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_6_2_rel = scalar.subi %s_6_2_id, %w0_i : i32
+          %s_6_2_in = scalar.cmpi ult, %s_6_2_rel, %i512 : i32
+          scf.if %s_6_2_in {
+            %s_6_2_ri = index.cast %s_6_2_rel : i32 to index
+            %s_6_2_rok = index.assume %s_6_2_ri [range(%s_6_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_6_2_rok, %c6] : i8, view<512x8xi8>
+          }
+          %s_6_3_e0 = index.add %tid, %c384 : index
+          %s_6_3_e = index.assume %s_6_3_e0 [range(%s_6_3_e0, 0, 511)] : index
+          %s_6_3_id = view.load %sel_v[%stok_6, %s_6_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_6_3_rel = scalar.subi %s_6_3_id, %w0_i : i32
+          %s_6_3_in = scalar.cmpi ult, %s_6_3_rel, %i512 : i32
+          scf.if %s_6_3_in {
+            %s_6_3_ri = index.cast %s_6_3_rel : i32 to index
+            %s_6_3_rok = index.assume %s_6_3_ri [range(%s_6_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_6_3_rok, %c6] : i8, view<512x8xi8>
+          }
+        }
+        %scan_7 = scalar.andi %in_7, %sp_7 : i1
+        scf.if %scan_7 {
+          %stok_7_raw = index.add %tok0, %c7 : index
+          %stok_7 = index.assume %stok_7_raw [ge(%stok_7_raw, 0), lt(%stok_7_raw, %tokens)] : index
+          %s_7_0_e0 = index.add %tid, %c0 : index
+          %s_7_0_e = index.assume %s_7_0_e0 [range(%s_7_0_e0, 0, 511)] : index
+          %s_7_0_id = view.load %sel_v[%stok_7, %s_7_0_e] : view<[%tokens]x512xi32> -> i32
+          %s_7_0_rel = scalar.subi %s_7_0_id, %w0_i : i32
+          %s_7_0_in = scalar.cmpi ult, %s_7_0_rel, %i512 : i32
+          scf.if %s_7_0_in {
+            %s_7_0_ri = index.cast %s_7_0_rel : i32 to index
+            %s_7_0_rok = index.assume %s_7_0_ri [range(%s_7_0_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_7_0_rok, %c7] : i8, view<512x8xi8>
+          }
+          %s_7_1_e0 = index.add %tid, %c128 : index
+          %s_7_1_e = index.assume %s_7_1_e0 [range(%s_7_1_e0, 0, 511)] : index
+          %s_7_1_id = view.load %sel_v[%stok_7, %s_7_1_e] : view<[%tokens]x512xi32> -> i32
+          %s_7_1_rel = scalar.subi %s_7_1_id, %w0_i : i32
+          %s_7_1_in = scalar.cmpi ult, %s_7_1_rel, %i512 : i32
+          scf.if %s_7_1_in {
+            %s_7_1_ri = index.cast %s_7_1_rel : i32 to index
+            %s_7_1_rok = index.assume %s_7_1_ri [range(%s_7_1_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_7_1_rok, %c7] : i8, view<512x8xi8>
+          }
+          %s_7_2_e0 = index.add %tid, %c256 : index
+          %s_7_2_e = index.assume %s_7_2_e0 [range(%s_7_2_e0, 0, 511)] : index
+          %s_7_2_id = view.load %sel_v[%stok_7, %s_7_2_e] : view<[%tokens]x512xi32> -> i32
+          %s_7_2_rel = scalar.subi %s_7_2_id, %w0_i : i32
+          %s_7_2_in = scalar.cmpi ult, %s_7_2_rel, %i512 : i32
+          scf.if %s_7_2_in {
+            %s_7_2_ri = index.cast %s_7_2_rel : i32 to index
+            %s_7_2_rok = index.assume %s_7_2_ri [range(%s_7_2_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_7_2_rok, %c7] : i8, view<512x8xi8>
+          }
+          %s_7_3_e0 = index.add %tid, %c384 : index
+          %s_7_3_e = index.assume %s_7_3_e0 [range(%s_7_3_e0, 0, 511)] : index
+          %s_7_3_id = view.load %sel_v[%stok_7, %s_7_3_e] : view<[%tokens]x512xi32> -> i32
+          %s_7_3_rel = scalar.subi %s_7_3_id, %w0_i : i32
+          %s_7_3_in = scalar.cmpi ult, %s_7_3_rel, %i512 : i32
+          scf.if %s_7_3_in {
+            %s_7_3_ri = index.cast %s_7_3_rel : i32 to index
+            %s_7_3_rok = index.assume %s_7_3_ri [range(%s_7_3_ri, 0, 511)] : index
+            view.store %one_i8, %planes[%s_7_3_rok, %c7] : i8, view<512x8xi8>
+          }
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %blk0 = index.mul %tid, %c4 : index
+        %b0_rel = index.add %blk0, %c0 : index
+        %b0_rok = index.assume %b0_rel [range(%b0_rel, 0, 511)] : index
+        %b0 = index.add %w0, %b0_rel : index
+        %b0_i = index.cast %b0 : index to i32
+        %b0_pl = vector.load %planes[%b0_rok, %c0] : view<512x8xi8> -> vector<8xi8>
+        %b0_pw = vector.bitcast %b0_pl : vector<8xi8> to vector<2xi32>
+        %b0_w0 = vector.extract %b0_pw[0] : vector<2xi32> -> i32
+        %b0_w0_b0 = scalar.andi %b0_w0, %i1 : i32
+        %b0_w0_s1 = scalar.shrui %b0_w0, %i7 : i32
+        %b0_w0_b1 = scalar.andi %b0_w0_s1, %i2 : i32
+        %b0_w0_s2 = scalar.shrui %b0_w0, %i14 : i32
+        %b0_w0_b2 = scalar.andi %b0_w0_s2, %i4 : i32
+        %b0_w0_s3 = scalar.shrui %b0_w0, %i21 : i32
+        %b0_w0_b3 = scalar.andi %b0_w0_s3, %i8 : i32
+        %b0_m0_t0_0 = scalar.ori %b0_w0_b0, %b0_w0_b1 : i32
+        %b0_m0_t0_1 = scalar.ori %b0_w0_b2, %b0_w0_b3 : i32
+        %b0_m0 = scalar.ori %b0_m0_t0_0, %b0_m0_t0_1 : i32
+        %b0_w1 = vector.extract %b0_pw[1] : vector<2xi32> -> i32
+        %b0_w1_b0 = scalar.andi %b0_w1, %i1 : i32
+        %b0_w1_s1 = scalar.shrui %b0_w1, %i7 : i32
+        %b0_w1_b1 = scalar.andi %b0_w1_s1, %i2 : i32
+        %b0_w1_s2 = scalar.shrui %b0_w1, %i14 : i32
+        %b0_w1_b2 = scalar.andi %b0_w1_s2, %i4 : i32
+        %b0_w1_s3 = scalar.shrui %b0_w1, %i21 : i32
+        %b0_w1_b3 = scalar.andi %b0_w1_s3, %i8 : i32
+        %b0_m1_t0_0 = scalar.ori %b0_w1_b0, %b0_w1_b1 : i32
+        %b0_m1_t0_1 = scalar.ori %b0_w1_b2, %b0_w1_b3 : i32
+        %b0_m1 = scalar.ori %b0_m1_t0_0, %b0_m1_t0_1 : i32
+        %b0_m1s = scalar.shli %b0_m1, %i4 : i32
+        %b0_pm = scalar.ori %b0_m0, %b0_m1s : i32
+        %b0_lt0 = scalar.cmpi ult, %b0_i, %comp_0 : i32
+        %b0_dn0b = scf.select %sp_0, %i0, %rsb_0 : i32
+        %b0_dn0c = scf.select %b0_lt0, %b0_dn0b, %i0 : i32
+        %b0_dn0 = scalar.shli %b0_dn0c, %i0 : i32
+        %b0_eq0 = scalar.cmpi eq, %b0_i, %comp_0 : i32
+        %b0_tv0a = scf.select %in_0, %tail_0, %i0 : i32
+        %b0_tv0 = scf.select %b0_eq0, %b0_tv0a, %i0 : i32
+        %b0_lt1 = scalar.cmpi ult, %b0_i, %comp_1 : i32
+        %b0_dn1b = scf.select %sp_1, %i0, %rsb_1 : i32
+        %b0_dn1c = scf.select %b0_lt1, %b0_dn1b, %i0 : i32
+        %b0_dn1 = scalar.shli %b0_dn1c, %i1 : i32
+        %b0_eq1 = scalar.cmpi eq, %b0_i, %comp_1 : i32
+        %b0_tv1a = scf.select %in_1, %tail_1, %i0 : i32
+        %b0_tv1 = scf.select %b0_eq1, %b0_tv1a, %i0 : i32
+        %b0_lt2 = scalar.cmpi ult, %b0_i, %comp_2 : i32
+        %b0_dn2b = scf.select %sp_2, %i0, %rsb_2 : i32
+        %b0_dn2c = scf.select %b0_lt2, %b0_dn2b, %i0 : i32
+        %b0_dn2 = scalar.shli %b0_dn2c, %i2 : i32
+        %b0_eq2 = scalar.cmpi eq, %b0_i, %comp_2 : i32
+        %b0_tv2a = scf.select %in_2, %tail_2, %i0 : i32
+        %b0_tv2 = scf.select %b0_eq2, %b0_tv2a, %i0 : i32
+        %b0_lt3 = scalar.cmpi ult, %b0_i, %comp_3 : i32
+        %b0_dn3b = scf.select %sp_3, %i0, %rsb_3 : i32
+        %b0_dn3c = scf.select %b0_lt3, %b0_dn3b, %i0 : i32
+        %b0_dn3 = scalar.shli %b0_dn3c, %i3 : i32
+        %b0_eq3 = scalar.cmpi eq, %b0_i, %comp_3 : i32
+        %b0_tv3a = scf.select %in_3, %tail_3, %i0 : i32
+        %b0_tv3 = scf.select %b0_eq3, %b0_tv3a, %i0 : i32
+        %b0_lt4 = scalar.cmpi ult, %b0_i, %comp_4 : i32
+        %b0_dn4b = scf.select %sp_4, %i0, %rsb_4 : i32
+        %b0_dn4c = scf.select %b0_lt4, %b0_dn4b, %i0 : i32
+        %b0_dn4 = scalar.shli %b0_dn4c, %i4 : i32
+        %b0_eq4 = scalar.cmpi eq, %b0_i, %comp_4 : i32
+        %b0_tv4a = scf.select %in_4, %tail_4, %i0 : i32
+        %b0_tv4 = scf.select %b0_eq4, %b0_tv4a, %i0 : i32
+        %b0_lt5 = scalar.cmpi ult, %b0_i, %comp_5 : i32
+        %b0_dn5b = scf.select %sp_5, %i0, %rsb_5 : i32
+        %b0_dn5c = scf.select %b0_lt5, %b0_dn5b, %i0 : i32
+        %b0_dn5 = scalar.shli %b0_dn5c, %i5 : i32
+        %b0_eq5 = scalar.cmpi eq, %b0_i, %comp_5 : i32
+        %b0_tv5a = scf.select %in_5, %tail_5, %i0 : i32
+        %b0_tv5 = scf.select %b0_eq5, %b0_tv5a, %i0 : i32
+        %b0_lt6 = scalar.cmpi ult, %b0_i, %comp_6 : i32
+        %b0_dn6b = scf.select %sp_6, %i0, %rsb_6 : i32
+        %b0_dn6c = scf.select %b0_lt6, %b0_dn6b, %i0 : i32
+        %b0_dn6 = scalar.shli %b0_dn6c, %i6 : i32
+        %b0_eq6 = scalar.cmpi eq, %b0_i, %comp_6 : i32
+        %b0_tv6a = scf.select %in_6, %tail_6, %i0 : i32
+        %b0_tv6 = scf.select %b0_eq6, %b0_tv6a, %i0 : i32
+        %b0_lt7 = scalar.cmpi ult, %b0_i, %comp_7 : i32
+        %b0_dn7b = scf.select %sp_7, %i0, %rsb_7 : i32
+        %b0_dn7c = scf.select %b0_lt7, %b0_dn7b, %i0 : i32
+        %b0_dn7 = scalar.shli %b0_dn7c, %i7 : i32
+        %b0_eq7 = scalar.cmpi eq, %b0_i, %comp_7 : i32
+        %b0_tv7a = scf.select %in_7, %tail_7, %i0 : i32
+        %b0_tv7 = scf.select %b0_eq7, %b0_tv7a, %i0 : i32
+        %b0_dm_t0_0 = scalar.ori %b0_dn0, %b0_dn1 : i32
+        %b0_dm_t0_1 = scalar.ori %b0_dn2, %b0_dn3 : i32
+        %b0_dm_t0_2 = scalar.ori %b0_dn4, %b0_dn5 : i32
+        %b0_dm_t0_3 = scalar.ori %b0_dn6, %b0_dn7 : i32
+        %b0_dm_t1_0 = scalar.ori %b0_dm_t0_0, %b0_dm_t0_1 : i32
+        %b0_dm_t1_1 = scalar.ori %b0_dm_t0_2, %b0_dm_t0_3 : i32
+        %b0_dm = scalar.ori %b0_dm_t1_0, %b0_dm_t1_1 : i32
+        %b0_tmax_t0_0 = scalar.maxui %b0_tv0, %b0_tv1 : i32
+        %b0_tmax_t0_1 = scalar.maxui %b0_tv2, %b0_tv3 : i32
+        %b0_tmax_t0_2 = scalar.maxui %b0_tv4, %b0_tv5 : i32
+        %b0_tmax_t0_3 = scalar.maxui %b0_tv6, %b0_tv7 : i32
+        %b0_tmax_t1_0 = scalar.maxui %b0_tmax_t0_0, %b0_tmax_t0_1 : i32
+        %b0_tmax_t1_1 = scalar.maxui %b0_tmax_t0_2, %b0_tmax_t0_3 : i32
+        %b0_tmax = scalar.maxui %b0_tmax_t1_0, %b0_tmax_t1_1 : i32
+        %b0_fm = scalar.ori %b0_pm, %b0_dm : i32
+        %b0_full = scalar.cmpi ne, %b0_fm, %i0 : i32
+        %b0_tpw = scalar.shli %i1, %b0_tmax : i32
+        %b0_tav = scalar.subi %b0_tpw, %i1 : i32
+        %b0_av = scf.select %b0_full, %i15, %b0_tav : i32
+        %b0_hast = scalar.cmpi ne, %b0_tmax, %i0 : i32
+        %b0_inc_b = scalar.ori %b0_full, %b0_hast : i1
+        %b0_inmax = index.cmp ult, %b0, %maxc : index
+        %b0_inc = scalar.andi %b0_inc_b, %b0_inmax : i1
+        %b0_cnt = scf.select %b0_inc, %i1, %i0 : i32
+        %b0_bs = scalar.shli %b0_i, %i12 : i32
+        %b0_as = scalar.shli %b0_av, %i8 : i32
+        %b0_i0 = scalar.ori %b0_bs, %b0_as : i32
+        %b0_info = scalar.ori %b0_i0, %b0_fm : i32
+        %b1_rel = index.add %blk0, %c1 : index
+        %b1_rok = index.assume %b1_rel [range(%b1_rel, 0, 511)] : index
+        %b1 = index.add %w0, %b1_rel : index
+        %b1_i = index.cast %b1 : index to i32
+        %b1_pl = vector.load %planes[%b1_rok, %c0] : view<512x8xi8> -> vector<8xi8>
+        %b1_pw = vector.bitcast %b1_pl : vector<8xi8> to vector<2xi32>
+        %b1_w0 = vector.extract %b1_pw[0] : vector<2xi32> -> i32
+        %b1_w0_b0 = scalar.andi %b1_w0, %i1 : i32
+        %b1_w0_s1 = scalar.shrui %b1_w0, %i7 : i32
+        %b1_w0_b1 = scalar.andi %b1_w0_s1, %i2 : i32
+        %b1_w0_s2 = scalar.shrui %b1_w0, %i14 : i32
+        %b1_w0_b2 = scalar.andi %b1_w0_s2, %i4 : i32
+        %b1_w0_s3 = scalar.shrui %b1_w0, %i21 : i32
+        %b1_w0_b3 = scalar.andi %b1_w0_s3, %i8 : i32
+        %b1_m0_t0_0 = scalar.ori %b1_w0_b0, %b1_w0_b1 : i32
+        %b1_m0_t0_1 = scalar.ori %b1_w0_b2, %b1_w0_b3 : i32
+        %b1_m0 = scalar.ori %b1_m0_t0_0, %b1_m0_t0_1 : i32
+        %b1_w1 = vector.extract %b1_pw[1] : vector<2xi32> -> i32
+        %b1_w1_b0 = scalar.andi %b1_w1, %i1 : i32
+        %b1_w1_s1 = scalar.shrui %b1_w1, %i7 : i32
+        %b1_w1_b1 = scalar.andi %b1_w1_s1, %i2 : i32
+        %b1_w1_s2 = scalar.shrui %b1_w1, %i14 : i32
+        %b1_w1_b2 = scalar.andi %b1_w1_s2, %i4 : i32
+        %b1_w1_s3 = scalar.shrui %b1_w1, %i21 : i32
+        %b1_w1_b3 = scalar.andi %b1_w1_s3, %i8 : i32
+        %b1_m1_t0_0 = scalar.ori %b1_w1_b0, %b1_w1_b1 : i32
+        %b1_m1_t0_1 = scalar.ori %b1_w1_b2, %b1_w1_b3 : i32
+        %b1_m1 = scalar.ori %b1_m1_t0_0, %b1_m1_t0_1 : i32
+        %b1_m1s = scalar.shli %b1_m1, %i4 : i32
+        %b1_pm = scalar.ori %b1_m0, %b1_m1s : i32
+        %b1_lt0 = scalar.cmpi ult, %b1_i, %comp_0 : i32
+        %b1_dn0b = scf.select %sp_0, %i0, %rsb_0 : i32
+        %b1_dn0c = scf.select %b1_lt0, %b1_dn0b, %i0 : i32
+        %b1_dn0 = scalar.shli %b1_dn0c, %i0 : i32
+        %b1_eq0 = scalar.cmpi eq, %b1_i, %comp_0 : i32
+        %b1_tv0a = scf.select %in_0, %tail_0, %i0 : i32
+        %b1_tv0 = scf.select %b1_eq0, %b1_tv0a, %i0 : i32
+        %b1_lt1 = scalar.cmpi ult, %b1_i, %comp_1 : i32
+        %b1_dn1b = scf.select %sp_1, %i0, %rsb_1 : i32
+        %b1_dn1c = scf.select %b1_lt1, %b1_dn1b, %i0 : i32
+        %b1_dn1 = scalar.shli %b1_dn1c, %i1 : i32
+        %b1_eq1 = scalar.cmpi eq, %b1_i, %comp_1 : i32
+        %b1_tv1a = scf.select %in_1, %tail_1, %i0 : i32
+        %b1_tv1 = scf.select %b1_eq1, %b1_tv1a, %i0 : i32
+        %b1_lt2 = scalar.cmpi ult, %b1_i, %comp_2 : i32
+        %b1_dn2b = scf.select %sp_2, %i0, %rsb_2 : i32
+        %b1_dn2c = scf.select %b1_lt2, %b1_dn2b, %i0 : i32
+        %b1_dn2 = scalar.shli %b1_dn2c, %i2 : i32
+        %b1_eq2 = scalar.cmpi eq, %b1_i, %comp_2 : i32
+        %b1_tv2a = scf.select %in_2, %tail_2, %i0 : i32
+        %b1_tv2 = scf.select %b1_eq2, %b1_tv2a, %i0 : i32
+        %b1_lt3 = scalar.cmpi ult, %b1_i, %comp_3 : i32
+        %b1_dn3b = scf.select %sp_3, %i0, %rsb_3 : i32
+        %b1_dn3c = scf.select %b1_lt3, %b1_dn3b, %i0 : i32
+        %b1_dn3 = scalar.shli %b1_dn3c, %i3 : i32
+        %b1_eq3 = scalar.cmpi eq, %b1_i, %comp_3 : i32
+        %b1_tv3a = scf.select %in_3, %tail_3, %i0 : i32
+        %b1_tv3 = scf.select %b1_eq3, %b1_tv3a, %i0 : i32
+        %b1_lt4 = scalar.cmpi ult, %b1_i, %comp_4 : i32
+        %b1_dn4b = scf.select %sp_4, %i0, %rsb_4 : i32
+        %b1_dn4c = scf.select %b1_lt4, %b1_dn4b, %i0 : i32
+        %b1_dn4 = scalar.shli %b1_dn4c, %i4 : i32
+        %b1_eq4 = scalar.cmpi eq, %b1_i, %comp_4 : i32
+        %b1_tv4a = scf.select %in_4, %tail_4, %i0 : i32
+        %b1_tv4 = scf.select %b1_eq4, %b1_tv4a, %i0 : i32
+        %b1_lt5 = scalar.cmpi ult, %b1_i, %comp_5 : i32
+        %b1_dn5b = scf.select %sp_5, %i0, %rsb_5 : i32
+        %b1_dn5c = scf.select %b1_lt5, %b1_dn5b, %i0 : i32
+        %b1_dn5 = scalar.shli %b1_dn5c, %i5 : i32
+        %b1_eq5 = scalar.cmpi eq, %b1_i, %comp_5 : i32
+        %b1_tv5a = scf.select %in_5, %tail_5, %i0 : i32
+        %b1_tv5 = scf.select %b1_eq5, %b1_tv5a, %i0 : i32
+        %b1_lt6 = scalar.cmpi ult, %b1_i, %comp_6 : i32
+        %b1_dn6b = scf.select %sp_6, %i0, %rsb_6 : i32
+        %b1_dn6c = scf.select %b1_lt6, %b1_dn6b, %i0 : i32
+        %b1_dn6 = scalar.shli %b1_dn6c, %i6 : i32
+        %b1_eq6 = scalar.cmpi eq, %b1_i, %comp_6 : i32
+        %b1_tv6a = scf.select %in_6, %tail_6, %i0 : i32
+        %b1_tv6 = scf.select %b1_eq6, %b1_tv6a, %i0 : i32
+        %b1_lt7 = scalar.cmpi ult, %b1_i, %comp_7 : i32
+        %b1_dn7b = scf.select %sp_7, %i0, %rsb_7 : i32
+        %b1_dn7c = scf.select %b1_lt7, %b1_dn7b, %i0 : i32
+        %b1_dn7 = scalar.shli %b1_dn7c, %i7 : i32
+        %b1_eq7 = scalar.cmpi eq, %b1_i, %comp_7 : i32
+        %b1_tv7a = scf.select %in_7, %tail_7, %i0 : i32
+        %b1_tv7 = scf.select %b1_eq7, %b1_tv7a, %i0 : i32
+        %b1_dm_t0_0 = scalar.ori %b1_dn0, %b1_dn1 : i32
+        %b1_dm_t0_1 = scalar.ori %b1_dn2, %b1_dn3 : i32
+        %b1_dm_t0_2 = scalar.ori %b1_dn4, %b1_dn5 : i32
+        %b1_dm_t0_3 = scalar.ori %b1_dn6, %b1_dn7 : i32
+        %b1_dm_t1_0 = scalar.ori %b1_dm_t0_0, %b1_dm_t0_1 : i32
+        %b1_dm_t1_1 = scalar.ori %b1_dm_t0_2, %b1_dm_t0_3 : i32
+        %b1_dm = scalar.ori %b1_dm_t1_0, %b1_dm_t1_1 : i32
+        %b1_tmax_t0_0 = scalar.maxui %b1_tv0, %b1_tv1 : i32
+        %b1_tmax_t0_1 = scalar.maxui %b1_tv2, %b1_tv3 : i32
+        %b1_tmax_t0_2 = scalar.maxui %b1_tv4, %b1_tv5 : i32
+        %b1_tmax_t0_3 = scalar.maxui %b1_tv6, %b1_tv7 : i32
+        %b1_tmax_t1_0 = scalar.maxui %b1_tmax_t0_0, %b1_tmax_t0_1 : i32
+        %b1_tmax_t1_1 = scalar.maxui %b1_tmax_t0_2, %b1_tmax_t0_3 : i32
+        %b1_tmax = scalar.maxui %b1_tmax_t1_0, %b1_tmax_t1_1 : i32
+        %b1_fm = scalar.ori %b1_pm, %b1_dm : i32
+        %b1_full = scalar.cmpi ne, %b1_fm, %i0 : i32
+        %b1_tpw = scalar.shli %i1, %b1_tmax : i32
+        %b1_tav = scalar.subi %b1_tpw, %i1 : i32
+        %b1_av = scf.select %b1_full, %i15, %b1_tav : i32
+        %b1_hast = scalar.cmpi ne, %b1_tmax, %i0 : i32
+        %b1_inc_b = scalar.ori %b1_full, %b1_hast : i1
+        %b1_inmax = index.cmp ult, %b1, %maxc : index
+        %b1_inc = scalar.andi %b1_inc_b, %b1_inmax : i1
+        %b1_cnt = scf.select %b1_inc, %i1, %i0 : i32
+        %b1_bs = scalar.shli %b1_i, %i12 : i32
+        %b1_as = scalar.shli %b1_av, %i8 : i32
+        %b1_i0 = scalar.ori %b1_bs, %b1_as : i32
+        %b1_info = scalar.ori %b1_i0, %b1_fm : i32
+        %b2_rel = index.add %blk0, %c2 : index
+        %b2_rok = index.assume %b2_rel [range(%b2_rel, 0, 511)] : index
+        %b2 = index.add %w0, %b2_rel : index
+        %b2_i = index.cast %b2 : index to i32
+        %b2_pl = vector.load %planes[%b2_rok, %c0] : view<512x8xi8> -> vector<8xi8>
+        %b2_pw = vector.bitcast %b2_pl : vector<8xi8> to vector<2xi32>
+        %b2_w0 = vector.extract %b2_pw[0] : vector<2xi32> -> i32
+        %b2_w0_b0 = scalar.andi %b2_w0, %i1 : i32
+        %b2_w0_s1 = scalar.shrui %b2_w0, %i7 : i32
+        %b2_w0_b1 = scalar.andi %b2_w0_s1, %i2 : i32
+        %b2_w0_s2 = scalar.shrui %b2_w0, %i14 : i32
+        %b2_w0_b2 = scalar.andi %b2_w0_s2, %i4 : i32
+        %b2_w0_s3 = scalar.shrui %b2_w0, %i21 : i32
+        %b2_w0_b3 = scalar.andi %b2_w0_s3, %i8 : i32
+        %b2_m0_t0_0 = scalar.ori %b2_w0_b0, %b2_w0_b1 : i32
+        %b2_m0_t0_1 = scalar.ori %b2_w0_b2, %b2_w0_b3 : i32
+        %b2_m0 = scalar.ori %b2_m0_t0_0, %b2_m0_t0_1 : i32
+        %b2_w1 = vector.extract %b2_pw[1] : vector<2xi32> -> i32
+        %b2_w1_b0 = scalar.andi %b2_w1, %i1 : i32
+        %b2_w1_s1 = scalar.shrui %b2_w1, %i7 : i32
+        %b2_w1_b1 = scalar.andi %b2_w1_s1, %i2 : i32
+        %b2_w1_s2 = scalar.shrui %b2_w1, %i14 : i32
+        %b2_w1_b2 = scalar.andi %b2_w1_s2, %i4 : i32
+        %b2_w1_s3 = scalar.shrui %b2_w1, %i21 : i32
+        %b2_w1_b3 = scalar.andi %b2_w1_s3, %i8 : i32
+        %b2_m1_t0_0 = scalar.ori %b2_w1_b0, %b2_w1_b1 : i32
+        %b2_m1_t0_1 = scalar.ori %b2_w1_b2, %b2_w1_b3 : i32
+        %b2_m1 = scalar.ori %b2_m1_t0_0, %b2_m1_t0_1 : i32
+        %b2_m1s = scalar.shli %b2_m1, %i4 : i32
+        %b2_pm = scalar.ori %b2_m0, %b2_m1s : i32
+        %b2_lt0 = scalar.cmpi ult, %b2_i, %comp_0 : i32
+        %b2_dn0b = scf.select %sp_0, %i0, %rsb_0 : i32
+        %b2_dn0c = scf.select %b2_lt0, %b2_dn0b, %i0 : i32
+        %b2_dn0 = scalar.shli %b2_dn0c, %i0 : i32
+        %b2_eq0 = scalar.cmpi eq, %b2_i, %comp_0 : i32
+        %b2_tv0a = scf.select %in_0, %tail_0, %i0 : i32
+        %b2_tv0 = scf.select %b2_eq0, %b2_tv0a, %i0 : i32
+        %b2_lt1 = scalar.cmpi ult, %b2_i, %comp_1 : i32
+        %b2_dn1b = scf.select %sp_1, %i0, %rsb_1 : i32
+        %b2_dn1c = scf.select %b2_lt1, %b2_dn1b, %i0 : i32
+        %b2_dn1 = scalar.shli %b2_dn1c, %i1 : i32
+        %b2_eq1 = scalar.cmpi eq, %b2_i, %comp_1 : i32
+        %b2_tv1a = scf.select %in_1, %tail_1, %i0 : i32
+        %b2_tv1 = scf.select %b2_eq1, %b2_tv1a, %i0 : i32
+        %b2_lt2 = scalar.cmpi ult, %b2_i, %comp_2 : i32
+        %b2_dn2b = scf.select %sp_2, %i0, %rsb_2 : i32
+        %b2_dn2c = scf.select %b2_lt2, %b2_dn2b, %i0 : i32
+        %b2_dn2 = scalar.shli %b2_dn2c, %i2 : i32
+        %b2_eq2 = scalar.cmpi eq, %b2_i, %comp_2 : i32
+        %b2_tv2a = scf.select %in_2, %tail_2, %i0 : i32
+        %b2_tv2 = scf.select %b2_eq2, %b2_tv2a, %i0 : i32
+        %b2_lt3 = scalar.cmpi ult, %b2_i, %comp_3 : i32
+        %b2_dn3b = scf.select %sp_3, %i0, %rsb_3 : i32
+        %b2_dn3c = scf.select %b2_lt3, %b2_dn3b, %i0 : i32
+        %b2_dn3 = scalar.shli %b2_dn3c, %i3 : i32
+        %b2_eq3 = scalar.cmpi eq, %b2_i, %comp_3 : i32
+        %b2_tv3a = scf.select %in_3, %tail_3, %i0 : i32
+        %b2_tv3 = scf.select %b2_eq3, %b2_tv3a, %i0 : i32
+        %b2_lt4 = scalar.cmpi ult, %b2_i, %comp_4 : i32
+        %b2_dn4b = scf.select %sp_4, %i0, %rsb_4 : i32
+        %b2_dn4c = scf.select %b2_lt4, %b2_dn4b, %i0 : i32
+        %b2_dn4 = scalar.shli %b2_dn4c, %i4 : i32
+        %b2_eq4 = scalar.cmpi eq, %b2_i, %comp_4 : i32
+        %b2_tv4a = scf.select %in_4, %tail_4, %i0 : i32
+        %b2_tv4 = scf.select %b2_eq4, %b2_tv4a, %i0 : i32
+        %b2_lt5 = scalar.cmpi ult, %b2_i, %comp_5 : i32
+        %b2_dn5b = scf.select %sp_5, %i0, %rsb_5 : i32
+        %b2_dn5c = scf.select %b2_lt5, %b2_dn5b, %i0 : i32
+        %b2_dn5 = scalar.shli %b2_dn5c, %i5 : i32
+        %b2_eq5 = scalar.cmpi eq, %b2_i, %comp_5 : i32
+        %b2_tv5a = scf.select %in_5, %tail_5, %i0 : i32
+        %b2_tv5 = scf.select %b2_eq5, %b2_tv5a, %i0 : i32
+        %b2_lt6 = scalar.cmpi ult, %b2_i, %comp_6 : i32
+        %b2_dn6b = scf.select %sp_6, %i0, %rsb_6 : i32
+        %b2_dn6c = scf.select %b2_lt6, %b2_dn6b, %i0 : i32
+        %b2_dn6 = scalar.shli %b2_dn6c, %i6 : i32
+        %b2_eq6 = scalar.cmpi eq, %b2_i, %comp_6 : i32
+        %b2_tv6a = scf.select %in_6, %tail_6, %i0 : i32
+        %b2_tv6 = scf.select %b2_eq6, %b2_tv6a, %i0 : i32
+        %b2_lt7 = scalar.cmpi ult, %b2_i, %comp_7 : i32
+        %b2_dn7b = scf.select %sp_7, %i0, %rsb_7 : i32
+        %b2_dn7c = scf.select %b2_lt7, %b2_dn7b, %i0 : i32
+        %b2_dn7 = scalar.shli %b2_dn7c, %i7 : i32
+        %b2_eq7 = scalar.cmpi eq, %b2_i, %comp_7 : i32
+        %b2_tv7a = scf.select %in_7, %tail_7, %i0 : i32
+        %b2_tv7 = scf.select %b2_eq7, %b2_tv7a, %i0 : i32
+        %b2_dm_t0_0 = scalar.ori %b2_dn0, %b2_dn1 : i32
+        %b2_dm_t0_1 = scalar.ori %b2_dn2, %b2_dn3 : i32
+        %b2_dm_t0_2 = scalar.ori %b2_dn4, %b2_dn5 : i32
+        %b2_dm_t0_3 = scalar.ori %b2_dn6, %b2_dn7 : i32
+        %b2_dm_t1_0 = scalar.ori %b2_dm_t0_0, %b2_dm_t0_1 : i32
+        %b2_dm_t1_1 = scalar.ori %b2_dm_t0_2, %b2_dm_t0_3 : i32
+        %b2_dm = scalar.ori %b2_dm_t1_0, %b2_dm_t1_1 : i32
+        %b2_tmax_t0_0 = scalar.maxui %b2_tv0, %b2_tv1 : i32
+        %b2_tmax_t0_1 = scalar.maxui %b2_tv2, %b2_tv3 : i32
+        %b2_tmax_t0_2 = scalar.maxui %b2_tv4, %b2_tv5 : i32
+        %b2_tmax_t0_3 = scalar.maxui %b2_tv6, %b2_tv7 : i32
+        %b2_tmax_t1_0 = scalar.maxui %b2_tmax_t0_0, %b2_tmax_t0_1 : i32
+        %b2_tmax_t1_1 = scalar.maxui %b2_tmax_t0_2, %b2_tmax_t0_3 : i32
+        %b2_tmax = scalar.maxui %b2_tmax_t1_0, %b2_tmax_t1_1 : i32
+        %b2_fm = scalar.ori %b2_pm, %b2_dm : i32
+        %b2_full = scalar.cmpi ne, %b2_fm, %i0 : i32
+        %b2_tpw = scalar.shli %i1, %b2_tmax : i32
+        %b2_tav = scalar.subi %b2_tpw, %i1 : i32
+        %b2_av = scf.select %b2_full, %i15, %b2_tav : i32
+        %b2_hast = scalar.cmpi ne, %b2_tmax, %i0 : i32
+        %b2_inc_b = scalar.ori %b2_full, %b2_hast : i1
+        %b2_inmax = index.cmp ult, %b2, %maxc : index
+        %b2_inc = scalar.andi %b2_inc_b, %b2_inmax : i1
+        %b2_cnt = scf.select %b2_inc, %i1, %i0 : i32
+        %b2_bs = scalar.shli %b2_i, %i12 : i32
+        %b2_as = scalar.shli %b2_av, %i8 : i32
+        %b2_i0 = scalar.ori %b2_bs, %b2_as : i32
+        %b2_info = scalar.ori %b2_i0, %b2_fm : i32
+        %b3_rel = index.add %blk0, %c3 : index
+        %b3_rok = index.assume %b3_rel [range(%b3_rel, 0, 511)] : index
+        %b3 = index.add %w0, %b3_rel : index
+        %b3_i = index.cast %b3 : index to i32
+        %b3_pl = vector.load %planes[%b3_rok, %c0] : view<512x8xi8> -> vector<8xi8>
+        %b3_pw = vector.bitcast %b3_pl : vector<8xi8> to vector<2xi32>
+        %b3_w0 = vector.extract %b3_pw[0] : vector<2xi32> -> i32
+        %b3_w0_b0 = scalar.andi %b3_w0, %i1 : i32
+        %b3_w0_s1 = scalar.shrui %b3_w0, %i7 : i32
+        %b3_w0_b1 = scalar.andi %b3_w0_s1, %i2 : i32
+        %b3_w0_s2 = scalar.shrui %b3_w0, %i14 : i32
+        %b3_w0_b2 = scalar.andi %b3_w0_s2, %i4 : i32
+        %b3_w0_s3 = scalar.shrui %b3_w0, %i21 : i32
+        %b3_w0_b3 = scalar.andi %b3_w0_s3, %i8 : i32
+        %b3_m0_t0_0 = scalar.ori %b3_w0_b0, %b3_w0_b1 : i32
+        %b3_m0_t0_1 = scalar.ori %b3_w0_b2, %b3_w0_b3 : i32
+        %b3_m0 = scalar.ori %b3_m0_t0_0, %b3_m0_t0_1 : i32
+        %b3_w1 = vector.extract %b3_pw[1] : vector<2xi32> -> i32
+        %b3_w1_b0 = scalar.andi %b3_w1, %i1 : i32
+        %b3_w1_s1 = scalar.shrui %b3_w1, %i7 : i32
+        %b3_w1_b1 = scalar.andi %b3_w1_s1, %i2 : i32
+        %b3_w1_s2 = scalar.shrui %b3_w1, %i14 : i32
+        %b3_w1_b2 = scalar.andi %b3_w1_s2, %i4 : i32
+        %b3_w1_s3 = scalar.shrui %b3_w1, %i21 : i32
+        %b3_w1_b3 = scalar.andi %b3_w1_s3, %i8 : i32
+        %b3_m1_t0_0 = scalar.ori %b3_w1_b0, %b3_w1_b1 : i32
+        %b3_m1_t0_1 = scalar.ori %b3_w1_b2, %b3_w1_b3 : i32
+        %b3_m1 = scalar.ori %b3_m1_t0_0, %b3_m1_t0_1 : i32
+        %b3_m1s = scalar.shli %b3_m1, %i4 : i32
+        %b3_pm = scalar.ori %b3_m0, %b3_m1s : i32
+        %b3_lt0 = scalar.cmpi ult, %b3_i, %comp_0 : i32
+        %b3_dn0b = scf.select %sp_0, %i0, %rsb_0 : i32
+        %b3_dn0c = scf.select %b3_lt0, %b3_dn0b, %i0 : i32
+        %b3_dn0 = scalar.shli %b3_dn0c, %i0 : i32
+        %b3_eq0 = scalar.cmpi eq, %b3_i, %comp_0 : i32
+        %b3_tv0a = scf.select %in_0, %tail_0, %i0 : i32
+        %b3_tv0 = scf.select %b3_eq0, %b3_tv0a, %i0 : i32
+        %b3_lt1 = scalar.cmpi ult, %b3_i, %comp_1 : i32
+        %b3_dn1b = scf.select %sp_1, %i0, %rsb_1 : i32
+        %b3_dn1c = scf.select %b3_lt1, %b3_dn1b, %i0 : i32
+        %b3_dn1 = scalar.shli %b3_dn1c, %i1 : i32
+        %b3_eq1 = scalar.cmpi eq, %b3_i, %comp_1 : i32
+        %b3_tv1a = scf.select %in_1, %tail_1, %i0 : i32
+        %b3_tv1 = scf.select %b3_eq1, %b3_tv1a, %i0 : i32
+        %b3_lt2 = scalar.cmpi ult, %b3_i, %comp_2 : i32
+        %b3_dn2b = scf.select %sp_2, %i0, %rsb_2 : i32
+        %b3_dn2c = scf.select %b3_lt2, %b3_dn2b, %i0 : i32
+        %b3_dn2 = scalar.shli %b3_dn2c, %i2 : i32
+        %b3_eq2 = scalar.cmpi eq, %b3_i, %comp_2 : i32
+        %b3_tv2a = scf.select %in_2, %tail_2, %i0 : i32
+        %b3_tv2 = scf.select %b3_eq2, %b3_tv2a, %i0 : i32
+        %b3_lt3 = scalar.cmpi ult, %b3_i, %comp_3 : i32
+        %b3_dn3b = scf.select %sp_3, %i0, %rsb_3 : i32
+        %b3_dn3c = scf.select %b3_lt3, %b3_dn3b, %i0 : i32
+        %b3_dn3 = scalar.shli %b3_dn3c, %i3 : i32
+        %b3_eq3 = scalar.cmpi eq, %b3_i, %comp_3 : i32
+        %b3_tv3a = scf.select %in_3, %tail_3, %i0 : i32
+        %b3_tv3 = scf.select %b3_eq3, %b3_tv3a, %i0 : i32
+        %b3_lt4 = scalar.cmpi ult, %b3_i, %comp_4 : i32
+        %b3_dn4b = scf.select %sp_4, %i0, %rsb_4 : i32
+        %b3_dn4c = scf.select %b3_lt4, %b3_dn4b, %i0 : i32
+        %b3_dn4 = scalar.shli %b3_dn4c, %i4 : i32
+        %b3_eq4 = scalar.cmpi eq, %b3_i, %comp_4 : i32
+        %b3_tv4a = scf.select %in_4, %tail_4, %i0 : i32
+        %b3_tv4 = scf.select %b3_eq4, %b3_tv4a, %i0 : i32
+        %b3_lt5 = scalar.cmpi ult, %b3_i, %comp_5 : i32
+        %b3_dn5b = scf.select %sp_5, %i0, %rsb_5 : i32
+        %b3_dn5c = scf.select %b3_lt5, %b3_dn5b, %i0 : i32
+        %b3_dn5 = scalar.shli %b3_dn5c, %i5 : i32
+        %b3_eq5 = scalar.cmpi eq, %b3_i, %comp_5 : i32
+        %b3_tv5a = scf.select %in_5, %tail_5, %i0 : i32
+        %b3_tv5 = scf.select %b3_eq5, %b3_tv5a, %i0 : i32
+        %b3_lt6 = scalar.cmpi ult, %b3_i, %comp_6 : i32
+        %b3_dn6b = scf.select %sp_6, %i0, %rsb_6 : i32
+        %b3_dn6c = scf.select %b3_lt6, %b3_dn6b, %i0 : i32
+        %b3_dn6 = scalar.shli %b3_dn6c, %i6 : i32
+        %b3_eq6 = scalar.cmpi eq, %b3_i, %comp_6 : i32
+        %b3_tv6a = scf.select %in_6, %tail_6, %i0 : i32
+        %b3_tv6 = scf.select %b3_eq6, %b3_tv6a, %i0 : i32
+        %b3_lt7 = scalar.cmpi ult, %b3_i, %comp_7 : i32
+        %b3_dn7b = scf.select %sp_7, %i0, %rsb_7 : i32
+        %b3_dn7c = scf.select %b3_lt7, %b3_dn7b, %i0 : i32
+        %b3_dn7 = scalar.shli %b3_dn7c, %i7 : i32
+        %b3_eq7 = scalar.cmpi eq, %b3_i, %comp_7 : i32
+        %b3_tv7a = scf.select %in_7, %tail_7, %i0 : i32
+        %b3_tv7 = scf.select %b3_eq7, %b3_tv7a, %i0 : i32
+        %b3_dm_t0_0 = scalar.ori %b3_dn0, %b3_dn1 : i32
+        %b3_dm_t0_1 = scalar.ori %b3_dn2, %b3_dn3 : i32
+        %b3_dm_t0_2 = scalar.ori %b3_dn4, %b3_dn5 : i32
+        %b3_dm_t0_3 = scalar.ori %b3_dn6, %b3_dn7 : i32
+        %b3_dm_t1_0 = scalar.ori %b3_dm_t0_0, %b3_dm_t0_1 : i32
+        %b3_dm_t1_1 = scalar.ori %b3_dm_t0_2, %b3_dm_t0_3 : i32
+        %b3_dm = scalar.ori %b3_dm_t1_0, %b3_dm_t1_1 : i32
+        %b3_tmax_t0_0 = scalar.maxui %b3_tv0, %b3_tv1 : i32
+        %b3_tmax_t0_1 = scalar.maxui %b3_tv2, %b3_tv3 : i32
+        %b3_tmax_t0_2 = scalar.maxui %b3_tv4, %b3_tv5 : i32
+        %b3_tmax_t0_3 = scalar.maxui %b3_tv6, %b3_tv7 : i32
+        %b3_tmax_t1_0 = scalar.maxui %b3_tmax_t0_0, %b3_tmax_t0_1 : i32
+        %b3_tmax_t1_1 = scalar.maxui %b3_tmax_t0_2, %b3_tmax_t0_3 : i32
+        %b3_tmax = scalar.maxui %b3_tmax_t1_0, %b3_tmax_t1_1 : i32
+        %b3_fm = scalar.ori %b3_pm, %b3_dm : i32
+        %b3_full = scalar.cmpi ne, %b3_fm, %i0 : i32
+        %b3_tpw = scalar.shli %i1, %b3_tmax : i32
+        %b3_tav = scalar.subi %b3_tpw, %i1 : i32
+        %b3_av = scf.select %b3_full, %i15, %b3_tav : i32
+        %b3_hast = scalar.cmpi ne, %b3_tmax, %i0 : i32
+        %b3_inc_b = scalar.ori %b3_full, %b3_hast : i1
+        %b3_inmax = index.cmp ult, %b3, %maxc : index
+        %b3_inc = scalar.andi %b3_inc_b, %b3_inmax : i1
+        %b3_cnt = scf.select %b3_inc, %i1, %i0 : i32
+        %b3_bs = scalar.shli %b3_i, %i12 : i32
+        %b3_as = scalar.shli %b3_av, %i8 : i32
+        %b3_i0 = scalar.ori %b3_bs, %b3_as : i32
+        %b3_info = scalar.ori %b3_i0, %b3_fm : i32
+        %cnt01 = scalar.addi %b0_cnt, %b1_cnt : i32
+        %cnt23 = scalar.addi %b2_cnt, %b3_cnt : i32
+        %cnt = scalar.addi %cnt01, %cnt23 : i32
+        %lane_i = index.cast %lane : index to i32
+        %up1, %upu1 = kernel.subgroup.shuffle<up> %cnt, %i1, %i32 : i32, i32, i32
+        %upok1 = scalar.cmpi uge, %lane_i, %i1 : i32
+        %upv1 = scf.select %upok1, %up1, %i0 : i32
+        %scan1 = scalar.addi %cnt, %upv1 : i32
+        %up2, %upu2 = kernel.subgroup.shuffle<up> %scan1, %i2, %i32 : i32, i32, i32
+        %upok2 = scalar.cmpi uge, %lane_i, %i2 : i32
+        %upv2 = scf.select %upok2, %up2, %i0 : i32
+        %scan2 = scalar.addi %scan1, %upv2 : i32
+        %up4, %upu4 = kernel.subgroup.shuffle<up> %scan2, %i4, %i32 : i32, i32, i32
+        %upok4 = scalar.cmpi uge, %lane_i, %i4 : i32
+        %upv4 = scf.select %upok4, %up4, %i0 : i32
+        %scan4 = scalar.addi %scan2, %upv4 : i32
+        %up8, %upu8 = kernel.subgroup.shuffle<up> %scan4, %i8, %i32 : i32, i32, i32
+        %upok8 = scalar.cmpi uge, %lane_i, %i8 : i32
+        %upv8 = scf.select %upok8, %up8, %i0 : i32
+        %scan8 = scalar.addi %scan4, %upv8 : i32
+        %up16, %upu16 = kernel.subgroup.shuffle<up> %scan8, %i16, %i32 : i32, i32, i32
+        %upok16 = scalar.cmpi uge, %lane_i, %i16 : i32
+        %upv16 = scf.select %upok16, %up16, %i0 : i32
+        %scan16 = scalar.addi %scan8, %upv16 : i32
+        %sg_tot = kernel.subgroup.broadcast %scan16 from %i31 : i32, i32
+        %is_l0 = index.cmp eq, %lane, %c0 : index
+        scf.if %is_l0 {
+          view.store %sg_tot, %tots[%sg] : i32, view<4xi32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %tot0 = view.load %tots[%c0] : view<4xi32> -> i32
+        %tot1 = view.load %tots[%c1] : view<4xi32> -> i32
+        %tot2 = view.load %tots[%c2] : view<4xi32> -> i32
+        %tot3 = view.load %tots[%c3] : view<4xi32> -> i32
+        %tot01 = scalar.addi %tot0, %tot1 : i32
+        %tot012 = scalar.addi %tot01, %tot2 : i32
+        %total = scalar.addi %tot012, %tot3 : i32
+        %sg_i = index.cast %sg : index to i32
+        %pre1 = scalar.cmpi ugt, %sg_i, %i0 : i32
+        %pre2 = scalar.cmpi ugt, %sg_i, %i1 : i32
+        %pre3 = scalar.cmpi ugt, %sg_i, %i2 : i32
+        %pv1 = scf.select %pre1, %tot0, %i0 : i32
+        %pv2 = scf.select %pre2, %tot1, %i0 : i32
+        %pv3 = scf.select %pre3, %tot2, %i0 : i32
+        %pv12 = scalar.addi %pv1, %pv2 : i32
+        %sg_off = scalar.addi %pv12, %pv3 : i32
+        %excl0 = scalar.subi %scan16, %cnt : i32
+        %excl = scalar.addi %excl0, %sg_off : i32
+        scf.if %b0_inc {
+          %b0_pos_i = index.cast %excl : i32 to index
+          %b0_pos = index.assume %b0_pos_i [range(%b0_pos_i, 0, 511)] : index
+          %b0_lg_v = index.mul %b0, %c4 : index
+          %b0_lg = index.assume %b0_lg_v [range(%b0_lg_v, 0, 1048572), lt(%b0_lg_v, %cap)] : index
+          %b0_pt = func.call @flash_next_physical_token(%rows, %seg_row, %b0_lg) : (buffer, index, index) -> (index)
+          %b0_pb = index.div %b0_pt, %c4 : index
+          %b0_pbw = index.cast %b0_pb : index to i32
+          view.store %b0_info, %desc[%b0_pos] : i32, view<512xi32>
+          view.store %b0_pbw, %physv[%b0_pos] : i32, view<512xi32>
+        }
+        %pos1 = scalar.addi %excl, %b0_cnt : i32
+        scf.if %b1_inc {
+          %b1_pos_i = index.cast %pos1 : i32 to index
+          %b1_pos = index.assume %b1_pos_i [range(%b1_pos_i, 0, 511)] : index
+          %b1_lg_v = index.mul %b1, %c4 : index
+          %b1_lg = index.assume %b1_lg_v [range(%b1_lg_v, 0, 1048572), lt(%b1_lg_v, %cap)] : index
+          %b1_pt = func.call @flash_next_physical_token(%rows, %seg_row, %b1_lg) : (buffer, index, index) -> (index)
+          %b1_pb = index.div %b1_pt, %c4 : index
+          %b1_pbw = index.cast %b1_pb : index to i32
+          view.store %b1_info, %desc[%b1_pos] : i32, view<512xi32>
+          view.store %b1_pbw, %physv[%b1_pos] : i32, view<512xi32>
+        }
+        %pos2 = scalar.addi %pos1, %b1_cnt : i32
+        scf.if %b2_inc {
+          %b2_pos_i = index.cast %pos2 : i32 to index
+          %b2_pos = index.assume %b2_pos_i [range(%b2_pos_i, 0, 511)] : index
+          %b2_lg_v = index.mul %b2, %c4 : index
+          %b2_lg = index.assume %b2_lg_v [range(%b2_lg_v, 0, 1048572), lt(%b2_lg_v, %cap)] : index
+          %b2_pt = func.call @flash_next_physical_token(%rows, %seg_row, %b2_lg) : (buffer, index, index) -> (index)
+          %b2_pb = index.div %b2_pt, %c4 : index
+          %b2_pbw = index.cast %b2_pb : index to i32
+          view.store %b2_info, %desc[%b2_pos] : i32, view<512xi32>
+          view.store %b2_pbw, %physv[%b2_pos] : i32, view<512xi32>
+        }
+        %pos3 = scalar.addi %pos2, %b2_cnt : i32
+        scf.if %b3_inc {
+          %b3_pos_i = index.cast %pos3 : i32 to index
+          %b3_pos = index.assume %b3_pos_i [range(%b3_pos_i, 0, 511)] : index
+          %b3_lg_v = index.mul %b3, %c4 : index
+          %b3_lg = index.assume %b3_lg_v [range(%b3_lg_v, 0, 1048572), lt(%b3_lg_v, %cap)] : index
+          %b3_pt = func.call @flash_next_physical_token(%rows, %seg_row, %b3_lg) : (buffer, index, index) -> (index)
+          %b3_pb = index.div %b3_pt, %c4 : index
+          %b3_pbw = index.cast %b3_pb : index to i32
+          view.store %b3_info, %desc[%b3_pos] : i32, view<512xi32>
+          view.store %b3_pbw, %physv[%b3_pos] : i32, view<512xi32>
+        }
+        %pos4 = scalar.addi %pos3, %b3_cnt : i32
+        %tot_p7 = scalar.addi %total, %i7 : i32
+        %tot_r8 = scalar.andi %tot_p7, %i_mask8 : i32
+        %npad = scalar.subi %tot_r8, %total : i32
+        %tid_i = index.cast %tid : index to i32
+        %is_pad = scalar.cmpi ult, %tid_i, %npad : i32
+        scf.if %is_pad {
+          %pad_pos_w = scalar.addi %total, %tid_i : i32
+          %pad_pos_i = index.cast %pad_pos_w : i32 to index
+          %pad_pos = index.assume %pad_pos_i [range(%pad_pos_i, 0, 511)] : index
+          view.store %i_pad, %desc[%pad_pos] : i32, view<512xi32>
+          view.store %fb_phys, %physv[%pad_pos] : i32, view<512xi32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %nsteps_w = scalar.shrui %tot_r8, %i3 : i32
+        %nsteps = index.cast %nsteps_w : i32 to index
+        %yo_0, %yo_1, %ym_0, %ym_1, %ym_2, %ym_3, %yl_0, %yl_1, %yl_2, %yl_3 = scf.for %step = [%c0 to %nsteps step %c1](%to_0 = %wo_0 : vector<32xf32>, %to_1 = %wo_1 : vector<32xf32>, %tm_0 = %wm_0 : f32, %tm_1 = %wm_1 : f32, %tm_2 = %wm_2 : f32, %tm_3 = %wm_3 : f32, %tl_0 = %wl_0 : f32, %tl_1 = %wl_1 : f32, %tl_2 = %wl_2 : f32, %tl_3 = %wl_3 : f32) -> (vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32) {
+          %sbase = index.mul %step, %c8 : index
+          %kb0 = index.add %sbase, %cp4 : index
+          %kb = index.assume %kb0 [range(%kb0, 0, 508)] : index
+          %info4 = vector.load %desc[%kb] : view<512xi32> -> vector<4xi32>
+          %phys4 = vector.load %physv[%kb] : view<512xi32> -> vector<4xi32>
+          %pk0_w = vector.extract %phys4[0] : vector<4xi32> -> i32
+          %pk0_v = index.cast %pk0_w : i32 to index
+          %pk0 = index.assume %pk0_v [ge(%pk0_v, 0), lt(%pk0_v, %pblocks)] : index
+          %pk1_w = vector.extract %phys4[1] : vector<4xi32> -> i32
+          %pk1_v = index.cast %pk1_w : i32 to index
+          %pk1 = index.assume %pk1_v [ge(%pk1_v, 0), lt(%pk1_v, %pblocks)] : index
+          %pk2_w = vector.extract %phys4[2] : vector<4xi32> -> i32
+          %pk2_v = index.cast %pk2_w : i32 to index
+          %pk2 = index.assume %pk2_v [ge(%pk2_v, 0), lt(%pk2_v, %pblocks)] : index
+          %pk3_w = vector.extract %phys4[3] : vector<4xi32> -> i32
+          %pk3_v = index.cast %pk3_w : i32 to index
+          %pk3 = index.assume %pk3_v [ge(%pk3_v, 0), lt(%pk3_v, %pblocks)] : index
+          %kc_0_raw = index.add %sg2, %c0 : index
+          %kc_0_h0 = index.mul %kc_0_raw, %c2 : index
+          %kc_0_h1 = index.add %kc_0_h0, %r0_hi : index
+          %kh_0 = index.assume %kc_0_h1 [range(%kc_0_h1, 0, 15)] : index
+          %km_0_0_0_r = index.add %ch2, %c0 : index
+          %km_0_0_0 = index.assume %km_0_0_0_r [range(%km_0_0_0_r, 0, 3)] : index
+          %kl_0_0_0 = vector.load %keys_h[%pk0, %kh_0, %km_0_0_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_0_1_r = index.add %ch2, %c1 : index
+          %km_0_0_1 = index.assume %km_0_0_1_r [range(%km_0_0_1_r, 0, 3)] : index
+          %kl_0_0_1 = vector.load %keys_h[%pk0, %kh_0, %km_0_0_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_1_0_r = index.add %ch2, %c0 : index
+          %km_0_1_0 = index.assume %km_0_1_0_r [range(%km_0_1_0_r, 0, 3)] : index
+          %kl_0_1_0 = vector.load %keys_h[%pk1, %kh_0, %km_0_1_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_1_1_r = index.add %ch2, %c1 : index
+          %km_0_1_1 = index.assume %km_0_1_1_r [range(%km_0_1_1_r, 0, 3)] : index
+          %kl_0_1_1 = vector.load %keys_h[%pk1, %kh_0, %km_0_1_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_2_0_r = index.add %ch2, %c0 : index
+          %km_0_2_0 = index.assume %km_0_2_0_r [range(%km_0_2_0_r, 0, 3)] : index
+          %kl_0_2_0 = vector.load %keys_h[%pk2, %kh_0, %km_0_2_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_2_1_r = index.add %ch2, %c1 : index
+          %km_0_2_1 = index.assume %km_0_2_1_r [range(%km_0_2_1_r, 0, 3)] : index
+          %kl_0_2_1 = vector.load %keys_h[%pk2, %kh_0, %km_0_2_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_3_0_r = index.add %ch2, %c0 : index
+          %km_0_3_0 = index.assume %km_0_3_0_r [range(%km_0_3_0_r, 0, 3)] : index
+          %kl_0_3_0 = vector.load %keys_h[%pk3, %kh_0, %km_0_3_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_0_3_1_r = index.add %ch2, %c1 : index
+          %km_0_3_1 = index.assume %km_0_3_1_r [range(%km_0_3_1_r, 0, 3)] : index
+          %kl_0_3_1 = vector.load %keys_h[%pk3, %kh_0, %km_0_3_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %ke_0_0_0 = vector.extract %kl_0_0_0[0] : vector<4xbf16> -> bf16
+          %ke_0_0_1 = vector.extract %kl_0_1_0[0] : vector<4xbf16> -> bf16
+          %ke_0_0_2 = vector.extract %kl_0_2_0[0] : vector<4xbf16> -> bf16
+          %ke_0_0_3 = vector.extract %kl_0_3_0[0] : vector<4xbf16> -> bf16
+          %kk_0_0 = vector.from_elements %ke_0_0_0, %ke_0_0_1, %ke_0_0_2, %ke_0_0_3 : vector<4xbf16>
+          %ke_0_1_0 = vector.extract %kl_0_0_0[2] : vector<4xbf16> -> bf16
+          %ke_0_1_1 = vector.extract %kl_0_1_0[2] : vector<4xbf16> -> bf16
+          %ke_0_1_2 = vector.extract %kl_0_2_0[2] : vector<4xbf16> -> bf16
+          %ke_0_1_3 = vector.extract %kl_0_3_0[2] : vector<4xbf16> -> bf16
+          %kk_0_1 = vector.from_elements %ke_0_1_0, %ke_0_1_1, %ke_0_1_2, %ke_0_1_3 : vector<4xbf16>
+          %ke_0_2_0 = vector.extract %kl_0_0_1[0] : vector<4xbf16> -> bf16
+          %ke_0_2_1 = vector.extract %kl_0_1_1[0] : vector<4xbf16> -> bf16
+          %ke_0_2_2 = vector.extract %kl_0_2_1[0] : vector<4xbf16> -> bf16
+          %ke_0_2_3 = vector.extract %kl_0_3_1[0] : vector<4xbf16> -> bf16
+          %kk_0_2 = vector.from_elements %ke_0_2_0, %ke_0_2_1, %ke_0_2_2, %ke_0_2_3 : vector<4xbf16>
+          %ke_0_3_0 = vector.extract %kl_0_0_1[2] : vector<4xbf16> -> bf16
+          %ke_0_3_1 = vector.extract %kl_0_1_1[2] : vector<4xbf16> -> bf16
+          %ke_0_3_2 = vector.extract %kl_0_2_1[2] : vector<4xbf16> -> bf16
+          %ke_0_3_3 = vector.extract %kl_0_3_1[2] : vector<4xbf16> -> bf16
+          %kk_0_3 = vector.from_elements %ke_0_3_0, %ke_0_3_1, %ke_0_3_2, %ke_0_3_3 : vector<4xbf16>
+          %ke_0_4_0 = vector.extract %kl_0_0_0[1] : vector<4xbf16> -> bf16
+          %ke_0_4_1 = vector.extract %kl_0_1_0[1] : vector<4xbf16> -> bf16
+          %ke_0_4_2 = vector.extract %kl_0_2_0[1] : vector<4xbf16> -> bf16
+          %ke_0_4_3 = vector.extract %kl_0_3_0[1] : vector<4xbf16> -> bf16
+          %kk_0_4 = vector.from_elements %ke_0_4_0, %ke_0_4_1, %ke_0_4_2, %ke_0_4_3 : vector<4xbf16>
+          %ke_0_5_0 = vector.extract %kl_0_0_0[3] : vector<4xbf16> -> bf16
+          %ke_0_5_1 = vector.extract %kl_0_1_0[3] : vector<4xbf16> -> bf16
+          %ke_0_5_2 = vector.extract %kl_0_2_0[3] : vector<4xbf16> -> bf16
+          %ke_0_5_3 = vector.extract %kl_0_3_0[3] : vector<4xbf16> -> bf16
+          %kk_0_5 = vector.from_elements %ke_0_5_0, %ke_0_5_1, %ke_0_5_2, %ke_0_5_3 : vector<4xbf16>
+          %ke_0_6_0 = vector.extract %kl_0_0_1[1] : vector<4xbf16> -> bf16
+          %ke_0_6_1 = vector.extract %kl_0_1_1[1] : vector<4xbf16> -> bf16
+          %ke_0_6_2 = vector.extract %kl_0_2_1[1] : vector<4xbf16> -> bf16
+          %ke_0_6_3 = vector.extract %kl_0_3_1[1] : vector<4xbf16> -> bf16
+          %kk_0_6 = vector.from_elements %ke_0_6_0, %ke_0_6_1, %ke_0_6_2, %ke_0_6_3 : vector<4xbf16>
+          %ke_0_7_0 = vector.extract %kl_0_0_1[3] : vector<4xbf16> -> bf16
+          %ke_0_7_1 = vector.extract %kl_0_1_1[3] : vector<4xbf16> -> bf16
+          %ke_0_7_2 = vector.extract %kl_0_2_1[3] : vector<4xbf16> -> bf16
+          %ke_0_7_3 = vector.extract %kl_0_3_1[3] : vector<4xbf16> -> bf16
+          %kk_0_7 = vector.from_elements %ke_0_7_0, %ke_0_7_1, %ke_0_7_2, %ke_0_7_3 : vector<4xbf16>
+          %kv_0_c0_0 = vector.concat<0> %kk_0_0, %kk_0_1 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_0_c0_1 = vector.concat<0> %kk_0_2, %kk_0_3 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_0_c0_2 = vector.concat<0> %kk_0_4, %kk_0_5 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_0_c0_3 = vector.concat<0> %kk_0_6, %kk_0_7 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_0_c1_0 = vector.concat<0> %kv_0_c0_0, %kv_0_c0_1 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+          %kv_0_c1_1 = vector.concat<0> %kv_0_c0_2, %kv_0_c0_3 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+          %kv_0 = vector.concat<0> %kv_0_c1_0, %kv_0_c1_1 : vector<16xbf16>, vector<16xbf16> -> vector<32xbf16>
+          %kfrag_0 = vector.fragment<rhs> %kv_0 shape [%c32, %c32] : vector<32xbf16>
+          %spart_0 = vector.mma %qfrag_0, %kfrag_0, %zacc : vector<32xbf16>, vector<32xbf16>, vector<32xf32>
+          %kc_1_raw = index.add %sg2, %c1 : index
+          %kc_1_h0 = index.mul %kc_1_raw, %c2 : index
+          %kc_1_h1 = index.add %kc_1_h0, %r0_hi : index
+          %kh_1 = index.assume %kc_1_h1 [range(%kc_1_h1, 0, 15)] : index
+          %km_1_0_0_r = index.add %ch2, %c0 : index
+          %km_1_0_0 = index.assume %km_1_0_0_r [range(%km_1_0_0_r, 0, 3)] : index
+          %kl_1_0_0 = vector.load %keys_h[%pk0, %kh_1, %km_1_0_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_0_1_r = index.add %ch2, %c1 : index
+          %km_1_0_1 = index.assume %km_1_0_1_r [range(%km_1_0_1_r, 0, 3)] : index
+          %kl_1_0_1 = vector.load %keys_h[%pk0, %kh_1, %km_1_0_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_1_0_r = index.add %ch2, %c0 : index
+          %km_1_1_0 = index.assume %km_1_1_0_r [range(%km_1_1_0_r, 0, 3)] : index
+          %kl_1_1_0 = vector.load %keys_h[%pk1, %kh_1, %km_1_1_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_1_1_r = index.add %ch2, %c1 : index
+          %km_1_1_1 = index.assume %km_1_1_1_r [range(%km_1_1_1_r, 0, 3)] : index
+          %kl_1_1_1 = vector.load %keys_h[%pk1, %kh_1, %km_1_1_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_2_0_r = index.add %ch2, %c0 : index
+          %km_1_2_0 = index.assume %km_1_2_0_r [range(%km_1_2_0_r, 0, 3)] : index
+          %kl_1_2_0 = vector.load %keys_h[%pk2, %kh_1, %km_1_2_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_2_1_r = index.add %ch2, %c1 : index
+          %km_1_2_1 = index.assume %km_1_2_1_r [range(%km_1_2_1_r, 0, 3)] : index
+          %kl_1_2_1 = vector.load %keys_h[%pk2, %kh_1, %km_1_2_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_3_0_r = index.add %ch2, %c0 : index
+          %km_1_3_0 = index.assume %km_1_3_0_r [range(%km_1_3_0_r, 0, 3)] : index
+          %kl_1_3_0 = vector.load %keys_h[%pk3, %kh_1, %km_1_3_0, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %km_1_3_1_r = index.add %ch2, %c1 : index
+          %km_1_3_1 = index.assume %km_1_3_1_r [range(%km_1_3_1_r, 0, 3)] : index
+          %kl_1_3_1 = vector.load %keys_h[%pk3, %kh_1, %km_1_3_1, %r0_e] : view<[%pblocks]x16x4x16xbf16, %key_h_lay> -> vector<4xbf16>
+          %ke_1_0_0 = vector.extract %kl_1_0_0[0] : vector<4xbf16> -> bf16
+          %ke_1_0_1 = vector.extract %kl_1_1_0[0] : vector<4xbf16> -> bf16
+          %ke_1_0_2 = vector.extract %kl_1_2_0[0] : vector<4xbf16> -> bf16
+          %ke_1_0_3 = vector.extract %kl_1_3_0[0] : vector<4xbf16> -> bf16
+          %kk_1_0 = vector.from_elements %ke_1_0_0, %ke_1_0_1, %ke_1_0_2, %ke_1_0_3 : vector<4xbf16>
+          %ke_1_1_0 = vector.extract %kl_1_0_0[2] : vector<4xbf16> -> bf16
+          %ke_1_1_1 = vector.extract %kl_1_1_0[2] : vector<4xbf16> -> bf16
+          %ke_1_1_2 = vector.extract %kl_1_2_0[2] : vector<4xbf16> -> bf16
+          %ke_1_1_3 = vector.extract %kl_1_3_0[2] : vector<4xbf16> -> bf16
+          %kk_1_1 = vector.from_elements %ke_1_1_0, %ke_1_1_1, %ke_1_1_2, %ke_1_1_3 : vector<4xbf16>
+          %ke_1_2_0 = vector.extract %kl_1_0_1[0] : vector<4xbf16> -> bf16
+          %ke_1_2_1 = vector.extract %kl_1_1_1[0] : vector<4xbf16> -> bf16
+          %ke_1_2_2 = vector.extract %kl_1_2_1[0] : vector<4xbf16> -> bf16
+          %ke_1_2_3 = vector.extract %kl_1_3_1[0] : vector<4xbf16> -> bf16
+          %kk_1_2 = vector.from_elements %ke_1_2_0, %ke_1_2_1, %ke_1_2_2, %ke_1_2_3 : vector<4xbf16>
+          %ke_1_3_0 = vector.extract %kl_1_0_1[2] : vector<4xbf16> -> bf16
+          %ke_1_3_1 = vector.extract %kl_1_1_1[2] : vector<4xbf16> -> bf16
+          %ke_1_3_2 = vector.extract %kl_1_2_1[2] : vector<4xbf16> -> bf16
+          %ke_1_3_3 = vector.extract %kl_1_3_1[2] : vector<4xbf16> -> bf16
+          %kk_1_3 = vector.from_elements %ke_1_3_0, %ke_1_3_1, %ke_1_3_2, %ke_1_3_3 : vector<4xbf16>
+          %ke_1_4_0 = vector.extract %kl_1_0_0[1] : vector<4xbf16> -> bf16
+          %ke_1_4_1 = vector.extract %kl_1_1_0[1] : vector<4xbf16> -> bf16
+          %ke_1_4_2 = vector.extract %kl_1_2_0[1] : vector<4xbf16> -> bf16
+          %ke_1_4_3 = vector.extract %kl_1_3_0[1] : vector<4xbf16> -> bf16
+          %kk_1_4 = vector.from_elements %ke_1_4_0, %ke_1_4_1, %ke_1_4_2, %ke_1_4_3 : vector<4xbf16>
+          %ke_1_5_0 = vector.extract %kl_1_0_0[3] : vector<4xbf16> -> bf16
+          %ke_1_5_1 = vector.extract %kl_1_1_0[3] : vector<4xbf16> -> bf16
+          %ke_1_5_2 = vector.extract %kl_1_2_0[3] : vector<4xbf16> -> bf16
+          %ke_1_5_3 = vector.extract %kl_1_3_0[3] : vector<4xbf16> -> bf16
+          %kk_1_5 = vector.from_elements %ke_1_5_0, %ke_1_5_1, %ke_1_5_2, %ke_1_5_3 : vector<4xbf16>
+          %ke_1_6_0 = vector.extract %kl_1_0_1[1] : vector<4xbf16> -> bf16
+          %ke_1_6_1 = vector.extract %kl_1_1_1[1] : vector<4xbf16> -> bf16
+          %ke_1_6_2 = vector.extract %kl_1_2_1[1] : vector<4xbf16> -> bf16
+          %ke_1_6_3 = vector.extract %kl_1_3_1[1] : vector<4xbf16> -> bf16
+          %kk_1_6 = vector.from_elements %ke_1_6_0, %ke_1_6_1, %ke_1_6_2, %ke_1_6_3 : vector<4xbf16>
+          %ke_1_7_0 = vector.extract %kl_1_0_1[3] : vector<4xbf16> -> bf16
+          %ke_1_7_1 = vector.extract %kl_1_1_1[3] : vector<4xbf16> -> bf16
+          %ke_1_7_2 = vector.extract %kl_1_2_1[3] : vector<4xbf16> -> bf16
+          %ke_1_7_3 = vector.extract %kl_1_3_1[3] : vector<4xbf16> -> bf16
+          %kk_1_7 = vector.from_elements %ke_1_7_0, %ke_1_7_1, %ke_1_7_2, %ke_1_7_3 : vector<4xbf16>
+          %kv_1_c0_0 = vector.concat<0> %kk_1_0, %kk_1_1 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_1_c0_1 = vector.concat<0> %kk_1_2, %kk_1_3 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_1_c0_2 = vector.concat<0> %kk_1_4, %kk_1_5 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_1_c0_3 = vector.concat<0> %kk_1_6, %kk_1_7 : vector<4xbf16>, vector<4xbf16> -> vector<8xbf16>
+          %kv_1_c1_0 = vector.concat<0> %kv_1_c0_0, %kv_1_c0_1 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+          %kv_1_c1_1 = vector.concat<0> %kv_1_c0_2, %kv_1_c0_3 : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+          %kv_1 = vector.concat<0> %kv_1_c1_0, %kv_1_c1_1 : vector<16xbf16>, vector<16xbf16> -> vector<32xbf16>
+          %kfrag_1 = vector.fragment<rhs> %kv_1 shape [%c32, %c32] : vector<32xbf16>
+          %spart_1 = vector.mma %qfrag_1, %kfrag_1, %spart_0 : vector<32xbf16>, vector<32xbf16>, vector<32xf32>
+          %spk0 = vector.slice %spart_1[0] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk0, %xs[%sg, %c0, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk1 = vector.slice %spart_1[4] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk1, %xs[%sg, %c1, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk2 = vector.slice %spart_1[8] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk2, %xs[%sg, %c2, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk3 = vector.slice %spart_1[12] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk3, %xs[%sg, %c3, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk4 = vector.slice %spart_1[16] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk4, %xs[%sg, %c4, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk5 = vector.slice %spart_1[20] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk5, %xs[%sg, %c5, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk6 = vector.slice %spart_1[24] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk6, %xs[%sg, %c6, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          %spk7 = vector.slice %spart_1[28] : vector<32xf32> -> vector<4xf32>
+          vector.store %spk7, %xs[%sg, %c7, %lane, %c0] : vector<4xf32>, view<4x8x32x4xf32>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %sx0_0 = vector.load %xs[%c0, %c0, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx0_1 = vector.load %xs[%c1, %c0, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx0_2 = vector.load %xs[%c2, %c0, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx0_3 = vector.load %xs[%c3, %c0, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa0_01 = vector.addf %sx0_0, %sx0_1 : vector<4xf32>
+          %sa0_012 = vector.addf %sa0_01, %sx0_2 : vector<4xf32>
+          %s0 = vector.addf %sa0_012, %sx0_3 : vector<4xf32>
+          %sx1_0 = vector.load %xs[%c0, %c1, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx1_1 = vector.load %xs[%c1, %c1, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx1_2 = vector.load %xs[%c2, %c1, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx1_3 = vector.load %xs[%c3, %c1, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa1_01 = vector.addf %sx1_0, %sx1_1 : vector<4xf32>
+          %sa1_012 = vector.addf %sa1_01, %sx1_2 : vector<4xf32>
+          %s1 = vector.addf %sa1_012, %sx1_3 : vector<4xf32>
+          %sx2_0 = vector.load %xs[%c0, %c2, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx2_1 = vector.load %xs[%c1, %c2, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx2_2 = vector.load %xs[%c2, %c2, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx2_3 = vector.load %xs[%c3, %c2, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa2_01 = vector.addf %sx2_0, %sx2_1 : vector<4xf32>
+          %sa2_012 = vector.addf %sa2_01, %sx2_2 : vector<4xf32>
+          %s2 = vector.addf %sa2_012, %sx2_3 : vector<4xf32>
+          %sx3_0 = vector.load %xs[%c0, %c3, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx3_1 = vector.load %xs[%c1, %c3, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx3_2 = vector.load %xs[%c2, %c3, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx3_3 = vector.load %xs[%c3, %c3, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa3_01 = vector.addf %sx3_0, %sx3_1 : vector<4xf32>
+          %sa3_012 = vector.addf %sa3_01, %sx3_2 : vector<4xf32>
+          %s3 = vector.addf %sa3_012, %sx3_3 : vector<4xf32>
+          %sx4_0 = vector.load %xs[%c0, %c4, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx4_1 = vector.load %xs[%c1, %c4, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx4_2 = vector.load %xs[%c2, %c4, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx4_3 = vector.load %xs[%c3, %c4, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa4_01 = vector.addf %sx4_0, %sx4_1 : vector<4xf32>
+          %sa4_012 = vector.addf %sa4_01, %sx4_2 : vector<4xf32>
+          %s4 = vector.addf %sa4_012, %sx4_3 : vector<4xf32>
+          %sx5_0 = vector.load %xs[%c0, %c5, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx5_1 = vector.load %xs[%c1, %c5, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx5_2 = vector.load %xs[%c2, %c5, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx5_3 = vector.load %xs[%c3, %c5, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa5_01 = vector.addf %sx5_0, %sx5_1 : vector<4xf32>
+          %sa5_012 = vector.addf %sa5_01, %sx5_2 : vector<4xf32>
+          %s5 = vector.addf %sa5_012, %sx5_3 : vector<4xf32>
+          %sx6_0 = vector.load %xs[%c0, %c6, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx6_1 = vector.load %xs[%c1, %c6, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx6_2 = vector.load %xs[%c2, %c6, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx6_3 = vector.load %xs[%c3, %c6, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa6_01 = vector.addf %sx6_0, %sx6_1 : vector<4xf32>
+          %sa6_012 = vector.addf %sa6_01, %sx6_2 : vector<4xf32>
+          %s6 = vector.addf %sa6_012, %sx6_3 : vector<4xf32>
+          %sx7_0 = vector.load %xs[%c0, %c7, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx7_1 = vector.load %xs[%c1, %c7, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx7_2 = vector.load %xs[%c2, %c7, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sx7_3 = vector.load %xs[%c3, %c7, %lane, %c0] : view<4x8x32x4xf32> -> vector<4xf32>
+          %sa7_01 = vector.addf %sx7_0, %sx7_1 : vector<4xf32>
+          %sa7_012 = vector.addf %sa7_01, %sx7_2 : vector<4xf32>
+          %s7 = vector.addf %sa7_012, %sx7_3 : vector<4xf32>
+          %fm4 = vector.andi %info4, %ff4i : vector<4xi32>
+          %bl4 = vector.shrui %info4, %sh12_4i : vector<4xi32>
+          %fsh4 = vector.shrui %fm4, %r0_4i : vector<4xi32>
+          %fbit4 = vector.andi %fsh4, %one4i : vector<4xi32>
+          %isc4 = vector.cmpi eq, %bl4, %my_comp4 : vector<4xi32> -> vector<4xi1>
+          %th4_0 = vector.select %isc4, %tl4_0, %z4i : vector<4xi32>
+          %va4_0 = vector.ori %fbit4, %th4_0 : vector<4xi32>
+          %vm_0 = vector.cmpi ne, %va4_0, %z4i : vector<4xi32> -> vector<4xi1>
+          %th4_1 = vector.select %isc4, %tl4_1, %z4i : vector<4xi32>
+          %va4_1 = vector.ori %fbit4, %th4_1 : vector<4xi32>
+          %vm_1 = vector.cmpi ne, %va4_1, %z4i : vector<4xi32> -> vector<4xi1>
+          %ms0 = vector.select %vm_0, %s0, %low4 : vector<4xf32>
+          %ms1 = vector.select %vm_0, %s1, %low4 : vector<4xf32>
+          %ms2 = vector.select %vm_1, %s2, %low4 : vector<4xf32>
+          %ms3 = vector.select %vm_1, %s3, %low4 : vector<4xf32>
+          %ms4 = vector.select %vm_0, %s4, %low4 : vector<4xf32>
+          %ms5 = vector.select %vm_0, %s5, %low4 : vector<4xf32>
+          %ms6 = vector.select %vm_1, %s6, %low4 : vector<4xf32>
+          %ms7 = vector.select %vm_1, %s7, %low4 : vector<4xf32>
+          %mx0_v = vector.maxnumf %ms0, %ms2 : vector<4xf32>
+          %mx0_0 = vector.extract %mx0_v[0] : vector<4xf32> -> f32
+          %mx0_1 = vector.extract %mx0_v[1] : vector<4xf32> -> f32
+          %mx0_2 = vector.extract %mx0_v[2] : vector<4xf32> -> f32
+          %mx0_3 = vector.extract %mx0_v[3] : vector<4xf32> -> f32
+          %mx0_a = scalar.maxnumf %mx0_0, %mx0_1 : f32
+          %mx0_b = scalar.maxnumf %mx0_2, %mx0_3 : f32
+          %mx0_l = scalar.maxnumf %mx0_a, %mx0_b : f32
+          %mx0_x1, %mx0_u1 = kernel.subgroup.shuffle<xor> %mx0_l, %i1, %i32 : f32, i32, i32
+          %mx0_m1 = scalar.maxnumf %mx0_l, %mx0_x1 : f32
+          %mx0_x8, %mx0_u8 = kernel.subgroup.shuffle<xor> %mx0_m1, %i8, %i32 : f32, i32, i32
+          %mx0 = scalar.maxnumf %mx0_m1, %mx0_x8 : f32
+          %nm0 = scalar.maxnumf %tm_0, %mx0 : f32
+          %dm0 = scalar.subf %tm_0, %nm0 : f32
+          %dms0 = scalar.mulf %dm0, %scale : f32
+          %al0 = scalar.expf<afn> %dms0 : f32
+          %nm4_0 = vector.splat %nm0 : vector<4xf32>
+          %al4_0 = vector.splat %al0 : vector<4xf32>
+          %mx1_v = vector.maxnumf %ms1, %ms3 : vector<4xf32>
+          %mx1_0 = vector.extract %mx1_v[0] : vector<4xf32> -> f32
+          %mx1_1 = vector.extract %mx1_v[1] : vector<4xf32> -> f32
+          %mx1_2 = vector.extract %mx1_v[2] : vector<4xf32> -> f32
+          %mx1_3 = vector.extract %mx1_v[3] : vector<4xf32> -> f32
+          %mx1_a = scalar.maxnumf %mx1_0, %mx1_1 : f32
+          %mx1_b = scalar.maxnumf %mx1_2, %mx1_3 : f32
+          %mx1_l = scalar.maxnumf %mx1_a, %mx1_b : f32
+          %mx1_x1, %mx1_u1 = kernel.subgroup.shuffle<xor> %mx1_l, %i1, %i32 : f32, i32, i32
+          %mx1_m1 = scalar.maxnumf %mx1_l, %mx1_x1 : f32
+          %mx1_x8, %mx1_u8 = kernel.subgroup.shuffle<xor> %mx1_m1, %i8, %i32 : f32, i32, i32
+          %mx1 = scalar.maxnumf %mx1_m1, %mx1_x8 : f32
+          %nm1 = scalar.maxnumf %tm_1, %mx1 : f32
+          %dm1 = scalar.subf %tm_1, %nm1 : f32
+          %dms1 = scalar.mulf %dm1, %scale : f32
+          %al1 = scalar.expf<afn> %dms1 : f32
+          %nm4_1 = vector.splat %nm1 : vector<4xf32>
+          %al4_1 = vector.splat %al1 : vector<4xf32>
+          %mx2_v = vector.maxnumf %ms4, %ms6 : vector<4xf32>
+          %mx2_0 = vector.extract %mx2_v[0] : vector<4xf32> -> f32
+          %mx2_1 = vector.extract %mx2_v[1] : vector<4xf32> -> f32
+          %mx2_2 = vector.extract %mx2_v[2] : vector<4xf32> -> f32
+          %mx2_3 = vector.extract %mx2_v[3] : vector<4xf32> -> f32
+          %mx2_a = scalar.maxnumf %mx2_0, %mx2_1 : f32
+          %mx2_b = scalar.maxnumf %mx2_2, %mx2_3 : f32
+          %mx2_l = scalar.maxnumf %mx2_a, %mx2_b : f32
+          %mx2_x1, %mx2_u1 = kernel.subgroup.shuffle<xor> %mx2_l, %i1, %i32 : f32, i32, i32
+          %mx2_m1 = scalar.maxnumf %mx2_l, %mx2_x1 : f32
+          %mx2_x8, %mx2_u8 = kernel.subgroup.shuffle<xor> %mx2_m1, %i8, %i32 : f32, i32, i32
+          %mx2 = scalar.maxnumf %mx2_m1, %mx2_x8 : f32
+          %nm2 = scalar.maxnumf %tm_2, %mx2 : f32
+          %dm2 = scalar.subf %tm_2, %nm2 : f32
+          %dms2 = scalar.mulf %dm2, %scale : f32
+          %al2 = scalar.expf<afn> %dms2 : f32
+          %nm4_2 = vector.splat %nm2 : vector<4xf32>
+          %al4_2 = vector.splat %al2 : vector<4xf32>
+          %mx3_v = vector.maxnumf %ms5, %ms7 : vector<4xf32>
+          %mx3_0 = vector.extract %mx3_v[0] : vector<4xf32> -> f32
+          %mx3_1 = vector.extract %mx3_v[1] : vector<4xf32> -> f32
+          %mx3_2 = vector.extract %mx3_v[2] : vector<4xf32> -> f32
+          %mx3_3 = vector.extract %mx3_v[3] : vector<4xf32> -> f32
+          %mx3_a = scalar.maxnumf %mx3_0, %mx3_1 : f32
+          %mx3_b = scalar.maxnumf %mx3_2, %mx3_3 : f32
+          %mx3_l = scalar.maxnumf %mx3_a, %mx3_b : f32
+          %mx3_x1, %mx3_u1 = kernel.subgroup.shuffle<xor> %mx3_l, %i1, %i32 : f32, i32, i32
+          %mx3_m1 = scalar.maxnumf %mx3_l, %mx3_x1 : f32
+          %mx3_x8, %mx3_u8 = kernel.subgroup.shuffle<xor> %mx3_m1, %i8, %i32 : f32, i32, i32
+          %mx3 = scalar.maxnumf %mx3_m1, %mx3_x8 : f32
+          %nm3 = scalar.maxnumf %tm_3, %mx3 : f32
+          %dm3 = scalar.subf %tm_3, %nm3 : f32
+          %dms3 = scalar.mulf %dm3, %scale : f32
+          %al3 = scalar.expf<afn> %dms3 : f32
+          %nm4_3 = vector.splat %nm3 : vector<4xf32>
+          %al4_3 = vector.splat %al3 : vector<4xf32>
+          %df0 = vector.subf %s0, %nm4_0 : vector<4xf32>
+          %dsc0 = vector.mulf %df0, %scale4 : vector<4xf32>
+          %ex0 = vector.expf<afn> %dsc0 : vector<4xf32>
+          %p0 = vector.select %vm_0, %ex0, %z4f : vector<4xf32>
+          %ph0 = vector.fptrunc %p0 : vector<4xf32> to vector<4xf16>
+          %df1 = vector.subf %s1, %nm4_1 : vector<4xf32>
+          %dsc1 = vector.mulf %df1, %scale4 : vector<4xf32>
+          %ex1 = vector.expf<afn> %dsc1 : vector<4xf32>
+          %p1 = vector.select %vm_0, %ex1, %z4f : vector<4xf32>
+          %ph1 = vector.fptrunc %p1 : vector<4xf32> to vector<4xf16>
+          %df2 = vector.subf %s2, %nm4_0 : vector<4xf32>
+          %dsc2 = vector.mulf %df2, %scale4 : vector<4xf32>
+          %ex2 = vector.expf<afn> %dsc2 : vector<4xf32>
+          %p2 = vector.select %vm_1, %ex2, %z4f : vector<4xf32>
+          %ph2 = vector.fptrunc %p2 : vector<4xf32> to vector<4xf16>
+          %df3 = vector.subf %s3, %nm4_1 : vector<4xf32>
+          %dsc3 = vector.mulf %df3, %scale4 : vector<4xf32>
+          %ex3 = vector.expf<afn> %dsc3 : vector<4xf32>
+          %p3 = vector.select %vm_1, %ex3, %z4f : vector<4xf32>
+          %ph3 = vector.fptrunc %p3 : vector<4xf32> to vector<4xf16>
+          %df4 = vector.subf %s4, %nm4_2 : vector<4xf32>
+          %dsc4 = vector.mulf %df4, %scale4 : vector<4xf32>
+          %ex4 = vector.expf<afn> %dsc4 : vector<4xf32>
+          %p4 = vector.select %vm_0, %ex4, %z4f : vector<4xf32>
+          %ph4 = vector.fptrunc %p4 : vector<4xf32> to vector<4xf16>
+          %df5 = vector.subf %s5, %nm4_3 : vector<4xf32>
+          %dsc5 = vector.mulf %df5, %scale4 : vector<4xf32>
+          %ex5 = vector.expf<afn> %dsc5 : vector<4xf32>
+          %p5 = vector.select %vm_0, %ex5, %z4f : vector<4xf32>
+          %ph5 = vector.fptrunc %p5 : vector<4xf32> to vector<4xf16>
+          %df6 = vector.subf %s6, %nm4_2 : vector<4xf32>
+          %dsc6 = vector.mulf %df6, %scale4 : vector<4xf32>
+          %ex6 = vector.expf<afn> %dsc6 : vector<4xf32>
+          %p6 = vector.select %vm_1, %ex6, %z4f : vector<4xf32>
+          %ph6 = vector.fptrunc %p6 : vector<4xf32> to vector<4xf16>
+          %df7 = vector.subf %s7, %nm4_3 : vector<4xf32>
+          %dsc7 = vector.mulf %df7, %scale4 : vector<4xf32>
+          %ex7 = vector.expf<afn> %dsc7 : vector<4xf32>
+          %p7 = vector.select %vm_1, %ex7, %z4f : vector<4xf32>
+          %ph7 = vector.fptrunc %p7 : vector<4xf32> to vector<4xf16>
+          %ps0_v = vector.addf %p0, %p2 : vector<4xf32>
+          %ps0_0 = vector.extract %ps0_v[0] : vector<4xf32> -> f32
+          %ps0_1 = vector.extract %ps0_v[1] : vector<4xf32> -> f32
+          %ps0_2 = vector.extract %ps0_v[2] : vector<4xf32> -> f32
+          %ps0_3 = vector.extract %ps0_v[3] : vector<4xf32> -> f32
+          %ps0_a = scalar.addf %ps0_0, %ps0_1 : f32
+          %ps0_b = scalar.addf %ps0_2, %ps0_3 : f32
+          %ps0 = scalar.addf %ps0_a, %ps0_b : f32
+          %lsc0 = scalar.mulf %tl_0, %al0 : f32
+          %nl0 = scalar.addf %lsc0, %ps0 : f32
+          %ps1_v = vector.addf %p1, %p3 : vector<4xf32>
+          %ps1_0 = vector.extract %ps1_v[0] : vector<4xf32> -> f32
+          %ps1_1 = vector.extract %ps1_v[1] : vector<4xf32> -> f32
+          %ps1_2 = vector.extract %ps1_v[2] : vector<4xf32> -> f32
+          %ps1_3 = vector.extract %ps1_v[3] : vector<4xf32> -> f32
+          %ps1_a = scalar.addf %ps1_0, %ps1_1 : f32
+          %ps1_b = scalar.addf %ps1_2, %ps1_3 : f32
+          %ps1 = scalar.addf %ps1_a, %ps1_b : f32
+          %lsc1 = scalar.mulf %tl_1, %al1 : f32
+          %nl1 = scalar.addf %lsc1, %ps1 : f32
+          %ps2_v = vector.addf %p4, %p6 : vector<4xf32>
+          %ps2_0 = vector.extract %ps2_v[0] : vector<4xf32> -> f32
+          %ps2_1 = vector.extract %ps2_v[1] : vector<4xf32> -> f32
+          %ps2_2 = vector.extract %ps2_v[2] : vector<4xf32> -> f32
+          %ps2_3 = vector.extract %ps2_v[3] : vector<4xf32> -> f32
+          %ps2_a = scalar.addf %ps2_0, %ps2_1 : f32
+          %ps2_b = scalar.addf %ps2_2, %ps2_3 : f32
+          %ps2 = scalar.addf %ps2_a, %ps2_b : f32
+          %lsc2 = scalar.mulf %tl_2, %al2 : f32
+          %nl2 = scalar.addf %lsc2, %ps2 : f32
+          %ps3_v = vector.addf %p5, %p7 : vector<4xf32>
+          %ps3_0 = vector.extract %ps3_v[0] : vector<4xf32> -> f32
+          %ps3_1 = vector.extract %ps3_v[1] : vector<4xf32> -> f32
+          %ps3_2 = vector.extract %ps3_v[2] : vector<4xf32> -> f32
+          %ps3_3 = vector.extract %ps3_v[3] : vector<4xf32> -> f32
+          %ps3_a = scalar.addf %ps3_0, %ps3_1 : f32
+          %ps3_b = scalar.addf %ps3_2, %ps3_3 : f32
+          %ps3 = scalar.addf %ps3_a, %ps3_b : f32
+          %lsc3 = scalar.mulf %tl_3, %al3 : f32
+          %nl3 = scalar.addf %lsc3, %ps3 : f32
+          %pv_c0_0 = vector.concat<0> %ph0, %ph1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %pv_c0_1 = vector.concat<0> %ph2, %ph3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %pv_c0_2 = vector.concat<0> %ph4, %ph5 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %pv_c0_3 = vector.concat<0> %ph6, %ph7 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %pv_c1_0 = vector.concat<0> %pv_c0_0, %pv_c0_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+          %pv_c1_1 = vector.concat<0> %pv_c0_2, %pv_c0_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+          %pv = vector.concat<0> %pv_c1_0, %pv_c1_1 : vector<16xf16>, vector<16xf16> -> vector<32xf16>
+          %pfrag = vector.fragment<lhs> %pv shape [%c32, %c32] : vector<32xf16>
+          %alv_c0_0 = vector.concat<0> %al4_0, %al4_1 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+          %alv_c0_1 = vector.concat<0> %al4_0, %al4_1 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+          %alv_c0_2 = vector.concat<0> %al4_2, %al4_3 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+          %alv_c0_3 = vector.concat<0> %al4_2, %al4_3 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+          %alv_c1_0 = vector.concat<0> %alv_c0_0, %alv_c0_1 : vector<8xf32>, vector<8xf32> -> vector<16xf32>
+          %alv_c1_1 = vector.concat<0> %alv_c0_2, %alv_c0_3 : vector<8xf32>, vector<8xf32> -> vector<16xf32>
+          %alv = vector.concat<0> %alv_c1_0, %alv_c1_1 : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+          %vb0 = index.add %sbase, %r0 : index
+          %vb = index.assume %vb0 [range(%vb0, 0, 511)] : index
+          %vinfo = view.load %desc[%vb] : view<512xi32> -> i32
+          %vphys_w = view.load %physv[%vb] : view<512xi32> -> i32
+          %vphys_v = index.cast %vphys_w : i32 to index
+          %vphys = index.assume %vphys_v [ge(%vphys_v, 0), lt(%vphys_v, %pblocks)] : index
+          %vav0 = scalar.shrui %vinfo, %i8 : i32
+          %vav = scalar.andi %vav0, %i15 : i32
+          %vav4 = vector.splat %vav : vector<4xi32>
+          %vavs4 = vector.shrui %vav4, %iota4i : vector<4xi32>
+          %vavb4 = vector.andi %vavs4, %one4i : vector<4xi32>
+          %vmask = vector.cmpi ne, %vavb4, %z4i : vector<4xi32> -> vector<4xi1>
+          %vc_0_raw = index.add %sg2, %c0 : index
+          %vc_0 = index.mul %vc_0_raw, %c32 : index
+          %vd_0 = index.add %vc_0, %lc0 : index
+          %vl_0_0_0_d0 = index.add %vd_0, %c0 : index
+          %vl_0_0_0_d = index.assume %vl_0_0_0_d0 [range(%vl_0_0_0_d0, 0, 255)] : index
+          %vl_0_0_0_r = vector.load %vals_h[%vphys, %vl_0_0_0_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_0_0 = vector.select %vmask, %vl_0_0_0_r, %z4h : vector<4xf16>
+          %vl_0_0_1_d0 = index.add %vd_0, %c1 : index
+          %vl_0_0_1_d = index.assume %vl_0_0_1_d0 [range(%vl_0_0_1_d0, 0, 255)] : index
+          %vl_0_0_1_r = vector.load %vals_h[%vphys, %vl_0_0_1_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_0_1 = vector.select %vmask, %vl_0_0_1_r, %z4h : vector<4xf16>
+          %vl_0_0_2_d0 = index.add %vd_0, %c2 : index
+          %vl_0_0_2_d = index.assume %vl_0_0_2_d0 [range(%vl_0_0_2_d0, 0, 255)] : index
+          %vl_0_0_2_r = vector.load %vals_h[%vphys, %vl_0_0_2_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_0_2 = vector.select %vmask, %vl_0_0_2_r, %z4h : vector<4xf16>
+          %vl_0_0_3_d0 = index.add %vd_0, %c3 : index
+          %vl_0_0_3_d = index.assume %vl_0_0_3_d0 [range(%vl_0_0_3_d0, 0, 255)] : index
+          %vl_0_0_3_r = vector.load %vals_h[%vphys, %vl_0_0_3_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_0_3 = vector.select %vmask, %vl_0_0_3_r, %z4h : vector<4xf16>
+          %vl_0_1_0_d0 = index.add %vd_0, %c16 : index
+          %vl_0_1_0_d = index.assume %vl_0_1_0_d0 [range(%vl_0_1_0_d0, 0, 255)] : index
+          %vl_0_1_0_r = vector.load %vals_h[%vphys, %vl_0_1_0_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_1_0 = vector.select %vmask, %vl_0_1_0_r, %z4h : vector<4xf16>
+          %vl_0_1_1_d0 = index.add %vd_0, %c17 : index
+          %vl_0_1_1_d = index.assume %vl_0_1_1_d0 [range(%vl_0_1_1_d0, 0, 255)] : index
+          %vl_0_1_1_r = vector.load %vals_h[%vphys, %vl_0_1_1_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_1_1 = vector.select %vmask, %vl_0_1_1_r, %z4h : vector<4xf16>
+          %vl_0_1_2_d0 = index.add %vd_0, %c18 : index
+          %vl_0_1_2_d = index.assume %vl_0_1_2_d0 [range(%vl_0_1_2_d0, 0, 255)] : index
+          %vl_0_1_2_r = vector.load %vals_h[%vphys, %vl_0_1_2_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_1_2 = vector.select %vmask, %vl_0_1_2_r, %z4h : vector<4xf16>
+          %vl_0_1_3_d0 = index.add %vd_0, %c19 : index
+          %vl_0_1_3_d = index.assume %vl_0_1_3_d0 [range(%vl_0_1_3_d0, 0, 255)] : index
+          %vl_0_1_3_r = vector.load %vals_h[%vphys, %vl_0_1_3_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_0_1_3 = vector.select %vmask, %vl_0_1_3_r, %z4h : vector<4xf16>
+          %ve_0_0_0 = vector.extract %vl_0_0_0[0] : vector<4xf16> -> f16
+          %ve_0_0_1 = vector.extract %vl_0_0_1[0] : vector<4xf16> -> f16
+          %ve_0_0_2 = vector.extract %vl_0_0_2[0] : vector<4xf16> -> f16
+          %ve_0_0_3 = vector.extract %vl_0_0_3[0] : vector<4xf16> -> f16
+          %vk_0_0 = vector.from_elements %ve_0_0_0, %ve_0_0_1, %ve_0_0_2, %ve_0_0_3 : vector<4xf16>
+          %ve_0_1_0 = vector.extract %vl_0_0_0[2] : vector<4xf16> -> f16
+          %ve_0_1_1 = vector.extract %vl_0_0_1[2] : vector<4xf16> -> f16
+          %ve_0_1_2 = vector.extract %vl_0_0_2[2] : vector<4xf16> -> f16
+          %ve_0_1_3 = vector.extract %vl_0_0_3[2] : vector<4xf16> -> f16
+          %vk_0_1 = vector.from_elements %ve_0_1_0, %ve_0_1_1, %ve_0_1_2, %ve_0_1_3 : vector<4xf16>
+          %ve_0_2_0 = vector.extract %vl_0_1_0[0] : vector<4xf16> -> f16
+          %ve_0_2_1 = vector.extract %vl_0_1_1[0] : vector<4xf16> -> f16
+          %ve_0_2_2 = vector.extract %vl_0_1_2[0] : vector<4xf16> -> f16
+          %ve_0_2_3 = vector.extract %vl_0_1_3[0] : vector<4xf16> -> f16
+          %vk_0_2 = vector.from_elements %ve_0_2_0, %ve_0_2_1, %ve_0_2_2, %ve_0_2_3 : vector<4xf16>
+          %ve_0_3_0 = vector.extract %vl_0_1_0[2] : vector<4xf16> -> f16
+          %ve_0_3_1 = vector.extract %vl_0_1_1[2] : vector<4xf16> -> f16
+          %ve_0_3_2 = vector.extract %vl_0_1_2[2] : vector<4xf16> -> f16
+          %ve_0_3_3 = vector.extract %vl_0_1_3[2] : vector<4xf16> -> f16
+          %vk_0_3 = vector.from_elements %ve_0_3_0, %ve_0_3_1, %ve_0_3_2, %ve_0_3_3 : vector<4xf16>
+          %ve_0_4_0 = vector.extract %vl_0_0_0[1] : vector<4xf16> -> f16
+          %ve_0_4_1 = vector.extract %vl_0_0_1[1] : vector<4xf16> -> f16
+          %ve_0_4_2 = vector.extract %vl_0_0_2[1] : vector<4xf16> -> f16
+          %ve_0_4_3 = vector.extract %vl_0_0_3[1] : vector<4xf16> -> f16
+          %vk_0_4 = vector.from_elements %ve_0_4_0, %ve_0_4_1, %ve_0_4_2, %ve_0_4_3 : vector<4xf16>
+          %ve_0_5_0 = vector.extract %vl_0_0_0[3] : vector<4xf16> -> f16
+          %ve_0_5_1 = vector.extract %vl_0_0_1[3] : vector<4xf16> -> f16
+          %ve_0_5_2 = vector.extract %vl_0_0_2[3] : vector<4xf16> -> f16
+          %ve_0_5_3 = vector.extract %vl_0_0_3[3] : vector<4xf16> -> f16
+          %vk_0_5 = vector.from_elements %ve_0_5_0, %ve_0_5_1, %ve_0_5_2, %ve_0_5_3 : vector<4xf16>
+          %ve_0_6_0 = vector.extract %vl_0_1_0[1] : vector<4xf16> -> f16
+          %ve_0_6_1 = vector.extract %vl_0_1_1[1] : vector<4xf16> -> f16
+          %ve_0_6_2 = vector.extract %vl_0_1_2[1] : vector<4xf16> -> f16
+          %ve_0_6_3 = vector.extract %vl_0_1_3[1] : vector<4xf16> -> f16
+          %vk_0_6 = vector.from_elements %ve_0_6_0, %ve_0_6_1, %ve_0_6_2, %ve_0_6_3 : vector<4xf16>
+          %ve_0_7_0 = vector.extract %vl_0_1_0[3] : vector<4xf16> -> f16
+          %ve_0_7_1 = vector.extract %vl_0_1_1[3] : vector<4xf16> -> f16
+          %ve_0_7_2 = vector.extract %vl_0_1_2[3] : vector<4xf16> -> f16
+          %ve_0_7_3 = vector.extract %vl_0_1_3[3] : vector<4xf16> -> f16
+          %vk_0_7 = vector.from_elements %ve_0_7_0, %ve_0_7_1, %ve_0_7_2, %ve_0_7_3 : vector<4xf16>
+          %vv_0_c0_0 = vector.concat<0> %vk_0_0, %vk_0_1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_0_c0_1 = vector.concat<0> %vk_0_2, %vk_0_3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_0_c0_2 = vector.concat<0> %vk_0_4, %vk_0_5 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_0_c0_3 = vector.concat<0> %vk_0_6, %vk_0_7 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_0_c1_0 = vector.concat<0> %vv_0_c0_0, %vv_0_c0_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+          %vv_0_c1_1 = vector.concat<0> %vv_0_c0_2, %vv_0_c0_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+          %vv_0 = vector.concat<0> %vv_0_c1_0, %vv_0_c1_1 : vector<16xf16>, vector<16xf16> -> vector<32xf16>
+          %vfrag_0 = vector.fragment<rhs> %vv_0 shape [%c32, %c32] : vector<32xf16>
+          %pvr_0 = vector.mma %pfrag, %vfrag_0, %zacc : vector<32xf16>, vector<32xf16>, vector<32xf32>
+          %on_0 = vector.fmaf %to_0, %alv, %pvr_0 : vector<32xf32>
+          %vc_1_raw = index.add %sg2, %c1 : index
+          %vc_1 = index.mul %vc_1_raw, %c32 : index
+          %vd_1 = index.add %vc_1, %lc0 : index
+          %vl_1_0_0_d0 = index.add %vd_1, %c0 : index
+          %vl_1_0_0_d = index.assume %vl_1_0_0_d0 [range(%vl_1_0_0_d0, 0, 255)] : index
+          %vl_1_0_0_r = vector.load %vals_h[%vphys, %vl_1_0_0_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_0_0 = vector.select %vmask, %vl_1_0_0_r, %z4h : vector<4xf16>
+          %vl_1_0_1_d0 = index.add %vd_1, %c1 : index
+          %vl_1_0_1_d = index.assume %vl_1_0_1_d0 [range(%vl_1_0_1_d0, 0, 255)] : index
+          %vl_1_0_1_r = vector.load %vals_h[%vphys, %vl_1_0_1_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_0_1 = vector.select %vmask, %vl_1_0_1_r, %z4h : vector<4xf16>
+          %vl_1_0_2_d0 = index.add %vd_1, %c2 : index
+          %vl_1_0_2_d = index.assume %vl_1_0_2_d0 [range(%vl_1_0_2_d0, 0, 255)] : index
+          %vl_1_0_2_r = vector.load %vals_h[%vphys, %vl_1_0_2_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_0_2 = vector.select %vmask, %vl_1_0_2_r, %z4h : vector<4xf16>
+          %vl_1_0_3_d0 = index.add %vd_1, %c3 : index
+          %vl_1_0_3_d = index.assume %vl_1_0_3_d0 [range(%vl_1_0_3_d0, 0, 255)] : index
+          %vl_1_0_3_r = vector.load %vals_h[%vphys, %vl_1_0_3_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_0_3 = vector.select %vmask, %vl_1_0_3_r, %z4h : vector<4xf16>
+          %vl_1_1_0_d0 = index.add %vd_1, %c16 : index
+          %vl_1_1_0_d = index.assume %vl_1_1_0_d0 [range(%vl_1_1_0_d0, 0, 255)] : index
+          %vl_1_1_0_r = vector.load %vals_h[%vphys, %vl_1_1_0_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_1_0 = vector.select %vmask, %vl_1_1_0_r, %z4h : vector<4xf16>
+          %vl_1_1_1_d0 = index.add %vd_1, %c17 : index
+          %vl_1_1_1_d = index.assume %vl_1_1_1_d0 [range(%vl_1_1_1_d0, 0, 255)] : index
+          %vl_1_1_1_r = vector.load %vals_h[%vphys, %vl_1_1_1_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_1_1 = vector.select %vmask, %vl_1_1_1_r, %z4h : vector<4xf16>
+          %vl_1_1_2_d0 = index.add %vd_1, %c18 : index
+          %vl_1_1_2_d = index.assume %vl_1_1_2_d0 [range(%vl_1_1_2_d0, 0, 255)] : index
+          %vl_1_1_2_r = vector.load %vals_h[%vphys, %vl_1_1_2_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_1_2 = vector.select %vmask, %vl_1_1_2_r, %z4h : vector<4xf16>
+          %vl_1_1_3_d0 = index.add %vd_1, %c19 : index
+          %vl_1_1_3_d = index.assume %vl_1_1_3_d0 [range(%vl_1_1_3_d0, 0, 255)] : index
+          %vl_1_1_3_r = vector.load %vals_h[%vphys, %vl_1_1_3_d, %c0] : view<[%pblocks]x256x4xf16, %val_h_lay> -> vector<4xf16>
+          %vl_1_1_3 = vector.select %vmask, %vl_1_1_3_r, %z4h : vector<4xf16>
+          %ve_1_0_0 = vector.extract %vl_1_0_0[0] : vector<4xf16> -> f16
+          %ve_1_0_1 = vector.extract %vl_1_0_1[0] : vector<4xf16> -> f16
+          %ve_1_0_2 = vector.extract %vl_1_0_2[0] : vector<4xf16> -> f16
+          %ve_1_0_3 = vector.extract %vl_1_0_3[0] : vector<4xf16> -> f16
+          %vk_1_0 = vector.from_elements %ve_1_0_0, %ve_1_0_1, %ve_1_0_2, %ve_1_0_3 : vector<4xf16>
+          %ve_1_1_0 = vector.extract %vl_1_0_0[2] : vector<4xf16> -> f16
+          %ve_1_1_1 = vector.extract %vl_1_0_1[2] : vector<4xf16> -> f16
+          %ve_1_1_2 = vector.extract %vl_1_0_2[2] : vector<4xf16> -> f16
+          %ve_1_1_3 = vector.extract %vl_1_0_3[2] : vector<4xf16> -> f16
+          %vk_1_1 = vector.from_elements %ve_1_1_0, %ve_1_1_1, %ve_1_1_2, %ve_1_1_3 : vector<4xf16>
+          %ve_1_2_0 = vector.extract %vl_1_1_0[0] : vector<4xf16> -> f16
+          %ve_1_2_1 = vector.extract %vl_1_1_1[0] : vector<4xf16> -> f16
+          %ve_1_2_2 = vector.extract %vl_1_1_2[0] : vector<4xf16> -> f16
+          %ve_1_2_3 = vector.extract %vl_1_1_3[0] : vector<4xf16> -> f16
+          %vk_1_2 = vector.from_elements %ve_1_2_0, %ve_1_2_1, %ve_1_2_2, %ve_1_2_3 : vector<4xf16>
+          %ve_1_3_0 = vector.extract %vl_1_1_0[2] : vector<4xf16> -> f16
+          %ve_1_3_1 = vector.extract %vl_1_1_1[2] : vector<4xf16> -> f16
+          %ve_1_3_2 = vector.extract %vl_1_1_2[2] : vector<4xf16> -> f16
+          %ve_1_3_3 = vector.extract %vl_1_1_3[2] : vector<4xf16> -> f16
+          %vk_1_3 = vector.from_elements %ve_1_3_0, %ve_1_3_1, %ve_1_3_2, %ve_1_3_3 : vector<4xf16>
+          %ve_1_4_0 = vector.extract %vl_1_0_0[1] : vector<4xf16> -> f16
+          %ve_1_4_1 = vector.extract %vl_1_0_1[1] : vector<4xf16> -> f16
+          %ve_1_4_2 = vector.extract %vl_1_0_2[1] : vector<4xf16> -> f16
+          %ve_1_4_3 = vector.extract %vl_1_0_3[1] : vector<4xf16> -> f16
+          %vk_1_4 = vector.from_elements %ve_1_4_0, %ve_1_4_1, %ve_1_4_2, %ve_1_4_3 : vector<4xf16>
+          %ve_1_5_0 = vector.extract %vl_1_0_0[3] : vector<4xf16> -> f16
+          %ve_1_5_1 = vector.extract %vl_1_0_1[3] : vector<4xf16> -> f16
+          %ve_1_5_2 = vector.extract %vl_1_0_2[3] : vector<4xf16> -> f16
+          %ve_1_5_3 = vector.extract %vl_1_0_3[3] : vector<4xf16> -> f16
+          %vk_1_5 = vector.from_elements %ve_1_5_0, %ve_1_5_1, %ve_1_5_2, %ve_1_5_3 : vector<4xf16>
+          %ve_1_6_0 = vector.extract %vl_1_1_0[1] : vector<4xf16> -> f16
+          %ve_1_6_1 = vector.extract %vl_1_1_1[1] : vector<4xf16> -> f16
+          %ve_1_6_2 = vector.extract %vl_1_1_2[1] : vector<4xf16> -> f16
+          %ve_1_6_3 = vector.extract %vl_1_1_3[1] : vector<4xf16> -> f16
+          %vk_1_6 = vector.from_elements %ve_1_6_0, %ve_1_6_1, %ve_1_6_2, %ve_1_6_3 : vector<4xf16>
+          %ve_1_7_0 = vector.extract %vl_1_1_0[3] : vector<4xf16> -> f16
+          %ve_1_7_1 = vector.extract %vl_1_1_1[3] : vector<4xf16> -> f16
+          %ve_1_7_2 = vector.extract %vl_1_1_2[3] : vector<4xf16> -> f16
+          %ve_1_7_3 = vector.extract %vl_1_1_3[3] : vector<4xf16> -> f16
+          %vk_1_7 = vector.from_elements %ve_1_7_0, %ve_1_7_1, %ve_1_7_2, %ve_1_7_3 : vector<4xf16>
+          %vv_1_c0_0 = vector.concat<0> %vk_1_0, %vk_1_1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_1_c0_1 = vector.concat<0> %vk_1_2, %vk_1_3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_1_c0_2 = vector.concat<0> %vk_1_4, %vk_1_5 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_1_c0_3 = vector.concat<0> %vk_1_6, %vk_1_7 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+          %vv_1_c1_0 = vector.concat<0> %vv_1_c0_0, %vv_1_c0_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+          %vv_1_c1_1 = vector.concat<0> %vv_1_c0_2, %vv_1_c0_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+          %vv_1 = vector.concat<0> %vv_1_c1_0, %vv_1_c1_1 : vector<16xf16>, vector<16xf16> -> vector<32xf16>
+          %vfrag_1 = vector.fragment<rhs> %vv_1 shape [%c32, %c32] : vector<32xf16>
+          %pvr_1 = vector.mma %pfrag, %vfrag_1, %zacc : vector<32xf16>, vector<32xf16>, vector<32xf32>
+          %on_1 = vector.fmaf %to_1, %alv, %pvr_1 : vector<32xf32>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          scf.yield %on_0, %on_1, %nm0, %nm1, %nm2, %nm3, %nl0, %nl1, %nl2, %nl3 : vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32
+        }
+        scf.yield %yo_0, %yo_1, %ym_0, %ym_1, %ym_2, %ym_3, %yl_0, %yl_1, %yl_2, %yl_3 : vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32
+      }
+      scf.yield %rem_next, %xo_0, %xo_1, %xm_0, %xm_1, %xm_2, %xm_3, %xl_0, %xl_1, %xl_2, %xl_3 : i32, vector<32xf32>, vector<32xf32>, f32, f32, f32, f32, f32, f32, f32, f32
+    }
+    %ls0_x1, %ls0_u1 = kernel.subgroup.shuffle<xor> %fl_0, %i1, %i32 : f32, i32, i32
+    %ls0_a = scalar.addf %fl_0, %ls0_x1 : f32
+    %ls0_x8, %ls0_u8 = kernel.subgroup.shuffle<xor> %ls0_a, %i8, %i32 : f32, i32, i32
+    %ls0 = scalar.addf %ls0_a, %ls0_x8 : f32
+    %nz0 = scalar.cmpf ogt, %ls0, %f0 : f32
+    %den0 = scf.select %nz0, %ls0, %f1 : f32
+    %den4_0 = vector.splat %den0 : vector<4xf32>
+    %ls1_x1, %ls1_u1 = kernel.subgroup.shuffle<xor> %fl_1, %i1, %i32 : f32, i32, i32
+    %ls1_a = scalar.addf %fl_1, %ls1_x1 : f32
+    %ls1_x8, %ls1_u8 = kernel.subgroup.shuffle<xor> %ls1_a, %i8, %i32 : f32, i32, i32
+    %ls1 = scalar.addf %ls1_a, %ls1_x8 : f32
+    %nz1 = scalar.cmpf ogt, %ls1, %f0 : f32
+    %den1 = scf.select %nz1, %ls1, %f1 : f32
+    %den4_1 = vector.splat %den1 : vector<4xf32>
+    %ls2_x1, %ls2_u1 = kernel.subgroup.shuffle<xor> %fl_2, %i1, %i32 : f32, i32, i32
+    %ls2_a = scalar.addf %fl_2, %ls2_x1 : f32
+    %ls2_x8, %ls2_u8 = kernel.subgroup.shuffle<xor> %ls2_a, %i8, %i32 : f32, i32, i32
+    %ls2 = scalar.addf %ls2_a, %ls2_x8 : f32
+    %nz2 = scalar.cmpf ogt, %ls2, %f0 : f32
+    %den2 = scf.select %nz2, %ls2, %f1 : f32
+    %den4_2 = vector.splat %den2 : vector<4xf32>
+    %ls3_x1, %ls3_u1 = kernel.subgroup.shuffle<xor> %fl_3, %i1, %i32 : f32, i32, i32
+    %ls3_a = scalar.addf %fl_3, %ls3_x1 : f32
+    %ls3_x8, %ls3_u8 = kernel.subgroup.shuffle<xor> %ls3_a, %i8, %i32 : f32, i32, i32
+    %ls3 = scalar.addf %ls3_a, %ls3_x8 : f32
+    %nz3 = scalar.cmpf ogt, %ls3, %f0 : f32
+    %den3 = scf.select %nz3, %ls3, %f1 : f32
+    %den4_3 = vector.splat %den3 : vector<4xf32>
+    scf.if %my_live {
+      %ec_0_raw = index.add %sg2, %c0 : index
+      %ec_0 = index.mul %ec_0_raw, %c32 : index
+      %ed_0 = index.add %ec_0, %lc0 : index
+      %ep_0_0_o = vector.slice %fo_0[0] : vector<32xf32> -> vector<4xf32>
+      %ep_0_0_n = vector.divf %ep_0_0_o, %den4_0 : vector<4xf32>
+      %ep_0_0_d0 = index.add %ed_0, %c0 : index
+      %ep_0_0_d = index.assume %ep_0_0_d0 [range(%ep_0_0_d0, 0, 252)] : index
+      %ep_0_0_g0 = index.add %ep_0_0_d, %c256 : index
+      %ep_0_0_g = index.assume %ep_0_0_g0 [range(%ep_0_0_g0, 256, 508)] : index
+      %ep_0_0_gp = vector.load %gate_v[%my_tok, %qh_0, %ep_0_0_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_0_gf = vector.extf %ep_0_0_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_0_ng = vector.negf %ep_0_0_gf : vector<4xf32>
+      %ep_0_0_eg = vector.expf<afn> %ep_0_0_ng : vector<4xf32>
+      %ep_0_0_dv = vector.addf %one4, %ep_0_0_eg : vector<4xf32>
+      %ep_0_0_rb = vector.fptrunc %ep_0_0_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_0_at = vector.extf %ep_0_0_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_0_gt = vector.divf %ep_0_0_at, %ep_0_0_dv : vector<4xf32>
+      %ep_0_0_pk = vector.fptrunc %ep_0_0_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_0 {
+        vector.store %ep_0_0_pk, %out_v[%my_tok, %qh_0, %ep_0_0_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_1_o = vector.slice %fo_0[4] : vector<32xf32> -> vector<4xf32>
+      %ep_0_1_n = vector.divf %ep_0_1_o, %den4_1 : vector<4xf32>
+      %ep_0_1_d0 = index.add %ed_0, %c0 : index
+      %ep_0_1_d = index.assume %ep_0_1_d0 [range(%ep_0_1_d0, 0, 252)] : index
+      %ep_0_1_g0 = index.add %ep_0_1_d, %c256 : index
+      %ep_0_1_g = index.assume %ep_0_1_g0 [range(%ep_0_1_g0, 256, 508)] : index
+      %ep_0_1_gp = vector.load %gate_v[%my_tok, %qh_1, %ep_0_1_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_1_gf = vector.extf %ep_0_1_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_1_ng = vector.negf %ep_0_1_gf : vector<4xf32>
+      %ep_0_1_eg = vector.expf<afn> %ep_0_1_ng : vector<4xf32>
+      %ep_0_1_dv = vector.addf %one4, %ep_0_1_eg : vector<4xf32>
+      %ep_0_1_rb = vector.fptrunc %ep_0_1_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_1_at = vector.extf %ep_0_1_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_1_gt = vector.divf %ep_0_1_at, %ep_0_1_dv : vector<4xf32>
+      %ep_0_1_pk = vector.fptrunc %ep_0_1_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_1 {
+        vector.store %ep_0_1_pk, %out_v[%my_tok, %qh_1, %ep_0_1_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_2_o = vector.slice %fo_0[8] : vector<32xf32> -> vector<4xf32>
+      %ep_0_2_n = vector.divf %ep_0_2_o, %den4_0 : vector<4xf32>
+      %ep_0_2_d0 = index.add %ed_0, %c16 : index
+      %ep_0_2_d = index.assume %ep_0_2_d0 [range(%ep_0_2_d0, 0, 252)] : index
+      %ep_0_2_g0 = index.add %ep_0_2_d, %c256 : index
+      %ep_0_2_g = index.assume %ep_0_2_g0 [range(%ep_0_2_g0, 256, 508)] : index
+      %ep_0_2_gp = vector.load %gate_v[%my_tok, %qh_0, %ep_0_2_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_2_gf = vector.extf %ep_0_2_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_2_ng = vector.negf %ep_0_2_gf : vector<4xf32>
+      %ep_0_2_eg = vector.expf<afn> %ep_0_2_ng : vector<4xf32>
+      %ep_0_2_dv = vector.addf %one4, %ep_0_2_eg : vector<4xf32>
+      %ep_0_2_rb = vector.fptrunc %ep_0_2_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_2_at = vector.extf %ep_0_2_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_2_gt = vector.divf %ep_0_2_at, %ep_0_2_dv : vector<4xf32>
+      %ep_0_2_pk = vector.fptrunc %ep_0_2_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_0 {
+        vector.store %ep_0_2_pk, %out_v[%my_tok, %qh_0, %ep_0_2_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_3_o = vector.slice %fo_0[12] : vector<32xf32> -> vector<4xf32>
+      %ep_0_3_n = vector.divf %ep_0_3_o, %den4_1 : vector<4xf32>
+      %ep_0_3_d0 = index.add %ed_0, %c16 : index
+      %ep_0_3_d = index.assume %ep_0_3_d0 [range(%ep_0_3_d0, 0, 252)] : index
+      %ep_0_3_g0 = index.add %ep_0_3_d, %c256 : index
+      %ep_0_3_g = index.assume %ep_0_3_g0 [range(%ep_0_3_g0, 256, 508)] : index
+      %ep_0_3_gp = vector.load %gate_v[%my_tok, %qh_1, %ep_0_3_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_3_gf = vector.extf %ep_0_3_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_3_ng = vector.negf %ep_0_3_gf : vector<4xf32>
+      %ep_0_3_eg = vector.expf<afn> %ep_0_3_ng : vector<4xf32>
+      %ep_0_3_dv = vector.addf %one4, %ep_0_3_eg : vector<4xf32>
+      %ep_0_3_rb = vector.fptrunc %ep_0_3_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_3_at = vector.extf %ep_0_3_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_3_gt = vector.divf %ep_0_3_at, %ep_0_3_dv : vector<4xf32>
+      %ep_0_3_pk = vector.fptrunc %ep_0_3_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_1 {
+        vector.store %ep_0_3_pk, %out_v[%my_tok, %qh_1, %ep_0_3_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_4_o = vector.slice %fo_0[16] : vector<32xf32> -> vector<4xf32>
+      %ep_0_4_n = vector.divf %ep_0_4_o, %den4_2 : vector<4xf32>
+      %ep_0_4_d0 = index.add %ed_0, %c0 : index
+      %ep_0_4_d = index.assume %ep_0_4_d0 [range(%ep_0_4_d0, 0, 252)] : index
+      %ep_0_4_g0 = index.add %ep_0_4_d, %c256 : index
+      %ep_0_4_g = index.assume %ep_0_4_g0 [range(%ep_0_4_g0, 256, 508)] : index
+      %ep_0_4_gp = vector.load %gate_v[%my_tok, %qh_2, %ep_0_4_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_4_gf = vector.extf %ep_0_4_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_4_ng = vector.negf %ep_0_4_gf : vector<4xf32>
+      %ep_0_4_eg = vector.expf<afn> %ep_0_4_ng : vector<4xf32>
+      %ep_0_4_dv = vector.addf %one4, %ep_0_4_eg : vector<4xf32>
+      %ep_0_4_rb = vector.fptrunc %ep_0_4_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_4_at = vector.extf %ep_0_4_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_4_gt = vector.divf %ep_0_4_at, %ep_0_4_dv : vector<4xf32>
+      %ep_0_4_pk = vector.fptrunc %ep_0_4_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_2 {
+        vector.store %ep_0_4_pk, %out_v[%my_tok, %qh_2, %ep_0_4_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_5_o = vector.slice %fo_0[20] : vector<32xf32> -> vector<4xf32>
+      %ep_0_5_n = vector.divf %ep_0_5_o, %den4_3 : vector<4xf32>
+      %ep_0_5_d0 = index.add %ed_0, %c0 : index
+      %ep_0_5_d = index.assume %ep_0_5_d0 [range(%ep_0_5_d0, 0, 252)] : index
+      %ep_0_5_g0 = index.add %ep_0_5_d, %c256 : index
+      %ep_0_5_g = index.assume %ep_0_5_g0 [range(%ep_0_5_g0, 256, 508)] : index
+      %ep_0_5_gp = vector.load %gate_v[%my_tok, %qh_3, %ep_0_5_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_5_gf = vector.extf %ep_0_5_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_5_ng = vector.negf %ep_0_5_gf : vector<4xf32>
+      %ep_0_5_eg = vector.expf<afn> %ep_0_5_ng : vector<4xf32>
+      %ep_0_5_dv = vector.addf %one4, %ep_0_5_eg : vector<4xf32>
+      %ep_0_5_rb = vector.fptrunc %ep_0_5_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_5_at = vector.extf %ep_0_5_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_5_gt = vector.divf %ep_0_5_at, %ep_0_5_dv : vector<4xf32>
+      %ep_0_5_pk = vector.fptrunc %ep_0_5_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_3 {
+        vector.store %ep_0_5_pk, %out_v[%my_tok, %qh_3, %ep_0_5_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_6_o = vector.slice %fo_0[24] : vector<32xf32> -> vector<4xf32>
+      %ep_0_6_n = vector.divf %ep_0_6_o, %den4_2 : vector<4xf32>
+      %ep_0_6_d0 = index.add %ed_0, %c16 : index
+      %ep_0_6_d = index.assume %ep_0_6_d0 [range(%ep_0_6_d0, 0, 252)] : index
+      %ep_0_6_g0 = index.add %ep_0_6_d, %c256 : index
+      %ep_0_6_g = index.assume %ep_0_6_g0 [range(%ep_0_6_g0, 256, 508)] : index
+      %ep_0_6_gp = vector.load %gate_v[%my_tok, %qh_2, %ep_0_6_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_6_gf = vector.extf %ep_0_6_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_6_ng = vector.negf %ep_0_6_gf : vector<4xf32>
+      %ep_0_6_eg = vector.expf<afn> %ep_0_6_ng : vector<4xf32>
+      %ep_0_6_dv = vector.addf %one4, %ep_0_6_eg : vector<4xf32>
+      %ep_0_6_rb = vector.fptrunc %ep_0_6_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_6_at = vector.extf %ep_0_6_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_6_gt = vector.divf %ep_0_6_at, %ep_0_6_dv : vector<4xf32>
+      %ep_0_6_pk = vector.fptrunc %ep_0_6_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_2 {
+        vector.store %ep_0_6_pk, %out_v[%my_tok, %qh_2, %ep_0_6_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_0_7_o = vector.slice %fo_0[28] : vector<32xf32> -> vector<4xf32>
+      %ep_0_7_n = vector.divf %ep_0_7_o, %den4_3 : vector<4xf32>
+      %ep_0_7_d0 = index.add %ed_0, %c16 : index
+      %ep_0_7_d = index.assume %ep_0_7_d0 [range(%ep_0_7_d0, 0, 252)] : index
+      %ep_0_7_g0 = index.add %ep_0_7_d, %c256 : index
+      %ep_0_7_g = index.assume %ep_0_7_g0 [range(%ep_0_7_g0, 256, 508)] : index
+      %ep_0_7_gp = vector.load %gate_v[%my_tok, %qh_3, %ep_0_7_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_0_7_gf = vector.extf %ep_0_7_gp : vector<4xbf16> to vector<4xf32>
+      %ep_0_7_ng = vector.negf %ep_0_7_gf : vector<4xf32>
+      %ep_0_7_eg = vector.expf<afn> %ep_0_7_ng : vector<4xf32>
+      %ep_0_7_dv = vector.addf %one4, %ep_0_7_eg : vector<4xf32>
+      %ep_0_7_rb = vector.fptrunc %ep_0_7_n : vector<4xf32> to vector<4xbf16>
+      %ep_0_7_at = vector.extf %ep_0_7_rb : vector<4xbf16> to vector<4xf32>
+      %ep_0_7_gt = vector.divf %ep_0_7_at, %ep_0_7_dv : vector<4xf32>
+      %ep_0_7_pk = vector.fptrunc %ep_0_7_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_3 {
+        vector.store %ep_0_7_pk, %out_v[%my_tok, %qh_3, %ep_0_7_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ec_1_raw = index.add %sg2, %c1 : index
+      %ec_1 = index.mul %ec_1_raw, %c32 : index
+      %ed_1 = index.add %ec_1, %lc0 : index
+      %ep_1_0_o = vector.slice %fo_1[0] : vector<32xf32> -> vector<4xf32>
+      %ep_1_0_n = vector.divf %ep_1_0_o, %den4_0 : vector<4xf32>
+      %ep_1_0_d0 = index.add %ed_1, %c0 : index
+      %ep_1_0_d = index.assume %ep_1_0_d0 [range(%ep_1_0_d0, 0, 252)] : index
+      %ep_1_0_g0 = index.add %ep_1_0_d, %c256 : index
+      %ep_1_0_g = index.assume %ep_1_0_g0 [range(%ep_1_0_g0, 256, 508)] : index
+      %ep_1_0_gp = vector.load %gate_v[%my_tok, %qh_0, %ep_1_0_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_0_gf = vector.extf %ep_1_0_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_0_ng = vector.negf %ep_1_0_gf : vector<4xf32>
+      %ep_1_0_eg = vector.expf<afn> %ep_1_0_ng : vector<4xf32>
+      %ep_1_0_dv = vector.addf %one4, %ep_1_0_eg : vector<4xf32>
+      %ep_1_0_rb = vector.fptrunc %ep_1_0_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_0_at = vector.extf %ep_1_0_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_0_gt = vector.divf %ep_1_0_at, %ep_1_0_dv : vector<4xf32>
+      %ep_1_0_pk = vector.fptrunc %ep_1_0_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_0 {
+        vector.store %ep_1_0_pk, %out_v[%my_tok, %qh_0, %ep_1_0_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_1_o = vector.slice %fo_1[4] : vector<32xf32> -> vector<4xf32>
+      %ep_1_1_n = vector.divf %ep_1_1_o, %den4_1 : vector<4xf32>
+      %ep_1_1_d0 = index.add %ed_1, %c0 : index
+      %ep_1_1_d = index.assume %ep_1_1_d0 [range(%ep_1_1_d0, 0, 252)] : index
+      %ep_1_1_g0 = index.add %ep_1_1_d, %c256 : index
+      %ep_1_1_g = index.assume %ep_1_1_g0 [range(%ep_1_1_g0, 256, 508)] : index
+      %ep_1_1_gp = vector.load %gate_v[%my_tok, %qh_1, %ep_1_1_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_1_gf = vector.extf %ep_1_1_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_1_ng = vector.negf %ep_1_1_gf : vector<4xf32>
+      %ep_1_1_eg = vector.expf<afn> %ep_1_1_ng : vector<4xf32>
+      %ep_1_1_dv = vector.addf %one4, %ep_1_1_eg : vector<4xf32>
+      %ep_1_1_rb = vector.fptrunc %ep_1_1_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_1_at = vector.extf %ep_1_1_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_1_gt = vector.divf %ep_1_1_at, %ep_1_1_dv : vector<4xf32>
+      %ep_1_1_pk = vector.fptrunc %ep_1_1_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_1 {
+        vector.store %ep_1_1_pk, %out_v[%my_tok, %qh_1, %ep_1_1_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_2_o = vector.slice %fo_1[8] : vector<32xf32> -> vector<4xf32>
+      %ep_1_2_n = vector.divf %ep_1_2_o, %den4_0 : vector<4xf32>
+      %ep_1_2_d0 = index.add %ed_1, %c16 : index
+      %ep_1_2_d = index.assume %ep_1_2_d0 [range(%ep_1_2_d0, 0, 252)] : index
+      %ep_1_2_g0 = index.add %ep_1_2_d, %c256 : index
+      %ep_1_2_g = index.assume %ep_1_2_g0 [range(%ep_1_2_g0, 256, 508)] : index
+      %ep_1_2_gp = vector.load %gate_v[%my_tok, %qh_0, %ep_1_2_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_2_gf = vector.extf %ep_1_2_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_2_ng = vector.negf %ep_1_2_gf : vector<4xf32>
+      %ep_1_2_eg = vector.expf<afn> %ep_1_2_ng : vector<4xf32>
+      %ep_1_2_dv = vector.addf %one4, %ep_1_2_eg : vector<4xf32>
+      %ep_1_2_rb = vector.fptrunc %ep_1_2_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_2_at = vector.extf %ep_1_2_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_2_gt = vector.divf %ep_1_2_at, %ep_1_2_dv : vector<4xf32>
+      %ep_1_2_pk = vector.fptrunc %ep_1_2_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_0 {
+        vector.store %ep_1_2_pk, %out_v[%my_tok, %qh_0, %ep_1_2_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_3_o = vector.slice %fo_1[12] : vector<32xf32> -> vector<4xf32>
+      %ep_1_3_n = vector.divf %ep_1_3_o, %den4_1 : vector<4xf32>
+      %ep_1_3_d0 = index.add %ed_1, %c16 : index
+      %ep_1_3_d = index.assume %ep_1_3_d0 [range(%ep_1_3_d0, 0, 252)] : index
+      %ep_1_3_g0 = index.add %ep_1_3_d, %c256 : index
+      %ep_1_3_g = index.assume %ep_1_3_g0 [range(%ep_1_3_g0, 256, 508)] : index
+      %ep_1_3_gp = vector.load %gate_v[%my_tok, %qh_1, %ep_1_3_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_3_gf = vector.extf %ep_1_3_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_3_ng = vector.negf %ep_1_3_gf : vector<4xf32>
+      %ep_1_3_eg = vector.expf<afn> %ep_1_3_ng : vector<4xf32>
+      %ep_1_3_dv = vector.addf %one4, %ep_1_3_eg : vector<4xf32>
+      %ep_1_3_rb = vector.fptrunc %ep_1_3_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_3_at = vector.extf %ep_1_3_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_3_gt = vector.divf %ep_1_3_at, %ep_1_3_dv : vector<4xf32>
+      %ep_1_3_pk = vector.fptrunc %ep_1_3_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_1 {
+        vector.store %ep_1_3_pk, %out_v[%my_tok, %qh_1, %ep_1_3_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_4_o = vector.slice %fo_1[16] : vector<32xf32> -> vector<4xf32>
+      %ep_1_4_n = vector.divf %ep_1_4_o, %den4_2 : vector<4xf32>
+      %ep_1_4_d0 = index.add %ed_1, %c0 : index
+      %ep_1_4_d = index.assume %ep_1_4_d0 [range(%ep_1_4_d0, 0, 252)] : index
+      %ep_1_4_g0 = index.add %ep_1_4_d, %c256 : index
+      %ep_1_4_g = index.assume %ep_1_4_g0 [range(%ep_1_4_g0, 256, 508)] : index
+      %ep_1_4_gp = vector.load %gate_v[%my_tok, %qh_2, %ep_1_4_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_4_gf = vector.extf %ep_1_4_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_4_ng = vector.negf %ep_1_4_gf : vector<4xf32>
+      %ep_1_4_eg = vector.expf<afn> %ep_1_4_ng : vector<4xf32>
+      %ep_1_4_dv = vector.addf %one4, %ep_1_4_eg : vector<4xf32>
+      %ep_1_4_rb = vector.fptrunc %ep_1_4_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_4_at = vector.extf %ep_1_4_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_4_gt = vector.divf %ep_1_4_at, %ep_1_4_dv : vector<4xf32>
+      %ep_1_4_pk = vector.fptrunc %ep_1_4_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_2 {
+        vector.store %ep_1_4_pk, %out_v[%my_tok, %qh_2, %ep_1_4_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_5_o = vector.slice %fo_1[20] : vector<32xf32> -> vector<4xf32>
+      %ep_1_5_n = vector.divf %ep_1_5_o, %den4_3 : vector<4xf32>
+      %ep_1_5_d0 = index.add %ed_1, %c0 : index
+      %ep_1_5_d = index.assume %ep_1_5_d0 [range(%ep_1_5_d0, 0, 252)] : index
+      %ep_1_5_g0 = index.add %ep_1_5_d, %c256 : index
+      %ep_1_5_g = index.assume %ep_1_5_g0 [range(%ep_1_5_g0, 256, 508)] : index
+      %ep_1_5_gp = vector.load %gate_v[%my_tok, %qh_3, %ep_1_5_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_5_gf = vector.extf %ep_1_5_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_5_ng = vector.negf %ep_1_5_gf : vector<4xf32>
+      %ep_1_5_eg = vector.expf<afn> %ep_1_5_ng : vector<4xf32>
+      %ep_1_5_dv = vector.addf %one4, %ep_1_5_eg : vector<4xf32>
+      %ep_1_5_rb = vector.fptrunc %ep_1_5_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_5_at = vector.extf %ep_1_5_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_5_gt = vector.divf %ep_1_5_at, %ep_1_5_dv : vector<4xf32>
+      %ep_1_5_pk = vector.fptrunc %ep_1_5_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_3 {
+        vector.store %ep_1_5_pk, %out_v[%my_tok, %qh_3, %ep_1_5_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_6_o = vector.slice %fo_1[24] : vector<32xf32> -> vector<4xf32>
+      %ep_1_6_n = vector.divf %ep_1_6_o, %den4_2 : vector<4xf32>
+      %ep_1_6_d0 = index.add %ed_1, %c16 : index
+      %ep_1_6_d = index.assume %ep_1_6_d0 [range(%ep_1_6_d0, 0, 252)] : index
+      %ep_1_6_g0 = index.add %ep_1_6_d, %c256 : index
+      %ep_1_6_g = index.assume %ep_1_6_g0 [range(%ep_1_6_g0, 256, 508)] : index
+      %ep_1_6_gp = vector.load %gate_v[%my_tok, %qh_2, %ep_1_6_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_6_gf = vector.extf %ep_1_6_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_6_ng = vector.negf %ep_1_6_gf : vector<4xf32>
+      %ep_1_6_eg = vector.expf<afn> %ep_1_6_ng : vector<4xf32>
+      %ep_1_6_dv = vector.addf %one4, %ep_1_6_eg : vector<4xf32>
+      %ep_1_6_rb = vector.fptrunc %ep_1_6_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_6_at = vector.extf %ep_1_6_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_6_gt = vector.divf %ep_1_6_at, %ep_1_6_dv : vector<4xf32>
+      %ep_1_6_pk = vector.fptrunc %ep_1_6_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_2 {
+        vector.store %ep_1_6_pk, %out_v[%my_tok, %qh_2, %ep_1_6_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+      %ep_1_7_o = vector.slice %fo_1[28] : vector<32xf32> -> vector<4xf32>
+      %ep_1_7_n = vector.divf %ep_1_7_o, %den4_3 : vector<4xf32>
+      %ep_1_7_d0 = index.add %ed_1, %c16 : index
+      %ep_1_7_d = index.assume %ep_1_7_d0 [range(%ep_1_7_d0, 0, 252)] : index
+      %ep_1_7_g0 = index.add %ep_1_7_d, %c256 : index
+      %ep_1_7_g = index.assume %ep_1_7_g0 [range(%ep_1_7_g0, 256, 508)] : index
+      %ep_1_7_gp = vector.load %gate_v[%my_tok, %qh_3, %ep_1_7_g] : view<[%tokens]x[%cfg_heads]x512xbf16> -> vector<4xbf16>
+      %ep_1_7_gf = vector.extf %ep_1_7_gp : vector<4xbf16> to vector<4xf32>
+      %ep_1_7_ng = vector.negf %ep_1_7_gf : vector<4xf32>
+      %ep_1_7_eg = vector.expf<afn> %ep_1_7_ng : vector<4xf32>
+      %ep_1_7_dv = vector.addf %one4, %ep_1_7_eg : vector<4xf32>
+      %ep_1_7_rb = vector.fptrunc %ep_1_7_n : vector<4xf32> to vector<4xbf16>
+      %ep_1_7_at = vector.extf %ep_1_7_rb : vector<4xbf16> to vector<4xf32>
+      %ep_1_7_gt = vector.divf %ep_1_7_at, %ep_1_7_dv : vector<4xf32>
+      %ep_1_7_pk = vector.fptrunc %ep_1_7_gt : vector<4xf32> to vector<4xbf16>
+      scf.if %hv_3 {
+        vector.store %ep_1_7_pk, %out_v[%my_tok, %qh_3, %ep_1_7_d] : vector<4xbf16>, view<[%tokens]x[%cfg_heads]x256xbf16>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  template.return
+}

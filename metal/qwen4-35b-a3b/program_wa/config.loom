@@ -1,0 +1,179 @@
+// Fixed Qwen4-35B-A3B checkpoint hash geometry (unsloth/Qwen4-35B-A3B-GGUF@0813a7b).
+// EOS here is the PLE padding boundary, not the chat terminal token.
+// Run-dependent token, span, and page capacities are supplied by the cold model program.
+
+config.def @flash_next.ple.eos = 248044 : i32
+
+config.def @flash_next.ple.multiplier_0 = 23703573157769 : i64
+
+config.def @flash_next.ple.multiplier_1 = 20109073645365 : i64
+
+config.def @flash_next.ple.multiplier_2 = 8052911324071 : i64
+
+config.def @flash_next.ple.prime_0 = 10000019 : i64
+
+config.def @flash_next.ple.offset_0 = 0 : i32
+
+config.def @flash_next.ple.prime_1 = 10000079 : i64
+
+config.def @flash_next.ple.offset_1 = 10000019 : i32
+
+config.def @flash_next.ple.prime_2 = 10000103 : i64
+
+config.def @flash_next.ple.offset_2 = 20000098 : i32
+
+config.def @flash_next.ple.prime_3 = 10000121 : i64
+
+config.def @flash_next.ple.offset_3 = 30000201 : i32
+
+config.def @flash_next.ple.prime_4 = 10000139 : i64
+
+config.def @flash_next.ple.offset_4 = 40000322 : i32
+
+config.def @flash_next.ple.prime_5 = 10000141 : i64
+
+config.def @flash_next.ple.offset_5 = 50000461 : i32
+
+config.def @flash_next.ple.prime_6 = 10000169 : i64
+
+config.def @flash_next.ple.offset_6 = 60000602 : i32
+
+config.def @flash_next.ple.prime_7 = 10000189 : i64
+
+config.def @flash_next.ple.offset_7 = 70000771 : i32
+
+config.def @flash_next.ple.prime_8 = 10000223 : i64
+
+config.def @flash_next.ple.offset_8 = 80000960 : i32
+
+config.def @flash_next.ple.prime_9 = 10000229 : i64
+
+config.def @flash_next.ple.offset_9 = 90001183 : i32
+
+config.def @flash_next.ple.prime_10 = 10000247 : i64
+
+config.def @flash_next.ple.offset_10 = 100001412 : i32
+
+config.def @flash_next.ple.prime_11 = 10000253 : i64
+
+config.def @flash_next.ple.offset_11 = 110001659 : i32
+
+config.def @flash_next.ple.prime_12 = 10000261 : i64
+
+config.def @flash_next.ple.offset_12 = 120001912 : i32
+
+config.def @flash_next.ple.prime_13 = 10000271 : i64
+
+config.def @flash_next.ple.offset_13 = 130002173 : i32
+
+config.def @flash_next.ple.prime_14 = 10000303 : i64
+
+config.def @flash_next.ple.offset_14 = 140002444 : i32
+
+config.def @flash_next.ple.prime_15 = 10000339 : i64
+
+config.def @flash_next.ple.offset_15 = 150002747 : i32
+
+// Canonical Qwen4-35B-A3B model geometry symbols.
+config.def @flash_next.hidden = 2048 : index
+config.def @flash_next.layers = 40 : index
+config.def @flash_next.kv_layers = 10 : index
+config.def @flash_next.heads = 16 : index
+config.def @flash_next.kv_heads = 2 : index
+config.def @flash_next.head_dim = 256 : index
+config.def @flash_next.indexer_head_dim = 128 : index
+config.def @flash_next.experts = 256 : index
+config.def @flash_next.expert_used = 8 : index
+config.def @flash_next.expert_ffn = 512 : index
+config.def @flash_next.hc_streams = 4 : index
+config.def @flash_next.hc_rank = 256 : index
+config.def @flash_next.ple_head_dim = 128 : index
+config.def @flash_next.ple_table_rows = 160003584 : index
+config.def @flash_next.vocab = 248320 : index
+config.def @flash_next.vocab_active = 248077 : index
+config.def @flash_next.max_context = 1048576 : index
+
+// Upper bound on queries scored per tile.
+config.def @qsa.query_tile = 32768 : index
+
+// Prefill HC down GEMM (rows above 2048): 0 contracts all of K, 1 splits K.
+config.def @flash_next.hc_down_schedule = 0 : index
+
+// Decode HC mixers (rank=256 => 8 Q8 blocks per stream; down tensor = 2,228,224 B).
+config.def @flash_next.hc_decode_down = 0 : %value: index where [range(%value, 0, 8)]
+
+config.def @flash_next.hc_decode_up = 0 : %value: index where [range(%value, 0, 4), multiple_of(%value, 2)]
+
+config.def @flash_next.hc_decode_combine = 1 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.hc_prefetch_bytes = 1048576 : %value: index where [range(%value, 0, 2228224), multiple_of(%value, 65536)]
+
+config.def @flash_next.decode_prefetch = 0 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.ffn_shared_overlap = 1 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.route_prefetch = 0 : %value: index where [range(%value, 0, 4)]
+
+config.def @flash_next.hc_prefill_scaled = 1 : index
+
+config.def @flash_next.hc_up_raster = 0 : index
+
+config.def @flash_next.hc_int8_rows_max = 2048 : index
+
+// Routed-expert prefill design (0=BF16, 1=F16, 2=F16-single-lane, 3=BF16-exact).
+config.def @flash_next.expert_prefill = 1 : %value: index where [range(%value, 0, 3)]
+config.def @flash_next.moe.expert_count = 256 : %value: index where [range(%value, 128, 1024), multiple_of(%value, 128)]
+config.def @flash_next.moe.top_k = 8 : %value: index where [range(%value, 1, 32)]
+config.def @flash_next.moe.hidden_size = 2048 : %value: index where [range(%value, 256, 8192), multiple_of(%value, 256)]
+config.def @flash_next.moe.ffn_size = 512 : %value: index where [range(%value, 128, 4096), multiple_of(%value, 128)]
+
+config.def @flash_next.gdn_decode_rows = 16 : %value: index where [range(%value, 0, 31)]
+
+config.def @flash_next.gdn_k_heads = 16 : %value: index where [range(%value, 1, 64)]
+
+config.def @flash_next.gdn_v_heads = 32 : %value: index where [range(%value, 1, 128)]
+
+config.def @flash_next.speculative_output = 1 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.dot_packet = 0 : %value: index where [range(%value, 0, 4)]
+
+config.def @flash_next.l0_capture_in_residual = 0 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.wide_prefill_capacity = 4096 : %value: index where [range(%value, 0, 32768)]
+
+config.def @flash_next.wide_stage = 0 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.single_row_stage = 1 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.single_row_shared_slot = 0 : %value: index where [range(%value, 0, 1)]
+
+// DFlash2 disabled until RadixArk/Qwen4-35B-A3B-Dflash2 port lands; uses MTP (blk.40).
+config.def @flash_next.dflash_enabled = 0 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.dflash_evict = 0 : %value: index where [range(%value, 0, 1)]
+
+config.def @flash_next.dflash_quant = 0 : %value: index where [range(%value, 0, 1)]
+
+// Text-only composition supplies ordinary token records to shared sequence helpers.
+config.def @runner.qwen38.mixed_inputs = 0 : %value: index where [range(%value, 0, 1)]
+
+// Default image geometry; request cohorts specialize these dimensions.
+config.def @qwen38.vision.image_height = 256 : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
+
+config.def @qwen38.vision.image_width = 256 : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
+
+config.def @qwen38.vision.group_count = 1 : %value: index where [range(%value, 1, 16384)]
+
+config.def @qwen38.vision.plane_count = 1 : %value: index where [range(%value, 1, 2)]
+
+func.def public pure inline @qwen38_vision_rows() -> (index) {
+  %height = config.get @qwen38.vision.image_height : index
+  %width = config.get @qwen38.vision.image_width : index
+  %groups = config.get @qwen38.vision.group_count : index
+  %area = index.mul %height, %width : index
+  %patch_area = index.constant 256 : index
+  %pair_rows = index.div %area, %patch_area : index
+  %total = index.mul %groups, %pair_rows : index
+  %rows = index.assume %total [range(%total, 4, 65536), multiple_of(%total, 4)] : index
+  func.return %rows : index
+}

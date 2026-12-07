@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Generates metal_variants/kernel/qwen4_moe_tensor_ops_stga_kinv.loom: the
+staged routed MoE prefill tensor-op providers (stga) with a gate/up sum that
+does not depend on how many rows share a record.
+
+stga contracts one record in 4, 2 or 1 K ranges for at most 32, 64 or 128 live
+rows and adds the range sums afterwards, so the rounding of a row's gate/up sum
+depends on the record's live count. That count follows from the other rows in
+the packet. For an expert with more than 128 routes, @q4_expert_routes fills
+the records in atomic arrival order, so which rows land in the short last
+record changes from run to run.
+
+Here every record computes
+  sum = (S0 + S1) + (S2 + S3),   Sq = the 32-wide steps of K quarter q from +0
+  ks 4  each SIMD group owns one quarter; groups 1 and 2 exchange quarters, so
+        the unchanged reduction (k0 + k2) + (k1 + k3) adds S0 + S1 first;
+  ks 2  each group owns two quarters, accumulated separately and added, then
+        the unchanged reduction adds the halves;
+  ks 1  each group owns all four.
+A quarter's accumulator starts at +0, so it never holds -0 and adding it to a
++0 initial value is exact. Grid, stages, loads, barriers, workgroup memory,
+down kernels and epilogues are those of stga.
+
+usage: gen_moe_kinv.py QWEN4_DIR
+"""
+import pathlib
+import sys
+
+K = pathlib.Path(sys.argv[1]) / "metal_variants" / "kernel"
+SOURCE = "qwen4_moe_tensor_ops_stga.loom"
+V = "vector<4x8xf32>"
+
+lines = (K / SOURCE).read_text().split("\n")
+begin = [i for i, l in enumerate(lines) if l.startswith("func.def public inline @qwen4_moe_tensor_ops_gate_")]
+end = next(i for i, l in enumerate(lines) if l.startswith("func.def public inline @qwen4_moe_tensor_ops_down_"))
+assert len(begin) == 2 and begin[1] < end
+bounds = [(begin[0], begin[1]), (begin[1], end)]
+
+out = lines[:begin[0]]
+for first, last in bounds:
+    body = lines[first:last]
+    new, i, hits = [], 0, {"range": 0, "plan": 0, "loop": 0, "end": 0}
+    while i < len(body):
+        line = body[i]
+        stripped = line.strip()
+        if stripped == "%s_first = index.mul %kq, %kchunk : index":
+            hits["range"] += 1
+            new += ["    %kv_low = index.rem %kq, %c2 : index",
+                    "    %kv_high = index.div %kq, %c2 : index",
+                    "    %kv_swap = index.madd %kv_low, %c2, %kv_high : index",
+                    "    %kv_range = scf.select %one_rg, %kv_swap, %kq : index",
+                    "    %s_first = index.mul %kv_range, %kchunk : index"]
+        elif stripped == "%zq_n = index.div %steps, %c2 : index":
+            # Stage passes per K quarter and quarters per SIMD group: a pass
+            # covers two steps of the group's range at ks 1 and one at ks 2.
+            hits["plan"] += 1
+            new += [line,
+                    "      %kv_quarters = scf.select %zq_ks1, %c4, %c2 : index",
+                    "      %kv_passes = index.div %zq_n, %kv_quarters : index"]
+        elif stripped.startswith("%zq_acc") and "scf.for" in stripped:
+            p = stripped[len("%zq_acc")]
+            assert stripped == (f"%zq_acc{p} = scf.for %zi{p} = [%c0 to %zq_n step %c1]"
+                                f"(%zc{p} = %z48 : {V}) -> ({V}) {{"), stripped
+            hits["loop"] += 1
+            new += [f"      %kv_lo{p}, %kv_hi{p} = scf.for %kv_q{p} = [%c0 to %kv_quarters step %c1]"
+                    f"(%kv_la{p} = %z48 : {V}, %kv_ha{p} = %z48 : {V}) -> ({V}, {V}) {{",
+                    f"      %kv_first{p} = index.mul %kv_q{p}, %kv_passes : index",
+                    f"      %kv_sum{p} = scf.for %kv_p{p} = [%c0 to %kv_passes step %c1]"
+                    f"(%zc{p} = %z48 : {V}) -> ({V}) {{",
+                    f"      %zi{p} = index.add %kv_first{p}, %kv_p{p} : index"]
+        elif stripped.startswith("scf.yield %zcn"):
+            p = stripped[len("scf.yield %zcn")]
+            assert body[i + 1].strip() == "}", body[i + 1]
+            hits["end"] += 1
+            new += [line, body[i + 1],
+                    f"      %kv_upper{p} = index.cmp uge, %kv_q{p}, %c2 : index",
+                    f"      %kv_ln{p}, %kv_hn{p} = scf.if %kv_upper{p} -> ({V}, {V}) {{",
+                    f"        %kv_h{p} = vector.addf %kv_ha{p}, %kv_sum{p} : {V}",
+                    f"        scf.yield %kv_la{p}, %kv_h{p} : {V}, {V}",
+                    "      } else {",
+                    f"        %kv_l{p} = vector.addf %kv_la{p}, %kv_sum{p} : {V}",
+                    f"        scf.yield %kv_l{p}, %kv_ha{p} : {V}, {V}",
+                    "      }",
+                    f"      scf.yield %kv_ln{p}, %kv_hn{p} : {V}, {V}",
+                    "      }",
+                    f"      %zq_acc{p} = vector.addf %kv_lo{p}, %kv_hi{p} : {V}"]
+            i += 1
+        else:
+            new.append(line)
+        i += 1
+    assert hits == {"range": 1, "plan": 1, "loop": 2, "end": 2}, hits
+    out += new
+out += lines[end:]
+text = "\n".join(out)
+
+old = "// Results are\n"
+head = ("// Generated by metal_variants/gen_moe_kinv.py from " + SOURCE + ".\n"
+        "// Every gate/up sum is (S0 + S1) + (S2 + S3) over the K quarters, whatever the\n"
+        "// record's live count and K split, so a row's result does not depend on the\n"
+        "// rows that share its record. Text below that calls the results bitwise those\n"
+        "// of the shipped provider holds for the down kernels only.\n"
+        "//\n")
+target = K / "qwen4_moe_tensor_ops_stga_kinv.loom"
+target.write_text(head + text)
+print(f"wrote {target} ({len(text.splitlines())} lines)")

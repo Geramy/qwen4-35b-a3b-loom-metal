@@ -1,0 +1,1091 @@
+// Selected-row output mixing, vocabulary projection, and sampling. Target
+// outputs score the complete vocabulary; predictor outputs use the accepted-
+// history plan. BF16 logits are the sampling publication boundary.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 4)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+func.decl @qwen38_packet_selection_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_identity_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_policy_origin(%capacity: index) -> (offset)
+
+func.decl pure @flash_next_output_capacity() -> (index)
+
+metal.target<apple9> @flash_next_head_wave32 {subgroup_size = 32}
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @flash_next_store_logit(%expanded: i1, %rows: index, %row: index, %id: index, %sum: f32, %output: buffer)
+
+func.decl @ggml_q6_k_load_sub16(%weight: buffer, %block_origin: offset, %sub_value: index) -> (vector<16xf32>)
+
+func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+kernel.decl @hc_down(%active_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
+
+kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+
+kernel.decl @hc_up_bfly4f_le15(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+template.decl @random.philox4x32(%counter0: i32, %counter1: i32, %counter2: i32, %counter3: i32, %seed0: i32, %seed1: i32) -> (i32, i32, i32, i32)
+
+template.decl @sampling.categorical_excluding_bounded(%bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %minimum: i64, %maximum: i64, %maximum_logit: f32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+template.decl @sampling.reduce_key(%key: i64, %minimum: i1) -> (i64)
+
+func.decl @sampling_key(%value: f32, %id: i32) -> (i64)
+
+// The epoch carries separate counts for packed input tokens and sampled rows.
+func.def readonly inline @flash_next_selected_count(%epoch: buffer) -> (index) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %word = view.load %header[2] : view<3xi32> -> i32
+  %value = index.cast %word : i32 to index
+  %capacity = func.call pure @flash_next_output_capacity() : () -> (index)
+  %count = index.assume %value [range(%value, 0, %capacity)] : index
+  func.return %count : index
+}
+
+// The controller has already selected each requested last span row. Gather
+// only those rows before the final hyperconnection and vocabulary projection.
+kernel.def @flash_next_select_output_rows(%output_count: index) {
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%output_count, %c1, %units) : (index, index, index) -> (index)
+  // The first workgroup also publishes an empty projection header.
+  %groups = index.max %workers, %c1 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %residual: buffer, %head_epoch: buffer, %selected: buffer) {
+  %first = kernel.workgroup.id<x> : index
+  %stride_row = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  %c0 = index.constant 0 : index
+  %first_row = index.cmp eq, %first, %c0 : index
+  %first_thread = index.cmp eq, %thread, %c0 : index
+  %publishes = scalar.andi %first_row, %first_thread : i1
+  scf.if %publishes {
+    %output_header = buffer.view %head_epoch[%origin] : buffer -> view<3xi32>
+    %count_word = index.cast %count : index to i32
+    view.store %count_word, %output_header[0] : i32, view<3xi32>
+  }
+  scf.for %row = [%first to %count step %stride_row] {
+    %tokens = config.get @flash_next.token_count : index
+    %packet_capacity = config.get @qwen38.packet_capacity : index
+    %selection_origin = func.call @qwen38_packet_selection_origin(%packet_capacity) : (index) -> (offset)
+    %selections = buffer.view %epoch[%selection_origin] : buffer -> view<[%packet_capacity]xi32>
+    %source_word = view.load %selections[%row] : view<[%packet_capacity]xi32> -> i32
+    %source_value = index.cast %source_word : i32 to index
+    %source = index.assume %source_value [range(%source_value, 0, 32767), lt(%source_value, %tokens)] : index
+    %input = buffer.view %residual[%origin] : buffer -> view<[%tokens]x1024x8xbf16>
+    %output = buffer.view %selected[%origin] : buffer -> view<[%rows]x1024x8xbf16>
+    %chunks = index.constant 1024 : index
+    %threads = index.constant 128 : index
+    scf.for %chunk = [%thread to %chunks step %threads] {
+      %values = vector.load %input[%source, %chunk, %c0] : view<[%tokens]x1024x8xbf16> -> vector<8xbf16>
+      vector.store %values, %output[%row, %chunk, %c0] : vector<8xbf16>, view<[%rows]x1024x8xbf16>
+    }
+  }
+  kernel.return
+}
+
+// Selected output rows share original vocabulary codes across a constant
+// query group: four for small capacities and eight for larger capacities.
+// A device-sized worker pool traverses live query/vocabulary panels instead
+// of launching one workgroup for every reserved panel.
+// Sampling still observes the checkpoint's BF16 logit publication boundary.
+kernel.def target(@flash_next_head_wave32) @flash_next_vocabulary() {
+  %groups = index.constant 62080 : index
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %wide = index.cmp ugt, %rows, %c4 : index
+  %batch_size = scf.select %wide, %c8, %c4 : index
+  %rounding = index.sub %batch_size, %c1 : index
+  %padded = index.add %rows, %rounding : index
+  %batches = index.div %padded, %batch_size : index
+  %panels = index.mul %batches, %groups : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 32 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %workers = index.min %panels, %budget : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c1 = index.constant 1 : index
+  %wide = index.cmp ugt, %rows, %c4 : index
+  %batch_size = scf.select %wide, %c8, %c4 : index
+  %count = func.call @flash_next_token_count(%epoch, %rows) : (buffer, index) -> (index)
+  %tail = index.sub %batch_size, %c1 : index
+  %padded = index.add %count, %tail : index
+  %batches = index.div %padded, %batch_size : index
+  %groups = index.constant 62080 : index
+  %panels = index.mul %batches, %groups : index
+  scf.for %panel = [%worker to %panels step %workers] {
+    %batch = index.div %panel, %groups : index
+    %group = index.rem %panel, %groups : index
+    %first = index.mul %batch, %batch_size : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %row = index.madd %group, %c4, %wave : index
+    %width = index.constant 2048 : index
+    %stride = index.constant 32 : index
+    %part = func.call @flash_next_q8_batch_partial(%width, %batch_size, %batch_size, %first, %count, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch_size]xf32>)
+    %sums = kernel.subgroup.reduce<addf> %part : vector<[%batch_size]xf32>
+    %c0 = index.constant 0 : index
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      scf.for %ordinal = [%c0 to %batch_size step %c1] unroll schedule(linear) {
+        %token = index.add %first, %ordinal : index
+        %live = index.cmp ult, %token, %count : index
+        scf.if %live {
+          %sum = vector.extract %sums[%ordinal] : vector<[%batch_size]xf32> -> f32
+          func.call @flash_next_store_logit(%expanded, %rows, %token, %row, %sum, %output) : (i1, index, index, index, f32, buffer)
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+
+// Q6_K vocabulary projection for Qwen4-35B-A3B UD-Q4_K_XL output.weight ([2048, 248320], 1680 B/row).
+// Each wave owns 1 vocab row; 32 lanes x 4 sub-blocks of 16 = 2048 exact!
+kernel.def target(@flash_next_head_wave32) @flash_next_vocabulary_q6_k() {
+  %groups = index.constant 62080 : index
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %wide = index.cmp ugt, %rows, %c4 : index
+  %batch_size = scf.select %wide, %c8, %c4 : index
+  %rounding = index.sub %batch_size, %c1 : index
+  %padded = index.add %rows, %rounding : index
+  %batches = index.div %padded, %batch_size : index
+  %panels = index.mul %batches, %groups : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 32 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %workers = index.min %panels, %budget : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %wide = index.cmp ugt, %rows, %c4 : index
+  %batch_size = scf.select %wide, %c8, %c4 : index
+  %count = func.call @flash_next_token_count(%epoch, %rows) : (buffer, index) -> (index)
+  %tail = index.sub %batch_size, %c1 : index
+  %padded = index.add %count, %tail : index
+  %batches = index.div %padded, %batch_size : index
+  %groups = index.constant 62080 : index
+  %panels = index.mul %batches, %groups : index
+  %origin = index.constant 0 : offset
+  %row_bytes = index.constant 1680 : offset
+  %blk_bytes = index.constant 210 : offset
+  %input_view = buffer.view %input[%origin] : buffer -> view<[%rows]x2048xbf16>
+  %zero_vec = vector.splatf 0.0 : vector<[%batch_size]xf32>
+  %zero_f32 = scalar.constant 0.0 : f32
+  scf.for %panel = [%worker to %panels step %workers] {
+    %batch = index.div %panel, %groups : index
+    %group = index.rem %panel, %groups : index
+    %first = index.mul %batch, %batch_size : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %row = index.madd %group, %c4, %wave : index
+    %row_origin = index.scale %row, %row_bytes : index, offset -> offset
+    %part = scf.for %sub_idx = [%lane to %c128 step %c32](%acc = %zero_vec : vector<[%batch_size]xf32>) -> (vector<[%batch_size]xf32>) unroll {
+      %blk = index.div %sub_idx, %c16 : index
+      %sub = index.rem %sub_idx, %c16 : index
+      %blk_delta = index.scale %blk, %blk_bytes : index, offset -> offset
+      %blk_origin = index.add %row_origin, %blk_delta : offset
+      %w16 = func.call @ggml_q6_k_load_sub16(%weight, %blk_origin, %sub) : (buffer, offset, index) -> (vector<16xf32>)
+      %k = index.mul %sub_idx, %c16 : index
+      %next_acc = scf.for %ordinal = [%c0 to %batch_size step %c1](%cur = %acc : vector<[%batch_size]xf32>) -> (vector<[%batch_size]xf32>) unroll {
+        %token = index.add %first, %ordinal : index
+        %live = index.cmp ult, %token, %count : index
+        %updated = scf.if %live -> (vector<[%batch_size]xf32>) {
+          %x16_bf = vector.load %input_view[%token, %k] : view<[%rows]x2048xbf16> -> vector<16xbf16>
+          %x16 = vector.extf %x16_bf : vector<16xbf16> to vector<16xf32>
+          %prod = vector.mulf %x16, %w16 : vector<16xf32>
+          %dot = vector.reduce<addf> %prod, %zero_f32 : vector<16xf32>, f32
+          %old = vector.extract %cur[%ordinal] : vector<[%batch_size]xf32> -> f32
+          %new = scalar.addf %old, %dot : f32
+          %ins = vector.insert %new into %cur[%ordinal] : f32, vector<[%batch_size]xf32>
+          scf.yield %ins : vector<[%batch_size]xf32>
+        } else {
+          scf.yield %cur : vector<[%batch_size]xf32>
+        }
+        scf.yield %updated : vector<[%batch_size]xf32>
+      }
+      scf.yield %next_acc : vector<[%batch_size]xf32>
+    }
+    %sums = kernel.subgroup.reduce<addf> %part : vector<[%batch_size]xf32>
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      scf.for %ordinal = [%c0 to %batch_size step %c1] unroll schedule(linear) {
+        %token = index.add %first, %ordinal : index
+        %live = index.cmp ult, %token, %count : index
+        scf.if %live {
+          %sum = vector.extract %sums[%ordinal] : vector<[%batch_size]xf32> -> f32
+          func.call @flash_next_store_logit(%expanded, %rows, %token, %row, %sum, %output) : (i1, index, index, index, f32, buffer)
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+// Each target row's policy owner may exclude the tool-call opening token.
+func.def inline @flash_next_sample_excluded(%epoch: buffer, %row: index) -> (i32) {
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %identity_origin = func.call @qwen38_packet_identity_origin(%packet_capacity) : (index) -> (offset)
+  %identities = buffer.view %epoch[%identity_origin] : buffer -> view<[%packet_capacity]x2xi32>
+  %owner_word = view.load %identities[%row, 0] : view<[%packet_capacity]x2xi32> -> i32
+  %owner_value = index.cast %owner_word : i32 to index
+  %owner = index.assume %owner_value [ge(%owner_value, 0), lt(%owner_value, %packet_capacity)] : index
+  %policy_begin = func.call @qwen38_packet_policy_origin(%packet_capacity) : (index) -> (offset)
+  %policy_stride = index.constant 24 : offset
+  %policy_relative = index.scale %owner, %policy_stride : index, offset -> offset
+  %policy_origin = index.add %policy_begin, %policy_relative : offset
+  %words = buffer.view %epoch[%policy_origin] : buffer -> view<6xi32>
+  %flags = view.load %words[3] : view<6xi32> -> i32
+  %tool_bit = scalar.constant 2 : i32
+  %c0_i32 = scalar.constant 0 : i32
+  %none = scalar.constant -1 : i32
+  %tool_open = scalar.constant 248058 : i32
+  %permission = scalar.andi %flags, %tool_bit : i32
+  %disabled = scalar.cmpi ne, %permission, %c0_i32 : i32
+  %excluded = scf.select %disabled, %tool_open, %none : i32
+  func.return %excluded : i32
+}
+
+// First sampling stage: 243 workgroups per selected row each reduce 1024
+// columns (four BF16 logits per thread) to the permitted columns' minimum and
+// maximum sampling keys and maximum logit. Unsigned min/max and maxnum do not
+// depend on how the columns are partitioned, so the second stage recovers the
+// exact row extrema the single-workgroup scan produced.
+kernel.def @flash_next_sample_extrema(%output_count: index) {
+  %c1 = index.constant 1 : index
+  %chunks = index.constant 243 : index
+  %threads = index.constant 128 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%output_count, %chunks, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%chunks, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %logits: buffer, %partials: buffer) {
+  %chunk = kernel.workgroup.id<x> : index
+  %first = kernel.workgroup.id<y> : index
+  %stride_row = kernel.workgroup.count<y> : index
+  %thread = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %threads = index.constant 128 : index
+  %octs = index.constant 31040 : index
+  %last_oct = index.constant 31039 : index
+  %columns = index.constant 248077 : index
+  %zero64 = scalar.constant 0 : i64
+  %ones64 = scalar.constant -1 : i64
+  %negative = scalar.constant -inf : f32
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  scf.for %row = [%first to %count step %stride_row] {
+    %excluded = func.call @flash_next_sample_excluded(%epoch, %row) : (buffer, index) -> (i32)
+    %row_bytes = index.constant 496640 : offset
+    %logits_origin = index.scale %row, %row_bytes : index, offset -> offset
+    %row_view = buffer.view %logits[%logits_origin] : buffer -> view<31040x8xbf16>
+    %oct_value = index.madd %chunk, %threads, %thread : index
+    %clamped = index.min %oct_value, %last_oct : index
+    %oct = index.assume %clamped [ge(%clamped, 0), lt(%clamped, %octs)] : index
+    %packed = vector.load %row_view[%oct, %c0] : view<31040x8xbf16> -> vector<8xbf16>
+    %base = index.mul %oct_value, %c8 : index
+    %local_min, %local_max, %local_logit = scf.for %lane = [%c0 to %c8 step %c1](%minimum = %ones64 : i64, %maximum = %zero64 : i64, %greatest = %negative : f32) -> (i64, i64, f32) unroll schedule(linear) {
+      %candidate = index.add %base, %lane : index
+      %live = index.cmp ult, %candidate, %columns : index
+      %narrow = vector.extract %packed[%lane] : vector<8xbf16> -> bf16
+      %value = scalar.extf %narrow : bf16 to f32
+      %id = index.cast %candidate : index to i32
+      %key = func.call @sampling_key(%value, %id) : (f32, i32) -> (i64)
+      %permitted = scalar.cmpi ne, %id, %excluded : i32
+      %present = scalar.andi %live, %permitted : i1
+      %low = scf.select %present, %key, %ones64 : i64
+      %high = scf.select %present, %key, %zero64 : i64
+      %next_min = scalar.minui %minimum, %low : i64
+      %next_max = scalar.maxui %maximum, %high : i64
+      %eligible_value = scf.select %present, %value, %negative : f32
+      %next_logit = scalar.maxnumf %greatest, %eligible_value : f32
+      scf.yield %next_min, %next_max, %next_logit : i64, i64, f32
+    }
+    %minimum = template.apply<@sampling.reduce_key>(%local_min, %true) : (i64, i1) -> (i64)
+    %maximum = template.apply<@sampling.reduce_key>(%local_max, %false) : (i64, i1) -> (i64)
+    %maximum_logit = kernel.workgroup.reduce<maxnumf> %local_logit : f32
+    %publishes = index.cmp eq, %thread, %c0 : index
+    scf.if %publishes {
+      %output_row = index.assume %row [ge(%row, 0), lt(%row, %rows)] : index
+      %keys = buffer.view %partials[%origin] : buffer -> view<[%rows]x243x2xi64>
+      %key_bytes = index.constant 3888 : offset
+      %logit_origin = index.scale %rows, %key_bytes : index, offset -> offset
+      %maxima = buffer.view %partials[%logit_origin] : buffer -> view<[%rows]x243xf32>
+      view.store %minimum, %keys[%output_row, %chunk, 0] : i64, view<[%rows]x243x2xi64>
+      view.store %maximum, %keys[%output_row, %chunk, 1] : i64, view<[%rows]x243x2xi64>
+      view.store %maximum_logit, %maxima[%output_row, %chunk] : f32, view<[%rows]x243xf32>
+    }
+    // Release reduction scratch before any wave starts its next row.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  kernel.return
+}
+
+// Exact 0-ULP bit-identical Philox exponential race matching @sampling_race.
+func.def inline @flash_next_sample_race(%logit: f32, %maximum: f32, %temperature: f32, %seed: i64, %position: i64, %id: i32) -> (f32) {
+  %shift64 = scalar.constant 32 : i64
+  %seed_high = scalar.shrui %seed, %shift64 : i64
+  %position_high = scalar.shrui %position, %shift64 : i64
+  %key0 = scalar.trunci %seed : i64 to i32
+  %key1 = scalar.trunci %seed_high : i64 to i32
+  %counter1 = scalar.trunci %position : i64 to i32
+  %counter2 = scalar.trunci %position_high : i64 to i32
+  %domain = scalar.constant 0 : i32
+  %word, %unused1, %unused2, %unused3 = template.apply<@random.philox4x32>(%id, %counter1, %counter2, %domain, %key0, %key1) : (i32, i32, i32, i32, i32, i32) -> (i32, i32, i32, i32)
+  %shift = scalar.constant 8 : i32
+  %mantissa = scalar.shrui %word, %shift : i32
+  %number = scalar.uitofp %mantissa : i32 to f32
+  %half = scalar.constant 0.5 : f32
+  %scale = scalar.constant 5.9604644775390625e-08 : f32
+  %upper = scalar.constant 0.99999994039535522 : f32
+  %offset = scalar.addf %number, %half : f32
+  %unit = scalar.mulf %offset, %scale : f32
+  %uniform = scalar.minnumf %unit, %upper : f32
+  %log_uniform = scalar.logf<afn> %uniform : f32
+  %exponential = scalar.negf %log_uniform : f32
+  %noise = scalar.logf<afn> %exponential : f32
+  %centered = scalar.subf %logit, %maximum : f32
+  %scaled = scalar.divf<arcp> %centered, %temperature : f32
+  %race = scalar.subf %scaled, %noise : f32
+  func.return %race : f32
+}
+
+// In-place 256-element bitonic sort descending on unsigned i64 keys.
+func.def inline @flash_next_bitonic_256_desc(%thread: index, %keys: view<256xi64>, %ids: view<256xi32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c128 = index.constant 128 : index
+  %active = index.cmp ult, %thread, %c128 : index
+  %t32 = index.cast %thread : index to i32
+  %one32 = scalar.constant 1 : i32
+  %z32 = scalar.constant 0 : i32
+  scf.for %s = [%c0 to %c8 step %c1] {
+    %s32 = index.cast %s : index to i32
+    %k_shift = scalar.addi %s32, %one32 : i32
+    %k_mask = scalar.shli %one32, %k_shift : i32
+    %steps = index.add %s, %c1 : index
+    scf.for %p_rev = [%c0 to %steps step %c1] {
+      %p = index.sub %s, %p_rev : index
+      %p32 = index.cast %p : index to i32
+      %j = scalar.shli %one32, %p32 : i32
+      %j_m1 = scalar.subi %j, %one32 : i32
+      scf.if %active {
+        %low = scalar.andi %t32, %j_m1 : i32
+        %high_pre = scalar.subi %t32, %low : i32
+        %high = scalar.shli %high_pre, %one32 : i32
+        %idx0_32 = scalar.ori %high, %low : i32
+        %idx1_32 = scalar.ori %idx0_32, %j : i32
+        %i0_raw = index.cast %idx0_32 : i32 to index
+        %i1_raw = index.cast %idx1_32 : i32 to index
+        %i0 = index.assume %i0_raw [range(%i0_raw, 0, 255)] : index
+        %i1 = index.assume %i1_raw [range(%i1_raw, 0, 255)] : index
+        %dir_bit = scalar.andi %idx0_32, %k_mask : i32
+        %desc = scalar.cmpi eq, %dir_bit, %z32 : i32
+        %k0 = view.load %keys[%i0] : view<256xi64> -> i64
+        %k1 = view.load %keys[%i1] : view<256xi64> -> i64
+        %k0_lt_k1 = scalar.cmpi ult, %k0, %k1 : i64
+        %k0_gt_k1 = scalar.cmpi ugt, %k0, %k1 : i64
+        %swap = scf.select %desc, %k0_lt_k1, %k0_gt_k1 : i1
+        scf.if %swap {
+          %v0 = view.load %ids[%i0] : view<256xi32> -> i32
+          %v1 = view.load %ids[%i1] : view<256xi32> -> i32
+          view.store %k1, %keys[%i0] : i64, view<256xi64>
+          view.store %k0, %keys[%i1] : i64, view<256xi64>
+          view.store %v1, %ids[%i0] : i32, view<256xi32>
+          view.store %v0, %ids[%i1] : i32, view<256xi32>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  func.return
+}
+
+// In-place 512-element bitonic sort descending on unsigned i64 keys.
+func.def inline @flash_next_bitonic_512_desc(%thread: index, %keys: view<512xi64>, %vals: view<512xf32>, %ids: view<512xi32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c9 = index.constant 9 : index
+  %t32 = index.cast %thread : index to i32
+  %one32 = scalar.constant 1 : i32
+  %z32 = scalar.constant 0 : i32
+  scf.for %s = [%c0 to %c9 step %c1] {
+    %s32 = index.cast %s : index to i32
+    %k_shift = scalar.addi %s32, %one32 : i32
+    %k_mask = scalar.shli %one32, %k_shift : i32
+    %steps = index.add %s, %c1 : index
+    scf.for %p_rev = [%c0 to %steps step %c1] {
+      %p = index.sub %s, %p_rev : index
+      %p32 = index.cast %p : index to i32
+      %j = scalar.shli %one32, %p32 : i32
+      %j_m1 = scalar.subi %j, %one32 : i32
+      %low = scalar.andi %t32, %j_m1 : i32
+      %high_pre = scalar.subi %t32, %low : i32
+      %high = scalar.shli %high_pre, %one32 : i32
+      %idx0_32 = scalar.ori %high, %low : i32
+      %idx1_32 = scalar.ori %idx0_32, %j : i32
+      %i0_raw = index.cast %idx0_32 : i32 to index
+      %i1_raw = index.cast %idx1_32 : i32 to index
+      %i0 = index.assume %i0_raw [range(%i0_raw, 0, 511)] : index
+      %i1 = index.assume %i1_raw [range(%i1_raw, 0, 511)] : index
+      %dir_bit = scalar.andi %idx0_32, %k_mask : i32
+      %desc = scalar.cmpi eq, %dir_bit, %z32 : i32
+      %k0 = view.load %keys[%i0] : view<512xi64> -> i64
+      %k1 = view.load %keys[%i1] : view<512xi64> -> i64
+      %k0_lt_k1 = scalar.cmpi ult, %k0, %k1 : i64
+      %k0_gt_k1 = scalar.cmpi ugt, %k0, %k1 : i64
+      %swap = scf.select %desc, %k0_lt_k1, %k0_gt_k1 : i1
+      scf.if %swap {
+        %v0 = view.load %vals[%i0] : view<512xf32> -> f32
+        %v1 = view.load %vals[%i1] : view<512xf32> -> f32
+        %d0 = view.load %ids[%i0] : view<512xi32> -> i32
+        %d1 = view.load %ids[%i1] : view<512xi32> -> i32
+        view.store %k1, %keys[%i0] : i64, view<512xi64>
+        view.store %k0, %keys[%i1] : i64, view<512xi64>
+        view.store %v1, %vals[%i0] : f32, view<512xf32>
+        view.store %v0, %vals[%i1] : f32, view<512xf32>
+        view.store %d1, %ids[%i0] : i32, view<512xi32>
+        view.store %d0, %ids[%i1] : i32, view<512xi32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  func.return
+}
+
+// In-place 256-element bitonic sort ascending on i32 token IDs.
+func.def inline @flash_next_bitonic_256_asc_id(%thread: index, %keys: view<256xi64>, %vals: view<256xf32>, %ids: view<256xi32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c128 = index.constant 128 : index
+  %active = index.cmp ult, %thread, %c128 : index
+  %t32 = index.cast %thread : index to i32
+  %one32 = scalar.constant 1 : i32
+  %z32 = scalar.constant 0 : i32
+  scf.for %s = [%c0 to %c8 step %c1] {
+    %s32 = index.cast %s : index to i32
+    %k_shift = scalar.addi %s32, %one32 : i32
+    %k_mask = scalar.shli %one32, %k_shift : i32
+    %steps = index.add %s, %c1 : index
+    scf.for %p_rev = [%c0 to %steps step %c1] {
+      %p = index.sub %s, %p_rev : index
+      %p32 = index.cast %p : index to i32
+      %j = scalar.shli %one32, %p32 : i32
+      %j_m1 = scalar.subi %j, %one32 : i32
+      scf.if %active {
+        %low = scalar.andi %t32, %j_m1 : i32
+        %high_pre = scalar.subi %t32, %low : i32
+        %high = scalar.shli %high_pre, %one32 : i32
+        %idx0_32 = scalar.ori %high, %low : i32
+        %idx1_32 = scalar.ori %idx0_32, %j : i32
+        %i0_raw = index.cast %idx0_32 : i32 to index
+        %i1_raw = index.cast %idx1_32 : i32 to index
+        %i0 = index.assume %i0_raw [range(%i0_raw, 0, 255)] : index
+        %i1 = index.assume %i1_raw [range(%i1_raw, 0, 255)] : index
+        %dir_bit = scalar.andi %idx0_32, %k_mask : i32
+        %asc = scalar.cmpi eq, %dir_bit, %z32 : i32
+        %d0 = view.load %ids[%i0] : view<256xi32> -> i32
+        %d1 = view.load %ids[%i1] : view<256xi32> -> i32
+        %d0_gt_d1 = scalar.cmpi sgt, %d0, %d1 : i32
+        %d0_lt_d1 = scalar.cmpi slt, %d0, %d1 : i32
+        %swap = scf.select %asc, %d0_gt_d1, %d0_lt_d1 : i1
+        scf.if %swap {
+          %k0 = view.load %keys[%i0] : view<256xi64> -> i64
+          %k1 = view.load %keys[%i1] : view<256xi64> -> i64
+          %v0 = view.load %vals[%i0] : view<256xf32> -> f32
+          %v1 = view.load %vals[%i1] : view<256xf32> -> f32
+          view.store %k1, %keys[%i0] : i64, view<256xi64>
+          view.store %k0, %keys[%i1] : i64, view<256xi64>
+          view.store %v1, %vals[%i0] : f32, view<256xf32>
+          view.store %v0, %vals[%i1] : f32, view<256xf32>
+          view.store %d1, %ids[%i0] : i32, view<256xi32>
+          view.store %d0, %ids[%i1] : i32, view<256xi32>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  func.return
+}
+
+// Second sampling stage: one workgroup per selected row combines the 243
+// chunk extrema and runs exact chunk-filtered top-K / top-P selection when
+// 2 <= top_k <= 243 (0-ULP bit-identical to @sampling.categorical_excluding_bounded,
+// scanning only the K chunks whose chunk_max >= sorted_chunk_max[K-1] once
+// instead of ~130 full vocabulary passes), falling back cleanly for greedy,
+// top_k == 0 / > 243, or degenerate >512 ties.
+kernel.def @flash_next_sample(%output_count: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%output_count, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %logits: buffer, %partials: buffer, %output: buffer) {
+  %first = kernel.workgroup.id<x> : index
+  %stride_row = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %chunks = index.constant 243 : index
+  %last_chunk = index.constant 242 : index
+  %quads = index.constant 62080 : index
+  %last_quad = index.constant 62079 : index
+  %columns = index.constant 248077 : index
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %ones64 = scalar.constant -1 : i64
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %two32 = scalar.constant 2 : i32
+  %c243_32 = scalar.constant 243 : i32
+  %c512_32 = scalar.constant 512 : i32
+  %c255_32 = scalar.constant 255 : i32
+  %largest = scalar.constant 2147483647 : i32
+  %c0f = scalar.constant 0.0 : f32
+  %c1f = scalar.constant 1.0 : f32
+  %negative = scalar.constant -inf : f32
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+
+  %b2048 = index.constant 2048 : offset
+  %b1024 = index.constant 1024 : offset
+  %b4096 = index.constant 4096 : offset
+  %b16 = index.constant 16 : offset
+  %s_ck = buffer.alloca<workgroup> align(16) %b2048 : buffer
+  %s_ci = buffer.alloca<workgroup> align(16) %b1024 : buffer
+  %s_dk = buffer.alloca<workgroup> align(16) %b4096 : buffer
+  %s_dv = buffer.alloca<workgroup> align(16) %b2048 : buffer
+  %s_di = buffer.alloca<workgroup> align(16) %b2048 : buffer
+  %s_tk = buffer.alloca<workgroup> align(16) %b2048 : buffer
+  %s_tv = buffer.alloca<workgroup> align(16) %b1024 : buffer
+  %s_ti = buffer.alloca<workgroup> align(16) %b1024 : buffer
+  %s_tw = buffer.alloca<workgroup> align(16) %b1024 : buffer
+  %s_cnt = buffer.alloca<workgroup> align(16) %b16 : buffer
+  %ck = buffer.view %s_ck[%origin] : buffer -> view<256xi64>
+  %ci = buffer.view %s_ci[%origin] : buffer -> view<256xi32>
+  %dk = buffer.view %s_dk[%origin] : buffer -> view<512xi64>
+  %dv = buffer.view %s_dv[%origin] : buffer -> view<512xf32>
+  %di = buffer.view %s_di[%origin] : buffer -> view<512xi32>
+  %tk = buffer.view %s_tk[%origin] : buffer -> view<256xi64>
+  %tv = buffer.view %s_tv[%origin] : buffer -> view<256xf32>
+  %ti = buffer.view %s_ti[%origin] : buffer -> view<256xi32>
+  %tw = buffer.view %s_tw[%origin] : buffer -> view<256xf32>
+  %cnt = buffer.view %s_cnt[%origin] : buffer -> view<4xi32>
+  %is_t0 = index.cmp eq, %thread, %c0 : index
+  %t32 = index.cast %thread : index to i32
+
+  scf.for %row = [%first to %count step %stride_row] {
+    %packet_capacity = config.get @qwen38.packet_capacity : index
+    %identity_origin = func.call @qwen38_packet_identity_origin(%packet_capacity) : (index) -> (offset)
+    %identities = buffer.view %epoch[%identity_origin] : buffer -> view<[%packet_capacity]x2xi32>
+    %owner_word = view.load %identities[%row, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %position_word = view.load %identities[%row, 1] : view<[%packet_capacity]x2xi32> -> i32
+    %owner_value = index.cast %owner_word : i32 to index
+    %owner = index.assume %owner_value [ge(%owner_value, 0), lt(%owner_value, %packet_capacity)] : index
+    %position = scalar.extui %position_word : i32 to i64
+    %policy_begin = func.call @qwen38_packet_policy_origin(%packet_capacity) : (index) -> (offset)
+    %policy_stride = index.constant 24 : offset
+    %policy_relative = index.scale %owner, %policy_stride : index, offset -> offset
+    %policy_origin = index.add %policy_begin, %policy_relative : offset
+    %floats = buffer.view %epoch[%policy_origin] : buffer -> view<6xf32>
+    %words = buffer.view %epoch[%policy_origin] : buffer -> view<6xi32>
+    %seed_relative = index.constant 16 : offset
+    %seed_origin = index.add %policy_origin, %seed_relative : offset
+    %seeds = buffer.view %epoch[%seed_origin] : buffer -> view<1xi64>
+    %temperature = view.load %floats[0] : view<6xf32> -> f32
+    %top_p = view.load %floats[1] : view<6xf32> -> f32
+    %top_k = view.load %words[2] : view<6xi32> -> i32
+    %excluded = func.call @flash_next_sample_excluded(%epoch, %row) : (buffer, index) -> (i32)
+    %seed = view.load %seeds[0] : view<1xi64> -> i64
+    %row_bytes = index.constant 496640 : offset
+    %logits_origin = index.scale %row, %row_bytes : index, offset -> offset
+    %partial_row = index.assume %row [ge(%row, 0), lt(%row, %rows)] : index
+    %keys = buffer.view %partials[%origin] : buffer -> view<[%rows]x243x2xi64>
+    %key_bytes = index.constant 3888 : offset
+    %logit_origin = index.scale %rows, %key_bytes : index, offset -> offset
+    %maxima = buffer.view %partials[%logit_origin] : buffer -> view<[%rows]x243xf32>
+    %live = index.cmp ult, %thread, %chunks : index
+    %clamped = index.min %thread, %last_chunk : index
+    %chunk = index.assume %clamped [ge(%clamped, 0), lt(%clamped, %chunks)] : index
+    %chunk_min = view.load %keys[%partial_row, %chunk, 0] : view<[%rows]x243x2xi64> -> i64
+    %chunk_max = view.load %keys[%partial_row, %chunk, 1] : view<[%rows]x243x2xi64> -> i64
+    %chunk_logit = view.load %maxima[%partial_row, %chunk] : view<[%rows]x243xf32> -> f32
+    %local_min = scf.select %live, %chunk_min, %ones64 : i64
+    %local_max = scf.select %live, %chunk_max, %zero64 : i64
+    %local_logit = scf.select %live, %chunk_logit, %negative : f32
+    %minimum = template.apply<@sampling.reduce_key>(%local_min, %true) : (i64, i1) -> (i64)
+    %maximum = template.apply<@sampling.reduce_key>(%local_max, %false) : (i64, i1) -> (i64)
+    %maximum_logit = kernel.workgroup.reduce<maxnumf> %local_logit : f32
+
+    %greedy = scalar.cmpf oeq, %temperature, %c0f : f32
+    %single = scalar.cmpi eq, %top_k, %one32 : i32
+    %deterministic = scalar.ori %greedy, %single : i1
+    %not_det = scalar.xori %deterministic, %true : i1
+    %ge2 = scalar.cmpi sge, %top_k, %two32 : i32
+    %le243 = scalar.cmpi sle, %top_k, %c243_32 : i32
+    %k_in_fast = scalar.andi %ge2, %le243 : i1
+    %use_fast = scalar.andi %not_det, %k_in_fast : i1
+
+    %selected = scf.if %use_fast -> (i32) {
+      view.store %local_max, %ck[%thread] : i64, view<256xi64>
+      view.store %t32, %ci[%thread] : i32, view<256xi32>
+      scf.if %is_t0 {
+        view.store %zero32, %cnt[%c0] : i32, view<4xi32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      func.call @flash_next_bitonic_256_desc(%thread, %ck, %ci) : (index, view<256xi64>, view<256xi32>)
+
+      %k_idx_raw = index.cast %top_k : i32 to index
+      %k_idx = index.assume %k_idx_raw [range(%k_idx_raw, 2, 243)] : index
+      %k_m1 = index.sub %k_idx, %c1 : index
+      %k_m1_ok = index.assume %k_m1 [range(%k_m1, 1, 242)] : index
+      %threshold = view.load %ck[%k_m1_ok] : view<256xi64> -> i64
+
+      %row_view = buffer.view %logits[%logits_origin] : buffer -> view<62080x4xbf16>
+      scf.for %c_ord = [%c0 to %k_idx step %c1] {
+        %c_ok = index.assume %c_ord [range(%c_ord, 0, 242)] : index
+        %cid32 = view.load %ci[%c_ok] : view<256xi32> -> i32
+        %cid_raw = index.cast %cid32 : i32 to index
+        %cid = index.assume %cid_raw [range(%cid_raw, 0, 242)] : index
+        %quad_val = index.madd %cid, %c256, %thread : index
+        %q_clamped = index.min %quad_val, %last_quad : index
+        %quad = index.assume %q_clamped [ge(%q_clamped, 0), lt(%q_clamped, %quads)] : index
+        %packed = vector.load %row_view[%quad, %c0] : view<62080x4xbf16> -> vector<4xbf16>
+        %base = index.mul %quad_val, %c4 : index
+        scf.for %ln = [%c0 to %c4 step %c1] unroll schedule(linear) {
+          %col = index.add %base, %ln : index
+          %in_v = index.cmp ult, %col, %columns : index
+          %col32 = index.cast %col : index to i32
+          %perm = scalar.cmpi ne, %col32, %excluded : i32
+          %pres = scalar.andi %in_v, %perm : i1
+          scf.if %pres {
+            %nb = vector.extract %packed[%ln] : vector<4xbf16> -> bf16
+            %val = scalar.extf %nb : bf16 to f32
+            %key = func.call @sampling_key(%val, %col32) : (f32, i32) -> (i64)
+            %keep = scalar.cmpi uge, %key, %threshold : i64
+            scf.if %keep {
+              %slot32 = view.atomic.rmw<addi> %one32, %cnt[%c0] {ordering = acq_rel, scope = workgroup} : i32, view<4xi32> -> i32
+              %fits = scalar.cmpi slt, %slot32, %c512_32 : i32
+              scf.if %fits {
+                %s_raw = index.cast %slot32 : i32 to index
+                %slot = index.assume %s_raw [range(%s_raw, 0, 511)] : index
+                view.store %key, %dk[%slot] : i64, view<512xi64>
+                view.store %val, %dv[%slot] : f32, view<512xf32>
+                view.store %col32, %di[%slot] : i32, view<512xi32>
+              }
+            }
+          }
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %total_cands = view.load %cnt[%c0] : view<4xi32> -> i32
+      %ok_fit = scalar.cmpi sle, %total_cands, %c512_32 : i32
+
+      %fast_sel = scf.if %ok_fit -> (i32) {
+        %t_hi = index.add %thread, %c256 : index
+        %t_hi32 = index.cast %t_hi : index to i32
+        %pad0 = scalar.cmpi sge, %t32, %total_cands : i32
+        %pad1 = scalar.cmpi sge, %t_hi32, %total_cands : i32
+        scf.if %pad0 {
+          view.store %zero64, %dk[%thread] : i64, view<512xi64>
+          view.store %negative, %dv[%thread] : f32, view<512xf32>
+          view.store %largest, %di[%thread] : i32, view<512xi32>
+        }
+        scf.if %pad1 {
+          view.store %zero64, %dk[%t_hi] : i64, view<512xi64>
+          view.store %negative, %dv[%t_hi] : f32, view<512xf32>
+          view.store %largest, %di[%t_hi] : i32, view<512xi32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        func.call @flash_next_bitonic_512_desc(%thread, %dk, %dv, %di) : (index, view<512xi64>, view<512xf32>, view<512xi32>)
+
+        %topk_cutoff = view.load %dk[%k_m1_ok] : view<512xi64> -> i64
+        %in_k = index.cmp ult, %thread, %k_idx : index
+        scf.if %in_k {
+          %k_v = view.load %dk[%thread] : view<512xi64> -> i64
+          %v_v = view.load %dv[%thread] : view<512xf32> -> f32
+          %d_v = view.load %di[%thread] : view<512xi32> -> i32
+          view.store %k_v, %tk[%thread] : i64, view<256xi64>
+          view.store %v_v, %tv[%thread] : f32, view<256xf32>
+          view.store %d_v, %ti[%thread] : i32, view<256xi32>
+        } else {
+          view.store %zero64, %tk[%thread] : i64, view<256xi64>
+          view.store %negative, %tv[%thread] : f32, view<256xf32>
+          view.store %largest, %ti[%thread] : i32, view<256xi32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        func.call @flash_next_bitonic_256_asc_id(%thread, %tk, %tv, %ti) : (index, view<256xi64>, view<256xf32>, view<256xi32>)
+
+        scf.if %in_k {
+          %vv = view.load %tv[%thread] : view<256xf32> -> f32
+          %diff = scalar.subf %vv, %maximum_logit : f32
+          %sc = scalar.divf<arcp> %diff, %temperature : f32
+          %wt = scalar.expf<afn> %sc : f32
+          view.store %wt, %tw[%thread] : f32, view<256xf32>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+        %nucleus = scalar.cmpf olt, %top_p, %c1f : f32
+        %cutoff = scf.if %nucleus -> (i64) {
+          %lm = scf.for %i = [%c0 to %k_idx step %c1](%acc = %c0f : f32) -> (f32) {
+            %ii = index.assume %i [range(%i, 0, 242)] : index
+            %cid_i = view.load %ti[%ii] : view<256xi32> -> i32
+            %lane_i = scalar.andi %cid_i, %c255_32 : i32
+            %mine = scalar.cmpi eq, %lane_i, %t32 : i32
+            %w_i = view.load %tw[%ii] : view<256xf32> -> f32
+            %contrib = scf.select %mine, %w_i, %c0f : f32
+            %nxt = scalar.addf %acc, %contrib : f32
+            scf.yield %nxt : f32
+          }
+          %mass = kernel.workgroup.reduce<addf> %lm : f32
+          %target = scalar.mulf %mass, %top_p : f32
+          %co, %lh, %lt = scf.while(%low = %topk_cutoff : i64, %high = %maximum : i64, %rem = %target : f32) -> (i64, i64, f32) {
+            %more = scalar.cmpi ult, %low, %high : i64
+            scf.condition %more, %low, %high, %rem : i1, i64, i64, f32
+          } do(%low: i64, %high: i64, %rem: f32) {
+            %dist = scalar.subi %high, %low : i64
+            %half = scalar.shrui %dist, %one64 : i64
+            %pivot = scalar.addi %low, %half : i64
+            %um, %umin, %umax, %lmin, %lmax = scf.for %i = [%c0 to %k_idx step %c1](%m = %c0f : f32, %un = %ones64 : i64, %ux = %zero64 : i64, %ln_v = %ones64 : i64, %lx = %zero64 : i64) -> (f32, i64, i64, i64, i64) {
+              %ii = index.assume %i [range(%i, 0, 242)] : index
+              %cid_i = view.load %ti[%ii] : view<256xi32> -> i32
+              %lane_i = scalar.andi %cid_i, %c255_32 : i32
+              %mine = scalar.cmpi eq, %lane_i, %t32 : i32
+              %ki = view.load %tk[%ii] : view<256xi64> -> i64
+              %after = scalar.cmpi uge, %ki, %low : i64
+              %before = scalar.cmpi ule, %ki, %high : i64
+              %bnd = scalar.andi %after, %before : i1
+              %ins = scalar.andi %bnd, %mine : i1
+              %abv = scalar.cmpi ugt, %ki, %pivot : i64
+              %blw = scalar.cmpi ule, %ki, %pivot : i64
+              %up = scalar.andi %ins, %abv : i1
+              %lo = scalar.andi %ins, %blw : i1
+              %w_i = view.load %tw[%ii] : view<256xf32> -> f32
+              %c_w = scf.select %up, %w_i, %c0f : f32
+              %nm = scalar.addf %m, %c_w : f32
+              %ul = scf.select %up, %ki, %ones64 : i64
+              %uh = scf.select %up, %ki, %zero64 : i64
+              %ll = scf.select %lo, %ki, %ones64 : i64
+              %lh_v = scf.select %lo, %ki, %zero64 : i64
+              %nun = scalar.minui %un, %ul : i64
+              %nux = scalar.maxui %ux, %uh : i64
+              %nln = scalar.minui %ln_v, %ll : i64
+              %nlx = scalar.maxui %lx, %lh_v : i64
+              scf.yield %nm, %nun, %nux, %nln, %nlx : f32, i64, i64, i64, i64
+            }
+            %gm = kernel.workgroup.reduce<addf> %um : f32
+            %gun = template.apply<@sampling.reduce_key>(%umin, %true) : (i64, i1) -> (i64)
+            %gux = template.apply<@sampling.reduce_key>(%umax, %false) : (i64, i1) -> (i64)
+            %gln = template.apply<@sampling.reduce_key>(%lmin, %true) : (i64, i1) -> (i64)
+            %glx = template.apply<@sampling.reduce_key>(%lmax, %false) : (i64, i1) -> (i64)
+            %tu = scalar.cmpf oge, %gm, %rem : f32
+            %nlo = scf.select %tu, %gun, %gln : i64
+            %nhi = scf.select %tu, %gux, %glx : i64
+            %rst = scalar.subf %rem, %gm : f32
+            %ntgt = scf.select %tu, %rem, %rst : f32
+            scf.yield %nlo, %nhi, %ntgt : i64, i64, f32
+          }
+          scf.yield %co : i64
+        } else {
+          scf.yield %topk_cutoff : i64
+        }
+
+        %local_race, %local_id = scf.if %in_k -> (f32, i32) {
+          %ki = view.load %tk[%thread] : view<256xi64> -> i64
+          %inc = scalar.cmpi uge, %ki, %cutoff : i64
+          %r, %d = scf.if %inc -> (f32, i32) {
+            %vi = view.load %tv[%thread] : view<256xf32> -> f32
+            %di_v = view.load %ti[%thread] : view<256xi32> -> i32
+            %sc = func.call @flash_next_sample_race(%vi, %maximum_logit, %temperature, %seed, %position, %di_v) : (f32, f32, f32, i64, i64, i32) -> (f32)
+            scf.yield %sc, %di_v : f32, i32
+          } else {
+            scf.yield %negative, %largest : f32, i32
+          }
+          scf.yield %r, %d : f32, i32
+        } else {
+          scf.yield %negative, %largest : f32, i32
+        }
+        %winning = kernel.workgroup.reduce<maxnumf> %local_race : f32
+        %owns = scalar.cmpf oeq, %local_race, %winning : f32
+        %cand_id = scf.select %owns, %local_id, %largest : i32
+        %winner = kernel.workgroup.reduce<minsi> %cand_id : i32
+        scf.yield %winner : i32
+      } else {
+        %bf16_storage = scalar.constant true : i1
+        %fb = template.apply<@sampling.categorical_excluding_bounded>(%bf16_storage, %columns, %logits, %logits_origin, %excluded, %minimum, %maximum, %maximum_logit, %temperature, %top_p, %top_k, %seed, %position) : (i1, index, buffer, offset, i32, i64, i64, f32, f32, f32, i32, i64, i64) -> (i32)
+        scf.yield %fb : i32
+      }
+      scf.yield %fast_sel : i32
+    } else {
+      %bf16_storage = scalar.constant true : i1
+      %fb = template.apply<@sampling.categorical_excluding_bounded>(%bf16_storage, %columns, %logits, %logits_origin, %excluded, %minimum, %maximum, %maximum_logit, %temperature, %top_p, %top_k, %seed, %position) : (i1, index, buffer, offset, i32, i64, i64, f32, f32, f32, i32, i64, i64) -> (i32)
+      scf.yield %fb : i32
+    }
+
+    scf.if %is_t0 {
+      %output_row = index.assume %row [ge(%row, 0), lt(%row, %rows)] : index
+      %ids = buffer.view %output[%origin] : buffer -> view<[%rows]xi32>
+      view.store %selected, %ids[%output_row] : i32, view<[%rows]xi32>
+    }
+    // Release sampling scratch before any wave starts its next row.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  kernel.return
+}
+
+command.def @flash_next_head_mix(%live_rows: index, %predictor: index, %rows: index) launch(%parameters: buffer, %epoch: buffer, %residual: buffer, %hidden: buffer) {
+  %residual_stride = index.constant 16384 : offset
+  %rank_stride = index.constant 512 : offset
+  %residual_bytes = index.scale %rows, %residual_stride : index, offset -> offset
+  %rank_bytes = index.scale %rows, %rank_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %lowrank = buffer.alloca<global> align(256) %rank_bytes : buffer
+  %c0 = index.constant 0 : index
+  %draft = index.cmp ne, %predictor, %c0 : index
+  %gamma, %down, %up = scf.if %draft -> (view<4x2048xf32>, view<2228224xi8>, view<2228224xi8>) {
+    %gamma = command.parameter %parameters, "blk.40.nextn.hc_head_norm.weight" : view<4x2048xf32>
+    %down = command.parameter %parameters, "blk.40.nextn.hc_head_down.weight" : view<2228224xi8>
+    %up = command.parameter %parameters, "blk.40.nextn.hc_head_up.weight" : view<2228224xi8>
+    scf.yield %gamma, %down, %up : view<4x2048xf32>, view<2228224xi8>, view<2228224xi8>
+  } else {
+    %gamma = command.parameter %parameters, "output_hc_norm.weight" : view<4x2048xf32>
+    %down = command.parameter %parameters, "output_hc_down.weight" : view<2228224xi8>
+    %up = command.parameter %parameters, "output_hc_up.weight" : view<2228224xi8>
+    scf.yield %gamma, %down, %up : view<4x2048xf32>, view<2228224xi8>, view<2228224xi8>
+  }
+  %enabled = scalar.constant true : i1
+  kernel.launch @hc_normalize[%enabled, %live_rows](%rows, %epoch, %residual, %gamma, %normalized) : [i1, index](index, buffer, buffer, view<4x2048xf32>, buffer)
+  kernel.launch @hc_down[%live_rows](%rows, %epoch, %normalized, %down, %lowrank) : [index](index, buffer, buffer, view<2228224xi8>, buffer)
+  %dp_hm = config.get @flash_next.dot_packet : index
+  %c2_hm = index.constant 2 : index
+  %c3_hm = index.constant 3 : index
+  %is_dp2_hm = index.cmp eq, %dp_hm, %c2_hm : index
+  %is_dp3_hm = index.cmp eq, %dp_hm, %c3_hm : index
+  %small_hm = scalar.ori %is_dp2_hm, %is_dp3_hm : i1
+  scf.if %small_hm {
+    kernel.launch @hc_up_bfly4f_le15[%live_rows](%epoch, %normalized, %lowrank, %up, %hidden) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+  } else {
+    kernel.launch @hc_up_mix[%enabled, %live_rows](%rows, %epoch, %normalized, %lowrank, %up, %hidden) : [i1, index](index, buffer, buffer, buffer, view<2228224xi8>, buffer)
+  }
+  command.return
+}
+
+command.def public @flash_next_head_logits(%predictor: index) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %residual: buffer, %logits: buffer) {
+  %expanded = scalar.constant true : i1
+  %capacity = func.call pure @flash_next_output_capacity() : () -> (index)
+  %count = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  command.launch @flash_next_project_logits[%count, %predictor, %expanded](%parameters, %vocabulary_parameters, %epoch, %residual, %logits) : [index, index, i1](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+
+kernel.decl @head_q6_k_m1(%live_rows: index) launch(%expanded: i1, %x_rows: index, %epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @head_q6_k_wmma_m16(%live_rows: index) launch(%expanded: i1, %x_rows: index, %epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @head_q6_k_dot_m1(%live_rows: index) launch(%expanded: i1, %x_rows: index, %epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @head_q6_k_wmma_m32(%live_rows: index) launch(%expanded: i1, %x_rows: index, %epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+command.def @flash_next_project_logits(%live_rows: index, %predictor: index, %expanded: i1) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %residual: buffer, %logits: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  // Pad transient %hidden row capacity to a multiple of 32 (min 16 for rows<=16) so WMMA lhs fragment
+  // loads stay 100% in-bounds even for small output_capacity (e.g. rows=4 or rows=8; +48 KiB transient).
+  %c1_h = index.constant 1 : index
+  %c16_h = index.constant 16 : index
+  %c31_h = index.constant 31 : index
+  %c32_h = index.constant 32 : index
+  %need_m32_pad = index.cmp ugt, %rows, %c16_h : index
+  %rows_p31 = index.add %rows, %c31_h : index
+  %rows_m32_b = index.div %rows_p31, %c32_h : index
+  %rows_m32 = index.mul %rows_m32_b, %c32_h : index
+  %x_rows = scf.select %need_m32_pad, %rows_m32, %c16_h : index
+  %hidden_stride = index.constant 4096 : offset
+  %hidden_bytes = index.scale %x_rows, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  command.launch @flash_next_head_mix[%live_rows, %predictor, %rows](%parameters, %epoch, %residual, %hidden) : [index, index, index](buffer, buffer, buffer, buffer)
+  %c0_p = index.constant 0 : index
+  %is_draft_vocab = index.cmp ne, %predictor, %c0_p : index
+  scf.if %is_draft_vocab {
+    %head_q8 = command.parameter %vocabulary_parameters, "output.weight" : view<540344320xi8>
+    kernel.launch @flash_next_vocabulary(%expanded, %epoch, %hidden, %head_q8, %logits) : (i1, buffer, buffer, view<540344320xi8>, buffer)
+  } else {
+    %head_q6 = command.parameter %vocabulary_parameters, "output.weight" : view<417177600xi8>
+    %c0_h = index.constant 0 : index
+    %dp_h = config.get @flash_next.dot_packet : index
+    %dp_narrow_h = index.cmp ne, %dp_h, %c0_h : index
+    %x_le16_h = index.cmp ule, %x_rows, %c16_h : index
+    %only_m16_h = scalar.ori %dp_narrow_h, %x_le16_h : i1
+    %c4_dot = index.constant 4 : index
+    %c3_r16 = index.constant 3 : index
+    %is_dp3_r16 = index.cmp eq, %dp_h, %c3_r16 : index
+    %dot_limit = scf.select %is_dp3_r16, %c16_h, %c4_dot : index
+    %dot_rows_ok = index.cmp ule, %live_rows, %dot_limit : index
+    scf.if %only_m16_h {
+      %dot_rows = scf.select %dot_rows_ok, %live_rows, %c0_h : index
+      %wmma_rows = scf.select %dot_rows_ok, %c0_h, %live_rows : index
+      command.concurrent {
+        kernel.launch @head_q6_k_dot_m1[%dot_rows](%expanded, %x_rows, %epoch, %hidden, %head_q6, %logits) : [index](i1, index, buffer, buffer, view<417177600xi8>, buffer)
+        kernel.launch @head_q6_k_wmma_m16[%wmma_rows](%expanded, %x_rows, %epoch, %hidden, %head_q6, %logits) : [index](i1, index, buffer, buffer, view<417177600xi8>, buffer)
+      }
+    } else {
+      %true_h = scalar.constant true : i1
+      %is_le16 = index.cmp ule, %live_rows, %c16_h : index
+      %is_m32 = scalar.xori %is_le16, %true_h : i1
+      %le16_rows = scf.select %is_le16, %live_rows, %c0_h : index
+      %dot_rows = scf.select %dot_rows_ok, %live_rows, %c0_h : index
+      %m16_rows = scf.select %dot_rows_ok, %c0_h, %le16_rows : index
+      %m32_rows = scf.select %is_m32, %live_rows, %c0_h : index
+      command.concurrent {
+        kernel.launch @head_q6_k_dot_m1[%dot_rows](%expanded, %x_rows, %epoch, %hidden, %head_q6, %logits) : [index](i1, index, buffer, buffer, view<417177600xi8>, buffer)
+        kernel.launch @head_q6_k_wmma_m16[%m16_rows](%expanded, %x_rows, %epoch, %hidden, %head_q6, %logits) : [index](i1, index, buffer, buffer, view<417177600xi8>, buffer)
+        kernel.launch @head_q6_k_wmma_m32[%m32_rows](%expanded, %x_rows, %epoch, %hidden, %head_q6, %logits) : [index](i1, index, buffer, buffer, view<417177600xi8>, buffer)
+      }
+    }
+  }
+  command.return
+}
+
+kernel.decl @flash_next_draft_common_head(%live_rows: index) launch(%expanded: i1, %epoch: buffer, %plan: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @flash_next_draft_rare_head(%live_rows: index) launch(%expanded: i1, %epoch: buffer, %plan: buffer, %carry: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @flash_next_mtp_compact_head_argmax_m1(%m1_en: index) launch(%epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %partials_arg: buffer)
+
+kernel.decl @flash_next_mtp_compact_head_argmax_m4(%m4_batches: index) launch(%epoch: buffer, %input_arg: buffer, %weight_arg: buffer, %partials_arg: buffer)
+
+kernel.decl @flash_next_mtp_compact_head_reduce(%live_rows: index) launch(%epoch: buffer, %partials_arg: buffer, %predictions_arg: buffer)
+
+command.def public @flash_next_project_draft_compact(%live_rows: index) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %residual: buffer, %predictions: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %hidden_stride = index.constant 4096 : offset
+  %hidden_bytes = index.scale %tokens, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %partial_stride = index.constant 6180 : offset
+  %partial_bytes = index.scale %tokens, %partial_stride : index, offset -> offset
+  %partials = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %predictor = index.constant 1 : index
+  command.launch @flash_next_head_mix[%live_rows, %predictor, %tokens](%parameters, %epoch, %residual, %hidden) : [index, index, index](buffer, buffer, buffer, buffer)
+  %head = command.parameter %vocabulary_parameters, "output.weight" : view<75815424xi8>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %cap_is_1 = index.cmp eq, %tokens, %c1 : index
+  scf.if %cap_is_1 {
+    %has_row = index.cmp ugt, %live_rows, %c0 : index
+    %m1_only = scf.select %has_row, %c1, %c0 : index
+    kernel.launch @flash_next_mtp_compact_head_argmax_m1[%m1_only](%epoch, %hidden, %head, %partials) : [index](buffer, buffer, view<75815424xi8>, buffer)
+  } else {
+    %is_m1 = index.cmp eq, %live_rows, %c1 : index
+    %is_gt1 = index.cmp ugt, %live_rows, %c1 : index
+    %m1_en = scf.select %is_m1, %c1, %c0 : index
+    %m4_pad = index.add %live_rows, %c3 : index
+    %m4_raw = index.div %m4_pad, %c4 : index
+    %m4_batches = scf.select %is_gt1, %m4_raw, %c0 : index
+    command.concurrent {
+      kernel.launch @flash_next_mtp_compact_head_argmax_m1[%m1_en](%epoch, %hidden, %head, %partials) : [index](buffer, buffer, view<75815424xi8>, buffer)
+      kernel.launch @flash_next_mtp_compact_head_argmax_m4[%m4_batches](%epoch, %hidden, %head, %partials) : [index](buffer, buffer, view<75815424xi8>, buffer)
+    }
+  }
+  kernel.launch @flash_next_mtp_compact_head_reduce[%live_rows](%epoch, %partials, %predictions) : [index](buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @flash_next_draft_head(%neural_enabled: i1) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %plan: buffer, %carry: buffer, %residual: buffer, %logits: buffer) {
+  %expanded = scalar.constant true : i1
+  %tokens = config.get @flash_next.token_count : index
+  %count = func.call readonly @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %live_rows = scf.select %neural_enabled, %count, %c0 : index
+  command.launch @flash_next_project_draft_logits[%live_rows, %expanded](%parameters, %vocabulary_parameters, %epoch, %plan, %carry, %residual, %logits) : [index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @flash_next_project_draft_logits(%live_rows: index, %expanded: i1) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %plan: buffer, %carry: buffer, %residual: buffer, %logits: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %hidden_stride = index.constant 4096 : offset
+  %hidden_bytes = index.scale %tokens, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %predictor = index.constant 1 : index
+  command.launch @flash_next_head_mix[%live_rows, %predictor, %tokens](%parameters, %epoch, %residual, %hidden) : [index, index, index](buffer, buffer, buffer, buffer)
+  %head = command.parameter %vocabulary_parameters, "output.weight" : view<540344320xi8>
+  kernel.launch @flash_next_draft_common_head[%live_rows](%expanded, %epoch, %plan, %hidden, %head, %logits) : [index](i1, buffer, buffer, buffer, view<540344320xi8>, buffer)
+  kernel.launch @flash_next_draft_rare_head[%live_rows](%expanded, %epoch, %plan, %carry, %hidden, %head, %logits) : [index](i1, buffer, buffer, buffer, buffer, view<540344320xi8>, buffer)
+  command.return
+}
+
+command.def public @flash_next_output_head() launch(%parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %residual_stride = index.constant 16384 : offset
+  %logit_stride = index.constant 496640 : offset
+  %residual_bytes = index.scale %rows, %residual_stride : index, offset -> offset
+  %logit_bytes = index.scale %rows, %logit_stride : index, offset -> offset
+  %header_bytes = index.constant 12 : offset
+  %selected = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %head_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  // Per row: 243 chunk (minimum key, maximum key) pairs, then 243 maximum logits.
+  %partial_stride = index.constant 4860 : offset
+  %partial_bytes = index.scale %rows, %partial_stride : index, offset -> offset
+  %partials = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  kernel.launch @flash_next_select_output_rows[%count](%epoch, %residual, %head_epoch, %selected) : [index](buffer, buffer, buffer, buffer)
+  %target = index.constant 0 : index
+  %expanded = scalar.constant false : i1
+  command.launch @flash_next_project_logits[%count, %target, %expanded](%parameters, %parameters, %head_epoch, %selected, %logits) : [index, index, i1](buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_sample_extrema[%count](%epoch, %logits, %partials) : [index](buffer, buffer, buffer)
+  kernel.launch @flash_next_sample[%count](%epoch, %logits, %partials, %outputs) : [index](buffer, buffer, buffer, buffer)
+  command.return
+}

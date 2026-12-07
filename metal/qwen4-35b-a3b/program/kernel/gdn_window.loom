@@ -1,0 +1,390 @@
+// Two workgroups own the 128 value rows of each head. Four lanes reduce one
+// value row over 128 keys; each lane retains two 32-element F32 state rows.
+// All four waves share double-buffered eight-token Q/K/V windows through
+// bank-interleaved LDS (20,608 B, fitting 3 workgroups/CU on gfx1151) with
+// deferred query LDS loads, unrolled 2x4 full-window steps, and batched
+// leader output flushes, preserving 0-ULP bitwise identity with @gdn_recur.
+// The private writer and immutable anchor use the same layout as the small
+// recurrence, so spans and speculative replay can switch bodies freely.
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+metal.target<apple9> @flash_next_gdn_wave32 {subgroup_size = 32}
+
+func.decl @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @flash_next_span_workers(%capacity: index) -> (index)
+
+func.decl @flash_next_span_state(%epoch: buffer, %rows: buffer, %span: index, %layer_origin: offset, %capacity: index) -> (index, index, i1, offset, offset)
+
+func.decl @flash_next_span_publishes(%verification: index, %epoch: buffer, %span: index) -> (i1)
+
+func.decl @flash_next_gdn_decay(%log_decay: f32) -> (f32)
+
+// Coalesced 8-token window fetch for 4 waves (128 threads):
+//   - Q/K/norm/alpha/beta: each wave fetches two tokens (window+wave and window+wave+4).
+//   - V (8 tokens x 64 bf16 = 512 bf16): 128 threads each load one coalesced vector<4xbf16>
+//     (replacing 4 scalar u16 V-loads/thread with 1 global_load_b64).
+// Prefetched into registers for window+8 before executing window's 8 recurrence steps
+// (overlapping VMEM latency with all 8 recurrence tokens, inspired by Gufo PR #895).
+template.decl @flash_next.gdn_window.fetch8(%capacity: index, %window: index, %end: index, %head: index, %key_head: index, %key_norm_index: index, %query_channel: index, %key_channel: index, %vtok_off: index, %vch4: index, %qkv: buffer, %norm: buffer, %alpha: buffer, %beta: buffer) -> (vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>)
+
+template.def<@flash_next.gdn_window.fetch8> device @gdn_window_fetch8(%capacity: index, %window: index, %end: index, %head: index, %key_head: index, %key_norm_index: index, %query_channel: index, %key_channel: index, %vtok_off: index, %vch4: index, %qkv: buffer, %norm: buffer, %alpha: buffer, %beta: buffer) -> (vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %wave = kernel.subgroup.id : index
+  %qkv_view = buffer.view %qkv[%origin] : buffer -> view<[%capacity]x8192xbf16>
+  %norm_view = buffer.view %norm[%origin] : buffer -> view<[%capacity]x32xf32>
+  %alpha_view = buffer.view %alpha[%origin] : buffer -> view<[%capacity]x32xf32>
+  %beta_view = buffer.view %beta[%origin] : buffer -> view<[%capacity]x32xf32>
+  %tok0 = index.add %window, %wave : index
+  %live0 = index.cmp ult, %tok0, %end : index
+  %safe0 = scf.select %live0, %tok0, %c0 : index
+  %q0 = vector.load %qkv_view[%safe0, %query_channel] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
+  %k0 = vector.load %qkv_view[%safe0, %key_channel] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
+  %qi0 = view.load %norm_view[%safe0, %key_head] : view<[%capacity]x32xf32> -> f32
+  %ki0 = view.load %norm_view[%safe0, %key_norm_index] : view<[%capacity]x32xf32> -> f32
+  %a0 = view.load %alpha_view[%safe0, %head] : view<[%capacity]x32xf32> -> f32
+  %b0 = view.load %beta_view[%safe0, %head] : view<[%capacity]x32xf32> -> f32
+  %tok1 = index.add %tok0, %c4 : index
+  %live1 = index.cmp ult, %tok1, %end : index
+  %safe1 = scf.select %live1, %tok1, %c0 : index
+  %q1 = vector.load %qkv_view[%safe1, %query_channel] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
+  %k1 = vector.load %qkv_view[%safe1, %key_channel] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
+  %qi1 = view.load %norm_view[%safe1, %key_head] : view<[%capacity]x32xf32> -> f32
+  %ki1 = view.load %norm_view[%safe1, %key_norm_index] : view<[%capacity]x32xf32> -> f32
+  %a1 = view.load %alpha_view[%safe1, %head] : view<[%capacity]x32xf32> -> f32
+  %b1 = view.load %beta_view[%safe1, %head] : view<[%capacity]x32xf32> -> f32
+  %vtok = index.add %window, %vtok_off : index
+  %vlive = index.cmp ult, %vtok, %end : index
+  %vsafe = scf.select %vlive, %vtok, %c0 : index
+  %v4 = vector.load %qkv_view[%vsafe, %vch4] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
+  template.return %q0, %k0, %qi0, %ki0, %a0, %b0, %q1, %k1, %qi1, %ki1, %a1, %b1, %v4 : vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>
+}
+
+// Both state rows consume the same component in their original FMA order.
+// Exposing independent accumulators together permits latency overlap without
+// changing the per-row reduction or introducing another operand pass.
+func.def inline @gdn_window_dot_pair(%left0: vector<32xf32>, %left1: vector<32xf32>, %right: vector<32xf32>) -> (f32, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %initial = vector.splatf 0.0 : vector<2xf32>
+  %result = scf.for %component = [%c0 to %c32 step %c1](%running = %initial : vector<2xf32>) -> (vector<2xf32>) unroll {
+    %first = vector.extract %left0[%component] : vector<32xf32> -> f32
+    %second = vector.extract %left1[%component] : vector<32xf32> -> f32
+    %factor = vector.extract %right[%component] : vector<32xf32> -> f32
+    %left = vector.from_elements %first, %second : vector<2xf32>
+    %factors = vector.splat %factor : vector<2xf32>
+    %next = vector.fmaf %left, %factors, %running : vector<2xf32>
+    scf.yield %next : vector<2xf32>
+  }
+  %first = vector.extract %result[%c0] : vector<2xf32> -> f32
+  %second = vector.extract %result[%c1] : vector<2xf32> -> f32
+  func.return %first, %second : f32, f32
+}
+
+// Single-token recurrence step over a staged eight-token LDS window.
+// Loads key/gate/values before state decay and defers query LDS loads until
+// after state update so query reuses key VGPRs with zero scratch spills.
+func.def inline @gdn_window_step(%state0: vector<8x4xf32>, %state1: vector<8x4xf32>, %slot: index, %local_token: index, %read_component: index, %local_row0: index, %local_row1: index, %key_stage_view: view<2x8x8x16xf32>, %query_stage_view: view<2x8x8x16xf32>, %value_stage_view: view<2x8x64xf32>, %gate_stage_view: view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16) {
+  %c0_index = index.constant 0 : index
+  %c1_index = index.constant 1 : index
+  %shuffle2 = scalar.constant 2 : i32
+  %shuffle1 = scalar.constant 1 : i32
+  %shuffle_width = scalar.constant 4 : i32
+  %key_rows = vector.load %key_stage_view[%slot, %local_token, %c0_index, %read_component] : view<2x8x8x16xf32> -> vector<8x4xf32>
+  %decay = view.load %gate_stage_view[%slot, %local_token, %c0_index] : view<2x8x2xf32> -> f32
+  %gate = view.load %gate_stage_view[%slot, %local_token, %c1_index] : view<2x8x2xf32> -> f32
+  %value0 = view.load %value_stage_view[%slot, %local_token, %local_row0] : view<2x8x64xf32> -> f32
+  %value1 = view.load %value_stage_view[%slot, %local_token, %local_row1] : view<2x8x64xf32> -> f32
+  %decays = vector.splat %decay : vector<8x4xf32>
+  %decayed0 = vector.mulf %state0, %decays : vector<8x4xf32>
+  %decayed1 = vector.mulf %state1, %decays : vector<8x4xf32>
+  %key_flat = vector.bitcast %key_rows : vector<8x4xf32> to vector<32xf32>
+  %prediction_flat0 = vector.bitcast %decayed0 : vector<8x4xf32> to vector<32xf32>
+  %prediction_flat1 = vector.bitcast %decayed1 : vector<8x4xf32> to vector<32xf32>
+  %prediction_partial0, %prediction_partial1 = func.call @gdn_window_dot_pair(%prediction_flat0, %prediction_flat1, %key_flat) : (vector<32xf32>, vector<32xf32>, vector<32xf32>) -> (f32, f32)
+  %prediction_peer2_0, %prediction_valid2_0 = kernel.subgroup.shuffle<xor> %prediction_partial0, %shuffle2, %shuffle_width : f32, i32, i32
+  %prediction_peer2_1, %prediction_valid2_1 = kernel.subgroup.shuffle<xor> %prediction_partial1, %shuffle2, %shuffle_width : f32, i32, i32
+  %prediction2_0 = scalar.addf %prediction_partial0, %prediction_peer2_0 : f32
+  %prediction2_1 = scalar.addf %prediction_partial1, %prediction_peer2_1 : f32
+  %prediction_peer1_0, %prediction_valid1_0 = kernel.subgroup.shuffle<xor> %prediction2_0, %shuffle1, %shuffle_width : f32, i32, i32
+  %prediction_peer1_1, %prediction_valid1_1 = kernel.subgroup.shuffle<xor> %prediction2_1, %shuffle1, %shuffle_width : f32, i32, i32
+  %prediction0 = scalar.addf %prediction2_0, %prediction_peer1_0 : f32
+  %prediction1 = scalar.addf %prediction2_1, %prediction_peer1_1 : f32
+  %residual0 = scalar.subf %value0, %prediction0 : f32
+  %residual1 = scalar.subf %value1, %prediction1 : f32
+  %delta0 = scalar.mulf %residual0, %gate : f32
+  %delta1 = scalar.mulf %residual1, %gate : f32
+  %deltas0 = vector.splat %delta0 : vector<8x4xf32>
+  %deltas1 = vector.splat %delta1 : vector<8x4xf32>
+  %updated0 = vector.fmaf %key_rows, %deltas0, %decayed0 : vector<8x4xf32>
+  %updated1 = vector.fmaf %key_rows, %deltas1, %decayed1 : vector<8x4xf32>
+  %query_rows = vector.load %query_stage_view[%slot, %local_token, %c0_index, %read_component] : view<2x8x8x16xf32> -> vector<8x4xf32>
+  %query_flat = vector.bitcast %query_rows : vector<8x4xf32> to vector<32xf32>
+  %output_flat0 = vector.bitcast %updated0 : vector<8x4xf32> to vector<32xf32>
+  %output_flat1 = vector.bitcast %updated1 : vector<8x4xf32> to vector<32xf32>
+  %output_partial0, %output_partial1 = func.call @gdn_window_dot_pair(%output_flat0, %output_flat1, %query_flat) : (vector<32xf32>, vector<32xf32>, vector<32xf32>) -> (f32, f32)
+  %output_peer2_0, %output_valid2_0 = kernel.subgroup.shuffle<xor> %output_partial0, %shuffle2, %shuffle_width : f32, i32, i32
+  %output_peer2_1, %output_valid2_1 = kernel.subgroup.shuffle<xor> %output_partial1, %shuffle2, %shuffle_width : f32, i32, i32
+  %output2_0 = scalar.addf %output_partial0, %output_peer2_0 : f32
+  %output2_1 = scalar.addf %output_partial1, %output_peer2_1 : f32
+  %output_peer1_0, %output_valid1_0 = kernel.subgroup.shuffle<xor> %output2_0, %shuffle1, %shuffle_width : f32, i32, i32
+  %output_peer1_1, %output_valid1_1 = kernel.subgroup.shuffle<xor> %output2_1, %shuffle1, %shuffle_width : f32, i32, i32
+  %result0 = scalar.addf %output2_0, %output_peer1_0 : f32
+  %result1 = scalar.addf %output2_1, %output_peer1_1 : f32
+  %packed0 = scalar.fptrunc %result0 : f32 to bf16
+  %packed1 = scalar.fptrunc %result1 : f32 to bf16
+  func.return %updated0, %updated1, %packed0, %packed1 : vector<8x4xf32>, vector<8x4xf32>, bf16, bf16
+}
+
+template.decl @flash_next.gdn_window.body(%capacity: index, %verification: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer)
+
+template.def<@flash_next.gdn_window.body> device @gdn_window_body(%capacity: index, %verification: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer) {
+  %span, %origins, %qkv, %norm, %alpha, %beta, %a, %bias, %state, %output = buffer.assume.noalias %span_arg, %origins_arg, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %output_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %origin = index.constant 0 : offset
+  // The four key segments occupy adjacent 16-byte chunks in each LDS row.
+  // Eight value-row groups broadcast those same chunks within each wave.
+  // Double-buffered 8-token windows use 20,608 B LDS (3 WGs/CU on gfx1151)
+  // and halve workgroup barrier frequency compared to 4-token windows.
+  %qk_bytes = index.constant 8192 : offset
+  %value_bytes = index.constant 4096 : offset
+  %gate_bytes = index.constant 128 : offset
+  %out_bytes = index.constant 1024 : offset
+  %query_stage = buffer.alloca<workgroup> align(16) %qk_bytes : buffer
+  %key_stage = buffer.alloca<workgroup> align(16) %qk_bytes : buffer
+  %value_stage = buffer.alloca<workgroup> align(16) %value_bytes : buffer
+  %gate_stage = buffer.alloca<workgroup> align(16) %gate_bytes : buffer
+  %out_stage = buffer.alloca<workgroup> align(16) %out_bytes : buffer
+  %query_stage_view = buffer.view %query_stage[%origin] : buffer -> view<2x8x8x16xf32>
+  %key_stage_view = buffer.view %key_stage[%origin] : buffer -> view<2x8x8x16xf32>
+  %value_stage_view = buffer.view %value_stage[%origin] : buffer -> view<2x8x64xf32>
+  %gate_stage_view = buffer.view %gate_stage[%origin] : buffer -> view<2x8x2xf32>
+  %out_stage_view = buffer.view %out_stage[%origin] : buffer -> view<8x64xbf16>
+
+  %first_span = kernel.workgroup.id<z> : index
+  %span_stride = kernel.workgroup.count<z> : index
+  %span_count = func.call @flash_next_span_count(%span) : (buffer) -> (index)
+  scf.for %span_index = [%first_span to %span_count step %span_stride] {
+    %begin, %end, %fresh, %reader, %writer = func.call @flash_next_span_state(%span, %origins, %span_index, %layer_origin, %capacity) : (buffer, buffer, index, offset, index) -> (index, index, i1, offset, offset)
+    %c0_index = index.constant 0 : index
+    %c1_index = index.constant 1 : index
+    %c2_index = index.constant 2 : index
+    %c3 = index.constant 3 : index
+    %c4 = index.constant 4 : index
+    %c5 = index.constant 5 : index
+    %c6 = index.constant 6 : index
+    %c7 = index.constant 7 : index
+    %c8 = index.constant 8 : index
+    %c16 = index.constant 16 : index
+    %c32 = index.constant 32 : index
+    %c64 = index.constant 64 : index
+    %width = index.constant 128 : index
+    %key_origin = index.constant 2048 : index
+    %value_origin = index.constant 4096 : index
+    %a_view = buffer.view %a[%origin] : buffer -> view<32xf32>
+    %bias_view = buffer.view %bias[%origin] : buffer -> view<32xf32>
+    %state_view = buffer.view %state[%reader] : buffer -> view<524288xf32>
+    %write_state = buffer.view %state[%writer] : buffer -> view<524288xf32>
+    %output_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x4096xbf16>
+    %head = kernel.workgroup.id<x> : index
+    %tile = kernel.workgroup.id<y> : index
+    %workitem = kernel.workitem.id<x> : index
+    %lane = kernel.subgroup.lane.id : index
+    %wave = kernel.subgroup.id : index
+    %key_head = index.rem %head, %c16 : index
+    %key_norm_index = index.add %key_head, %c16 : index
+    %key_segment = index.rem %lane, %c4 : index
+    %row_group = index.div %lane, %c4 : index
+    %key_begin = index.mul %key_segment, %c32 : index
+    %local_row0 = index.madd %wave, %c16, %row_group : index
+    %local_row1 = index.add %local_row0, %c8 : index
+    %tile_row = index.mul %tile, %c64 : index
+    %head_row = index.mul %head, %width : index
+    %value_base = index.add %head_row, %tile_row : index
+    %value_column0 = index.add %value_base, %local_row0 : index
+    %value_column1 = index.add %value_base, %local_row1 : index
+    %state_index0 = index.madd %value_column0, %width, %key_begin : index
+    %state_index1 = index.madd %value_column1, %width, %key_begin : index
+    %initial0, %initial1 = scf.if %fresh -> (vector<8x4xf32>, vector<8x4xf32>) {
+      %zero_state = vector.splatf 0.0 : vector<8x4xf32>
+      scf.yield %zero_state, %zero_state : vector<8x4xf32>, vector<8x4xf32>
+    } else {
+      %stored0 = vector.load %state_view[%state_index0] : view<524288xf32> -> vector<32xf32>
+      %stored1 = vector.load %state_view[%state_index1] : view<524288xf32> -> vector<32xf32>
+      %shaped0 = vector.bitcast %stored0 : vector<32xf32> to vector<8x4xf32>
+      %shaped1 = vector.bitcast %stored1 : vector<32xf32> to vector<8x4xf32>
+      scf.yield %shaped0, %shaped1 : vector<8x4xf32>, vector<8x4xf32>
+    }
+    %stored_a = view.load %a_view[%head] : view<32xf32> -> f32
+    %stored_bias = view.load %bias_view[%head] : view<32xf32> -> f32
+    %query_factor = scalar.constant 0.088388347648318447 : f32
+    %c1_f32 = scalar.constant 1.0 : f32
+    %leader = index.cmp eq, %key_segment, %c0_index : index
+
+    %load_component = index.mul %lane, %c4 : index
+    %query_channel = index.madd %key_head, %width, %load_component : index
+    %key_channel = index.add %query_channel, %key_origin : index
+    %load_chunk = index.rem %lane, %c8 : index
+    %load_segment = index.div %lane, %c8 : index
+    %store_component = index.mul %load_segment, %c4 : index
+    %read_component = index.mul %key_segment, %c4 : index
+    // Coalesced V4 indexing: 128 threads = 8 tokens x 16 groups of 4 bf16.
+    %lane_hi = index.div %lane, %c16 : index
+    %lane_v = index.rem %lane, %c16 : index
+    %vtok_off = index.madd %wave, %c2_index, %lane_hi : index
+    %vlcol4 = index.mul %lane_v, %c4 : index
+    %vch4_base = index.add %value_origin, %value_base : index
+    %vch4 = index.add %vch4_base, %vlcol4 : index
+    %prepares_gate = index.cmp eq, %lane, %c0_index : index
+    %wave_hi = index.add %wave, %c4 : index
+
+    // Prologue: prefetch first 8-token window into registers before entering the loop.
+    %pq0, %pk0, %pqi0, %pki0, %pa0, %pb0, %pq1, %pk1, %pqi1, %pki1, %pa1, %pb1, %pv4 = template.apply<@flash_next.gdn_window.fetch8>(%capacity, %begin, %end, %head, %key_head, %key_norm_index, %query_channel, %key_channel, %vtok_off, %vch4, %qkv, %norm, %alpha, %beta) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer) -> (vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>)
+
+    %final0, %final1, %_0, %_1, %_2, %_3, %_4, %_5, %_6, %_7, %_8, %_9, %_10, %_11, %_12 = scf.for %window = [%begin to %end step %c8](%old0 = %initial0 : vector<8x4xf32>, %old1 = %initial1 : vector<8x4xf32>, %lo_q = %pq0 : vector<4xbf16>, %lo_k = %pk0 : vector<4xbf16>, %lo_qi = %pqi0 : f32, %lo_ki = %pki0 : f32, %lo_a = %pa0 : f32, %lo_b = %pb0 : f32, %hi_q = %pq1 : vector<4xbf16>, %hi_k = %pk1 : vector<4xbf16>, %hi_qi = %pqi1 : f32, %hi_ki = %pki1 : f32, %hi_a = %pa1 : f32, %hi_b = %pb1 : f32, %v4 = %pv4 : vector<4xbf16>) -> (vector<8x4xf32>, vector<8x4xf32>, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>) {
+      %relative = index.sub %window, %begin : index
+      %ordinal = index.div %relative, %c8 : index
+      %slot = index.rem %ordinal, %c2_index : index
+      %window_hi = index.add %window, %c4 : index
+      %query_values0 = vector.extf %lo_q : vector<4xbf16> to vector<4xf32>
+      %key_values0 = vector.extf %lo_k : vector<4xbf16> to vector<4xf32>
+      %query_scale0 = scalar.mulf %lo_qi, %query_factor : f32
+      %query_scales0 = vector.splat %query_scale0 : vector<4xf32>
+      %key_scales0 = vector.splat %lo_ki : vector<4xf32>
+      %normalized_query0 = vector.mulf %query_values0, %query_scales0 : vector<4xf32>
+      %normalized_key0 = vector.mulf %key_values0, %key_scales0 : vector<4xf32>
+      vector.store %normalized_query0, %query_stage_view[%slot, %wave, %load_chunk, %store_component] : vector<4xf32>, view<2x8x8x16xf32>
+      vector.store %normalized_key0, %key_stage_view[%slot, %wave, %load_chunk, %store_component] : vector<4xf32>, view<2x8x8x16xf32>
+      %query_values1 = vector.extf %hi_q : vector<4xbf16> to vector<4xf32>
+      %key_values1 = vector.extf %hi_k : vector<4xbf16> to vector<4xf32>
+      %query_scale1 = scalar.mulf %hi_qi, %query_factor : f32
+      %query_scales1 = vector.splat %query_scale1 : vector<4xf32>
+      %key_scales1 = vector.splat %hi_ki : vector<4xf32>
+      %normalized_query1 = vector.mulf %query_values1, %query_scales1 : vector<4xf32>
+      %normalized_key1 = vector.mulf %key_values1, %key_scales1 : vector<4xf32>
+      vector.store %normalized_query1, %query_stage_view[%slot, %wave_hi, %load_chunk, %store_component] : vector<4xf32>, view<2x8x8x16xf32>
+      vector.store %normalized_key1, %key_stage_view[%slot, %wave_hi, %load_chunk, %store_component] : vector<4xf32>, view<2x8x8x16xf32>
+      %staged_v4 = vector.extf %v4 : vector<4xbf16> to vector<4xf32>
+      vector.store %staged_v4, %value_stage_view[%slot, %vtok_off, %vlcol4] : vector<4xf32>, view<2x8x64xf32>
+      scf.if %prepares_gate {
+        %biased0 = scalar.addf %lo_a, %stored_bias : f32
+        %positive0 = scalar.softplusf<afn> %biased0 : f32
+        %log_decay0 = scalar.mulf %positive0, %stored_a : f32
+        %decay0 = func.call @flash_next_gdn_decay(%log_decay0) : (f32) -> (f32)
+        %neg_beta0 = scalar.negf %lo_b : f32
+        %beta_exp0 = scalar.expf<afn> %neg_beta0 : f32
+        %denom0 = scalar.addf %c1_f32, %beta_exp0 : f32
+        %gate0 = scalar.divf %c1_f32, %denom0 : f32
+        view.store %decay0, %gate_stage_view[%slot, %wave, %c0_index] : f32, view<2x8x2xf32>
+        view.store %gate0, %gate_stage_view[%slot, %wave, %c1_index] : f32, view<2x8x2xf32>
+        %biased1 = scalar.addf %hi_a, %stored_bias : f32
+        %positive1 = scalar.softplusf<afn> %biased1 : f32
+        %log_decay1 = scalar.mulf %positive1, %stored_a : f32
+        %decay1 = func.call @flash_next_gdn_decay(%log_decay1) : (f32) -> (f32)
+        %neg_beta1 = scalar.negf %hi_b : f32
+        %beta_exp1 = scalar.expf<afn> %neg_beta1 : f32
+        %denom1 = scalar.addf %c1_f32, %beta_exp1 : f32
+        %gate1 = scalar.divf %c1_f32, %denom1 : f32
+        view.store %decay1, %gate_stage_view[%slot, %wave_hi, %c0_index] : f32, view<2x8x2xf32>
+        view.store %gate1, %gate_stage_view[%slot, %wave_hi, %c1_index] : f32, view<2x8x2xf32>
+      }
+      // Double buffering makes the previous window's barrier retire all
+      // readers of this slot; this barrier publishes its replacement.
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      // Issue next window (window+8) VMEM loads into registers before running
+      // this window's 8 recurrence steps so VMEM latency hides behind FMA work.
+      %window_next = index.add %window, %c8 : index
+      %nq0, %nk0, %nqi0, %nki0, %na0, %nb0, %nq1, %nk1, %nqi1, %nki1, %na1, %nb1, %nv4 = template.apply<@flash_next.gdn_window.fetch8>(%capacity, %window_next, %end, %head, %key_head, %key_norm_index, %query_channel, %key_channel, %vtok_off, %vch4, %qkv, %norm, %alpha, %beta) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer) -> (vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>)
+      %remaining = index.sub %end, %window : index
+      %window_count = index.min %remaining, %c8 : index
+      %is_full_window = index.cmp eq, %window_count, %c8 : index
+      %window_state0, %window_state1 = scf.if %is_full_window -> (vector<8x4xf32>, vector<8x4xf32>) {
+        %s0a, %s0b, %p0a, %p0b = func.call @gdn_window_step(%old0, %old1, %slot, %c0_index, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        %s1a, %s1b, %p1a, %p1b = func.call @gdn_window_step(%s0a, %s0b, %slot, %c1_index, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        %s2a, %s2b, %p2a, %p2b = func.call @gdn_window_step(%s1a, %s1b, %slot, %c2_index, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        %s3a, %s3b, %p3a, %p3b = func.call @gdn_window_step(%s2a, %s2b, %slot, %c3, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        scf.if %leader {
+          view.store %p0a, %out_stage_view[%c0_index, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p0b, %out_stage_view[%c0_index, %local_row1] : bf16, view<8x64xbf16>
+          view.store %p1a, %out_stage_view[%c1_index, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p1b, %out_stage_view[%c1_index, %local_row1] : bf16, view<8x64xbf16>
+          view.store %p2a, %out_stage_view[%c2_index, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p2b, %out_stage_view[%c2_index, %local_row1] : bf16, view<8x64xbf16>
+          view.store %p3a, %out_stage_view[%c3, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p3b, %out_stage_view[%c3, %local_row1] : bf16, view<8x64xbf16>
+        }
+        %s4a, %s4b, %p4a, %p4b = func.call @gdn_window_step(%s3a, %s3b, %slot, %c4, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        %s5a, %s5b, %p5a, %p5b = func.call @gdn_window_step(%s4a, %s4b, %slot, %c5, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        %s6a, %s6b, %p6a, %p6b = func.call @gdn_window_step(%s5a, %s5b, %slot, %c6, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        %s7a, %s7b, %p7a, %p7b = func.call @gdn_window_step(%s6a, %s6b, %slot, %c7, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+        scf.if %leader {
+          view.store %p4a, %out_stage_view[%c4, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p4b, %out_stage_view[%c4, %local_row1] : bf16, view<8x64xbf16>
+          view.store %p5a, %out_stage_view[%c5, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p5b, %out_stage_view[%c5, %local_row1] : bf16, view<8x64xbf16>
+          view.store %p6a, %out_stage_view[%c6, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p6b, %out_stage_view[%c6, %local_row1] : bf16, view<8x64xbf16>
+          view.store %p7a, %out_stage_view[%c7, %local_row0] : bf16, view<8x64xbf16>
+          view.store %p7b, %out_stage_view[%c7, %local_row1] : bf16, view<8x64xbf16>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %otok_r = index.add %window, %vtok_off : index
+        %otok = index.assume %otok_r [lt(%otok_r, %end)] : index
+        %ocol4 = index.add %value_base, %vlcol4 : index
+        %ov4 = vector.load %out_stage_view[%vtok_off, %vlcol4] : view<8x64xbf16> -> vector<4xbf16>
+        vector.store %ov4, %output_view[%otok, %ocol4] : vector<4xbf16>, view<[%capacity]x4096xbf16>
+        scf.yield %s7a, %s7b : vector<8x4xf32>, vector<8x4xf32>
+      } else {
+        %tail0, %tail1 = scf.for %local_token = [%c0_index to %window_count step %c1_index](%state0 = %old0 : vector<8x4xf32>, %state1 = %old1 : vector<8x4xf32>) -> (vector<8x4xf32>, vector<8x4xf32>) {
+          %absolute_token = index.add %window, %local_token : index
+          // local_token < min(end - window, 8) proves this strict upper bound.
+          %token = index.assume %absolute_token [lt(%absolute_token, %end)] : index
+          %updated0, %updated1, %packed0, %packed1 = func.call @gdn_window_step(%state0, %state1, %slot, %local_token, %read_component, %local_row0, %local_row1, %key_stage_view, %query_stage_view, %value_stage_view, %gate_stage_view) : (vector<8x4xf32>, vector<8x4xf32>, index, index, index, index, index, view<2x8x8x16xf32>, view<2x8x8x16xf32>, view<2x8x64xf32>, view<2x8x2xf32>) -> (vector<8x4xf32>, vector<8x4xf32>, bf16, bf16)
+          scf.if %leader {
+            view.store %packed0, %output_view[%token, %value_column0] : bf16, view<[%capacity]x4096xbf16>
+            view.store %packed1, %output_view[%token, %value_column1] : bf16, view<[%capacity]x4096xbf16>
+          }
+          scf.yield %updated0, %updated1 : vector<8x4xf32>, vector<8x4xf32>
+        }
+        scf.yield %tail0, %tail1 : vector<8x4xf32>, vector<8x4xf32>
+      }
+      scf.yield %window_state0, %window_state1, %nq0, %nk0, %nqi0, %nki0, %na0, %nb0, %nq1, %nk1, %nqi1, %nki1, %na1, %nb1, %nv4 : vector<8x4xf32>, vector<8x4xf32>, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>, vector<4xbf16>, f32, f32, f32, f32, vector<4xbf16>
+    }
+    %publish = func.call @flash_next_span_publishes(%verification, %span, %span_index) : (index, buffer, index) -> (i1)
+    scf.if %publish {
+      %flat0 = vector.bitcast %final0 : vector<8x4xf32> to vector<32xf32>
+      %flat1 = vector.bitcast %final1 : vector<8x4xf32> to vector<32xf32>
+      vector.store %flat0, %write_state[%state_index0] : vector<32xf32>, view<524288xf32>
+      vector.store %flat1, %write_state[%state_index1] : vector<32xf32>, view<524288xf32>
+    }
+    // A new span restarts at LDS slot zero, which may still be read by another
+    // wave finishing this span. Retire those readers before reusing either slot.
+    %next_span = index.add %span_index, %span_stride : index
+    %has_next = index.cmp ult, %next_span, %span_count : index
+    scf.if %has_next {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  template.return
+}
+
+kernel.def target(@flash_next_gdn_wave32) @gdn_recur_window(%active_spans: index) {
+  %heads = index.constant 32 : index
+  %columns = index.constant 2 : index
+  %lanes = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %spans = func.call pure @flash_next_span_workers(%active_spans) : (index) -> (index)
+  kernel.launch.config workgroups(%heads, %columns, %spans) workgroup_size(%lanes, %c1, %c1) : index
+} launch(%span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer) {
+  %capacity = config.get @flash_next.token_count : index
+  %verification = config.get @flash_next.verification_width : index
+  template.apply<@flash_next.gdn_window.body>(%capacity, %verification, %span_arg, %origins_arg, %layer_origin, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %output_arg) : (index, index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

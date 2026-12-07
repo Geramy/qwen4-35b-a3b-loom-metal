@@ -1,0 +1,1021 @@
+// DFlash2 block-diffusion drafter core kernels for Qwen3.8-Flash-Next
+// (incoai/Qwen3.8-Flash-Next-DFlash2, Apache-2.0; DFlash paper arXiv:2602.06036).
+//
+// Geometry: 5 layers, hidden=2560, intermediate=7680, 32 Q heads / 8 KV heads,
+// head_dim=128, sliding_window=2048, block_size=8, mask_token_id=248077,
+// conv_kernel_size=2, conv_group_size=16, target taps=[5,15,25,35,45] (4-stream HC mean).
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+config.decl @flash_next.epoch_capacity : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.draft_depth : %value: index where [range(%value, 1, 7)]
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+metal.target<apple9> @dflash_wave32 {subgroup_size = 32}
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @flash_next_dflash_features_origin(%packet_capacity: index) -> (offset)
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+func.decl @ggml_q8_0_load_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<32xi8>, f32)
+
+func.decl @qwen38_input_token(%mixed: index, %capacity: index, %inputs: buffer, %input: index) -> (i32)
+
+func.decl @qwen38_input_position(%mixed: index, %capacity: index, %inputs: buffer, %record: index, %lane: index, %linear_position: i32) -> (i32)
+
+template.decl @ggml.q8_0_bf16.contract(%capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x8xf32>)
+
+template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>)
+
+// Precomputed hi/lo fractional turns per pair for theta=10000.0, D=128 (64 pairs):
+// hi = f32(10000^(-pair/64)/(2*pi)), lo = f32(10000^(-pair/64)/(2*pi) - hi).
+// Preserves full fractional-turn precision up to position 262143.
+global.rodata.def @dflash_rotary_turns = align(16) bytes("83f9223e889cdc3158210d3edd4dd5b1716df43d2cb01d315eaad33d29155f31764bb73d84bf2e310bba9e3da3962831a273893df54cb6af780e6e3d812a6e2f01264e3df004b62c6884323de4cad9b0ec961a3d2110feb078de053de0327b2d02dae73cb72820b074c6c83c9f09feaf3addad3c949fbcaf678f963c7962b8af3661823c987ce2aef3ce613cfbe2eeafc18a433c18013e2e1855293c5477b22fc5a2123c0d98952e79f6fd3b2f4272af36ecdb3b0257282ffa71be3bc0fb34af34eba43b909d112b53d08e3b07ab8faedf57773b98ff522ec030563b7cf5c82b357b393bf886e6aec39e203b80f3c82a61170b3b2bc0e72e71e5f03a38b11f2e8a9bd03aeb187aae8fa5b43a2b6bb1ad016f9c3a95cca6ad4777873a576d24ae089e6a3aae59ef2c942b4b3a8ccec1ad2bf02f3a6812ed2d2e5b183a9a0df02c5def033ad1e34bad8580e4399f5559ade6dfc53920cdf0ac335aab39f0d2d12c90629439a02d612d027f8039906d4d2dcf8b5e397a67fe2b8eb74039a6171aacd4e22639aa85d12c7284103922d5852c354bfa38ddd66bacd7bed838a9ea782ca0b1bb38f27a3f2b4389a238f49452ab23c08c38c015ebab17c57338c22dd3ab94185338f37cf62b37cd363865ef0eabb84c1e381aa440abf6140938a6bd71ab816aed3701b717ab0498cd379bd4a1aa7209b2374cae7f2b712c9a372490752b")
+
+func.def public inline @dflash_rotary_sincos(%position: i32, %pair_arg: index) -> (f32, f32) {
+  %pair = index.assume %pair_arg [range(%pair_arg, 0, 63)] : index
+  %table = global.load @dflash_rotary_turns : buffer
+  %origin = index.constant 0 : offset
+  %coefficients = buffer.view %table[%origin] : buffer -> view<64x2xf32>
+  %packed = vector.load %coefficients[%pair, 0] : view<64x2xf32> -> vector<2xf32>
+  %high = vector.extract %packed[0] : vector<2xf32> -> f32
+  %low = vector.extract %packed[1] : vector<2xf32> -> f32
+  %position_f32 = scalar.uitofp %position : i32 to f32
+  %product = scalar.mulf %position_f32, %high : f32
+  %negative_product = scalar.negf %product : f32
+  %product_error = scalar.fmaf %position_f32, %high, %negative_product : f32
+  %correction = scalar.fmaf %position_f32, %low, %product_error : f32
+  %whole = scalar.floorf %product : f32
+  %fraction = scalar.subf %product, %whole : f32
+  %turns = scalar.addf %fraction, %correction : f32
+  %sine = scalar.sinturnsf<afn> %turns : f32
+  %cosine = scalar.costurnsf<afn> %turns : f32
+  func.return %sine, %cosine : f32, f32
+}
+
+// Per-owner retained DFlash2 carry geometry:
+//   [0 .. 44032): retained header + request-owned draft vocabulary (draft_vocab.loom)
+//   [44032 .. 41987072): 5-layer SWA-2048 KV ring [5, 2, 2048, 8, 128] F16 (40 MiB)
+func.def public pure inline @dflash_carry_stride() -> (offset) {
+  %stride = index.constant 41987072 : offset
+  func.return %stride : offset
+}
+
+func.def public pure inline @dflash_ring_origin(%owner: index) -> (offset) {
+  %stride = func.call pure @dflash_carry_stride() : () -> (offset)
+  %ring_prefix = index.constant 44032 : offset
+  %row = index.scale %owner, %stride : index, offset -> offset
+  %origin = index.add %row, %ring_prefix : offset
+  func.return %origin : offset
+}
+
+// Target feature tap: computes exact F32 mean across the 4 hyper-connection streams
+// of a completed target layer ([tokens, 4, 2560] BF16 -> [tokens, 5, 2560] BF16 slot).
+// Matches incoai/Qwen3.8-Flash-Next-DFlash2 patches/qwen38-dflash2-capture.patch.
+kernel.def target(@dflash_wave32) @dflash_tap_hc_mean(%workload_count: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 320 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%workload_count, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%tap_slot_arg: index, %epoch_arg: buffer, %residual_arg: buffer, %features_arg: buffer) {
+  %epoch, %residual, %features = buffer.assume.noalias %epoch_arg, %residual_arg, %features_arg : buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %packet_cap = config.get @qwen38.packet_capacity : index
+  %features_origin = func.call pure @flash_next_dflash_features_origin(%packet_cap) : (index) -> (offset)
+  %tap_slot = index.assume %tap_slot_arg [range(%tap_slot_arg, 0, 4)] : index
+  %end = func.call @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %channel = index.mul %thread, %c8 : index
+  %origin = index.constant 0 : offset
+  %in_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
+  %out_view = buffer.view %features[%features_origin] : buffer -> view<[%tokens]x5x2560xbf16>
+  %quarter = vector.splatf 0.25 : vector<8xf32>
+  scf.for %token = [%first to %end step %workers] {
+    %s0 = vector.load %in_view[%token, %c0, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
+    %s1 = vector.load %in_view[%token, %c1, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
+    %s2 = vector.load %in_view[%token, %c2, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
+    %s3 = vector.load %in_view[%token, %c3, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
+    %f0 = vector.extf %s0 : vector<8xbf16> to vector<8xf32>
+    %f1 = vector.extf %s1 : vector<8xbf16> to vector<8xf32>
+    %f2 = vector.extf %s2 : vector<8xbf16> to vector<8xf32>
+    %f3 = vector.extf %s3 : vector<8xbf16> to vector<8xf32>
+    %sum01 = vector.addf %f0, %f1 : vector<8xf32>
+    %sum23 = vector.addf %f2, %f3 : vector<8xf32>
+    %sum = vector.addf %sum01, %sum23 : vector<8xf32>
+    %mean = vector.mulf %sum, %quarter : vector<8xf32>
+    %packed = vector.fptrunc %mean : vector<8xf32> to vector<8xbf16>
+    vector.store %packed, %out_view[%token, %tap_slot, %channel] : vector<8xbf16>, view<[%tokens]x5x2560xbf16>
+  }
+  kernel.return
+}
+
+// Tail-2048 warm planner: builds compact (source_token, owner, position, rotary_pos)
+// list covering at most the last 2048 accepted tokens of each span (matching DFlash2's
+// 2048 sliding window so prefill chunks >2048 skip warming stale prefix tokens).
+kernel.def @dflash_warm_plan() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%accepted_arg: buffer, %target_tokens_arg: buffer, %tail_epoch_arg: buffer, %tail_info_arg: buffer) {
+  %accepted, %target_tokens, %tail_epoch, %tail_info = buffer.assume.noalias %accepted_arg, %target_tokens_arg, %tail_epoch_arg, %tail_info_arg : buffer, buffer, buffer, buffer
+  %capacity = config.get @flash_next.token_count : index
+  %mixed = config.get @runner.qwen38.mixed_inputs : index
+  %origin = index.constant 0 : offset
+  %records_origin = index.constant 12 : offset
+  %header = buffer.view %accepted[%origin] : buffer -> view<3xi32>
+  %spans = buffer.view %accepted[%records_origin] : buffer -> view<[%capacity]x6xi32>
+  %out_header = buffer.view %tail_epoch[%origin] : buffer -> view<3xi32>
+  %info = buffer.view %tail_info[%origin] : buffer -> view<[%capacity]x4xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2048 = index.constant 2048 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %span_word = view.load %header[1] : view<3xi32> -> i32
+  %span_val = index.cast %span_word : i32 to index
+  %span_count = index.assume %span_val [range(%span_val, 0, %capacity)] : index
+  %total = scf.for %span = [%c0 to %span_count step %c1](%cursor = %c0 : index) -> (index) {
+    %len_word = view.load %spans[%span, 0] : view<[%capacity]x6xi32> -> i32
+    %nonempty = scalar.cmpi ne, %len_word, %c0_i32 : i32
+    %next_cursor = scf.if %nonempty -> (index) {
+      %len_val = index.cast %len_word : i32 to index
+      %len = index.assume %len_val [range(%len_val, 1, %capacity)] : index
+      %pos_word = view.load %spans[%span, 1] : view<[%capacity]x6xi32> -> i32
+      %begin_word = view.load %spans[%span, 2] : view<[%capacity]x6xi32> -> i32
+      %owner_word = view.load %spans[%span, 3] : view<[%capacity]x6xi32> -> i32
+      %src_pos_word = view.load %spans[%span, 4] : view<[%capacity]x6xi32> -> i32
+      %begin = index.cast %begin_word : i32 to index
+      %over = index.cmp ugt, %len, %c2048 : index
+      %skip_raw = index.sub %len, %c2048 : index
+      %skip = scf.select %over, %skip_raw, %c0 : index
+      %keep = index.sub %len, %skip : index
+      %end_cur = scf.for %k = [%c0 to %keep step %c1](%dst = %cursor : index) -> (index) {
+        %rel = index.add %skip, %k : index
+        %rel_word = index.cast %rel : index to i32
+        %src_tok = index.add %begin, %rel : index
+        %src_tok_b = index.assume %src_tok [range(%src_tok, 0, 32767), lt(%src_tok, %capacity)] : index
+        %src_tok_word = index.cast %src_tok_b : index to i32
+        %pos = scalar.addi %pos_word, %rel_word : i32
+        %linear = scalar.addi %src_pos_word, %rel_word : i32
+        %rot_pos = func.call @qwen38_input_position(%mixed, %capacity, %target_tokens, %src_tok_b, %c0, %linear) : (index, index, buffer, index, index, i32) -> (i32)
+        %dst_b = index.assume %dst [range(%dst, 0, 32767), lt(%dst, %capacity)] : index
+        view.store %src_tok_word, %info[%dst_b, 0] : i32, view<[%capacity]x4xi32>
+        view.store %owner_word, %info[%dst_b, 1] : i32, view<[%capacity]x4xi32>
+        view.store %pos, %info[%dst_b, 2] : i32, view<[%capacity]x4xi32>
+        view.store %rot_pos, %info[%dst_b, 3] : i32, view<[%capacity]x4xi32>
+        %inc = index.add %dst_b, %c1 : index
+        scf.yield %inc : index
+      }
+      scf.yield %end_cur : index
+    } else {
+      scf.yield %cursor : index
+    }
+    scf.yield %next_cursor : index
+  }
+  %total_word = index.cast %total : index to i32
+  view.store %total_word, %out_header[0] : i32, view<3xi32>
+  view.store %span_word, %out_header[1] : i32, view<3xi32>
+  view.store %c0_i32, %out_header[2] : i32, view<3xi32>
+  kernel.return
+}
+
+// Gather tail-2048 tapped features [5 x 2560] BF16 -> compact [tail, 12800] BF16.
+kernel.def target(@dflash_wave32) @dflash_warm_gather(%tail_count: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%tail_count, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%tail_epoch_arg: buffer, %tail_info_arg: buffer, %residual_arg: buffer, %compact_arg: buffer) {
+  %tail_epoch, %tail_info, %residual, %compact = buffer.assume.noalias %tail_epoch_arg, %tail_info_arg, %residual_arg, %compact_arg : buffer, buffer, buffer, buffer
+  %capacity = config.get @flash_next.token_count : index
+  %packet_cap = config.get @qwen38.packet_capacity : index
+  %features_origin = func.call pure @flash_next_dflash_features_origin(%packet_cap) : (index) -> (offset)
+  %end = func.call @flash_next_token_count(%tail_epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %chunks = index.constant 1600 : index
+  %info = buffer.view %tail_info[%origin] : buffer -> view<[%capacity]x4xi32>
+  %src = buffer.view %residual[%features_origin] : buffer -> view<[%capacity]x1600x8xbf16>
+  %dst = buffer.view %compact[%origin] : buffer -> view<[%capacity]x1600x8xbf16>
+  scf.for %row = [%first to %end step %workers] {
+    %src_word = view.load %info[%row, 0] : view<[%capacity]x4xi32> -> i32
+    %src_val = index.cast %src_word : i32 to index
+    %src_tok = index.assume %src_val [range(%src_val, 0, 32767), lt(%src_val, %capacity)] : index
+    scf.for %chunk = [%thread to %chunks step %c256] {
+      %v = vector.load %src[%src_tok, %chunk, %c0] : view<[%capacity]x1600x8xbf16> -> vector<8xbf16>
+      vector.store %v, %dst[%row, %chunk, %c0] : vector<8xbf16>, view<[%capacity]x1600x8xbf16>
+    }
+  }
+  kernel.return
+}
+
+// Store warmed DFlash2 context K/V into each owner's contiguous 5-layer SWA-2048 ring
+// inside %carry: k_norm (RMSNorm eps=1e-6) + NeoX RoPE (theta=10000) -> F16.
+kernel.def target(@dflash_wave32) @dflash_ring_kv_store(%tail_count: index) {
+  %kvh = index.constant 8 : index
+  %threads = index.constant 64 : index
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%tail_count, %kvh, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %kvh, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%layer_arg: index, %tail_epoch_arg: buffer, %tail_info_arg: buffer, %k_arg: buffer, %v_arg: buffer, %k_norm_arg: buffer, %carry_arg: buffer) {
+  %tail_epoch, %tail_info, %k_buf, %v_buf, %k_norm, %carry = buffer.assume.noalias %tail_epoch_arg, %tail_info_arg, %k_arg, %v_arg, %k_norm_arg, %carry_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %capacity = config.get @flash_next.token_count : index
+  %layer = index.assume %layer_arg [range(%layer_arg, 0, 4)] : index
+  %end = func.call @flash_next_token_count(%tail_epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %kh = kernel.workgroup.id<y> : index
+  %pair = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c2048 = index.constant 2048 : index
+  %pair2 = index.add %pair, %c64 : index
+  %origin = index.constant 0 : offset
+  %info = buffer.view %tail_info[%origin] : buffer -> view<[%capacity]x4xi32>
+  %k_view = buffer.view %k_buf[%origin] : buffer -> view<[%capacity]x8x128xbf16>
+  %v_view = buffer.view %v_buf[%origin] : buffer -> view<[%capacity]x8x128xbf16>
+  %w_view = buffer.view %k_norm[%origin] : buffer -> view<128xf32>
+  %wa = view.load %w_view[%pair] : view<128xf32> -> f32
+  %wb = view.load %w_view[%pair2] : view<128xf32> -> f32
+  %inv_d = scalar.constant 0.0078125 : f32
+  %eps = scalar.constant 9.9999999999999995e-07 : f32
+  scf.for %row = [%first to %end step %workers] {
+    %ka_bf = view.load %k_view[%row, %kh, %pair] : view<[%capacity]x8x128xbf16> -> bf16
+    %kb_bf = view.load %k_view[%row, %kh, %pair2] : view<[%capacity]x8x128xbf16> -> bf16
+    %ka = scalar.extf %ka_bf : bf16 to f32
+    %kb = scalar.extf %kb_bf : bf16 to f32
+    %aa = scalar.mulf %ka, %ka : f32
+    %sq2 = scalar.fmaf %kb, %kb, %aa : f32
+    %sum = kernel.workgroup.reduce<addf> %sq2 : f32
+    %mean = scalar.mulf %sum, %inv_d : f32
+    %var = scalar.addf %mean, %eps : f32
+    %inv = scalar.rsqrtf<afn> %var : f32
+    %na = scalar.mulf %ka, %inv : f32
+    %nb = scalar.mulf %kb, %inv : f32
+    %sa = scalar.mulf %na, %wa : f32
+    %sb = scalar.mulf %nb, %wb : f32
+    %owner_word = view.load %info[%row, 1] : view<[%capacity]x4xi32> -> i32
+    %pos_word = view.load %info[%row, 2] : view<[%capacity]x4xi32> -> i32
+    %rot_word = view.load %info[%row, 3] : view<[%capacity]x4xi32> -> i32
+    %sine, %cosine = func.call @dflash_rotary_sincos(%rot_word, %pair) : (i32, index) -> (f32, f32)
+    %ac = scalar.mulf %sa, %cosine : f32
+    %bs = scalar.mulf %sb, %sine : f32
+    %bc = scalar.mulf %sb, %cosine : f32
+    %as = scalar.mulf %sa, %sine : f32
+    %ra = scalar.subf %ac, %bs : f32
+    %rb = scalar.addf %bc, %as : f32
+    %kha = scalar.fptrunc %ra : f32 to f16
+    %khb = scalar.fptrunc %rb : f32 to f16
+    %va_bf = view.load %v_view[%row, %kh, %pair] : view<[%capacity]x8x128xbf16> -> bf16
+    %vb_bf = view.load %v_view[%row, %kh, %pair2] : view<[%capacity]x8x128xbf16> -> bf16
+    %va = scalar.extf %va_bf : bf16 to f32
+    %vb = scalar.extf %vb_bf : bf16 to f32
+    %vha = scalar.fptrunc %va : f32 to f16
+    %vhb = scalar.fptrunc %vb : f32 to f16
+    %owner_val = index.cast %owner_word : i32 to index
+    %owner = index.assume %owner_val [range(%owner_val, 0, 2147483647)] : index
+    %pos_val = index.cast %pos_word : i32 to index
+    %pos = index.assume %pos_val [range(%pos_val, 0, 262143)] : index
+    %slot = index.rem %pos, %c2048 : index
+    %ring_origin = func.call pure @dflash_ring_origin(%owner) : (index) -> (offset)
+    %ring = buffer.view %carry[%ring_origin] : buffer -> view<5x2x2048x8x128xf16>
+    view.store %kha, %ring[%layer, %c0, %slot, %kh, %pair] : f16, view<5x2x2048x8x128xf16>
+    view.store %khb, %ring[%layer, %c0, %slot, %kh, %pair2] : f16, view<5x2x2048x8x128xf16>
+    view.store %vha, %ring[%layer, %c1, %slot, %kh, %pair] : f16, view<5x2x2048x8x128xf16>
+    view.store %vhb, %ring[%layer, %c1, %slot, %kh, %pair2] : f16, view<5x2x2048x8x128xf16>
+  }
+  kernel.return
+}
+
+// DFlash2 Q8_0 batched dot projection (batch=8, supports inputs up to 16384 incl. fc=12800).
+kernel.def target(@dflash_wave32) @dflash_linear_q8(%max_rows: index, %output_width: index) {
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c7 = index.constant 7 : index
+  %groups = index.div %outputs, %c4 : index
+  %padded = index.add %max_rows, %c7 : index
+  %batches = index.div %padded, %c8 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %batches, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %input_width: index, %output_width: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %inputs = index.assume %input_width [range(%input_width, 32, 16384), multiple_of(%input_width, 32)] : index
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %batch = kernel.workgroup.id<y> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %stride = index.constant 32 : index
+  %first = index.mul %batch, %c8 : index
+  %active = index.cmp ult, %first, %end : index
+  scf.if %active {
+    %group = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %row = index.madd %group, %c4, %wave : index
+    %valid = index.cmp ult, %row, %outputs : index
+    scf.if %valid {
+      %partial = func.call @flash_next_q8_batch_partial(%inputs, %c8, %c8, %first, %end, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c8]xf32>)
+      %sums = kernel.subgroup.reduce<addf> %partial : vector<[%c8]xf32>
+      %leader = index.cmp eq, %lane, %c0 : index
+      scf.if %leader {
+        %origin = index.constant 0 : offset
+        %view = buffer.view %output[%origin] : buffer -> view<[%capacity]x[%outputs]xbf16>
+        scf.for %ordinal = [%c0 to %c8 step %c1] unroll schedule(linear) {
+          %token = index.add %first, %ordinal : index
+          %live = index.cmp ult, %token, %end : index
+          scf.if %live {
+            %sum = vector.extract %sums[%ordinal] : vector<[%c8]xf32> -> f32
+            %packed = scalar.fptrunc %sum : f32 to bf16
+            view.store %packed, %view[%token, %row] : bf16, view<[%capacity]x[%outputs]xbf16>
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+// DFlash2 Q8_0 WMMA matrix projection for warm/large batches (>= 16 rows):
+// 64x64 tiles, 4x2 waves (256 threads), supports inputs up to 16384 (fc=12800).
+kernel.def target(@dflash_wave32) @dflash_matrix_q8(%max_rows: index, %output_width: index) {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %r_pad = index.add %max_rows, %c63 : index
+  %r_tiles = index.div %r_pad, %c64 : index
+  %c_pad = index.add %output_width, %c63 : index
+  %c_tiles = index.div %c_pad, %c64 : index
+  %panels = index.mul %r_tiles, %c_tiles : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %input_width: index, %output_width: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %inputs = index.assume %input_width [range(%input_width, 32, 16384), multiple_of(%input_width, 32)] : index
+  %outputs = index.assume %output_width [range(%output_width, 64, 262144), multiple_of(%output_width, 64)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %r_pad = index.add %end, %c63 : index
+  %r_tiles = index.div %r_pad, %c64 : index
+  %c_pad = index.add %outputs, %c63 : index
+  %c_tiles = index.div %c_pad, %c64 : index
+  %panels = index.mul %r_tiles, %c_tiles : index
+  %block_bytes = index.constant 34 : offset
+  %blocks = index.div %inputs, %c32 : index
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %weight_origin = index.constant 0 : offset
+  %split_scales = scalar.constant false : i1
+  %elem_bytes = index.constant 2 : offset
+  %out_row_bytes = index.scale %outputs, %elem_bytes : index, offset -> offset
+  %wave_col_grp = index.rem %wave, %c2 : index
+  %wave_row_grp = index.div %wave, %c2 : index
+  %wave_channel = index.mul %wave_col_grp, %c32 : index
+  %wave_token = index.mul %wave_row_grp, %c16 : index
+  scf.for %panel = [%worker to %panels step %workers] {
+    %group = index.rem %panel, %c_tiles : index
+    %batch = index.div %panel, %c_tiles : index
+    %first = index.mul %batch, %c64 : index
+    %channel_base = index.mul %group, %c64 : index
+    %remaining_rows = index.sub %end, %first : index
+    %tile_off = index.scale %first, %out_row_bytes : index, offset -> offset
+    %output_view = buffer.view %output[%tile_off] : buffer -> view<[%remaining_rows]x[%outputs]xbf16>
+    %tile = template.apply<@ggml.q8_0_bf16.contract>(%capacity, %inputs, %outputs, %c1, %c64, %c64, %c4, %c2, %c1, %c2, %first, %end, %channel_base, %split_scales, %row_bytes, %weight_origin, %input, %weight) : (index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%c2]x8xf32>)
+    scf.for %ord = [%c0 to %c2 step %c1] unroll schedule(linear) {
+      %frag_col = index.mul %ord, %c16 : index
+      %res_col = index.add %channel_base, %wave_channel : index
+      %col = index.add %res_col, %frag_col : index
+      %res = vector.extract %tile[%ord] : vector<[%c2]x8xf32> -> vector<8xf32>
+      template.apply<@tensor.matrix.store_bf16_wave32>(%remaining_rows, %outputs, %wave_token, %col, %res, %output_view) : (index, index, index, index, vector<8xf32>, view<[%remaining_rows]x[%outputs]xbf16>)
+    }
+  }
+  kernel.return
+}
+
+// Wide Q8_0 matrix contraction (128x128 tile, 8 waves = 256 threads, pipeline_depth=2,
+// 8 fragments/wave) for large batches (>= 128 rows, e.g. dflash_warm prefill tail).
+kernel.def target(@dflash_wave32) @dflash_matrix_q8_wide(%live_rows: index, %outputs: index) {
+  %c1 = index.constant 1 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %r_pad = index.add %live_rows, %c127 : index
+  %r_tiles = index.div %r_pad, %c128 : index
+  %c_pad = index.add %outputs, %c127 : index
+  %c_tiles = index.div %c_pad, %c128 : index
+  %panels = index.mul %r_tiles, %c_tiles : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 8 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %groups = index.min %panels, %budget : index
+  %threads = index.constant 256 : index
+  %enabled = index.min %live_rows, %c1 : index
+  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %inputs_arg: index, %outputs_arg: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %inputs = index.assume %inputs_arg [range(%inputs_arg, 256, 12800), multiple_of(%inputs_arg, 32)] : index
+  %outputs = index.assume %outputs_arg [range(%outputs_arg, 128, 7680), multiple_of(%outputs_arg, 64)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %r_pad = index.add %end, %c127 : index
+  %r_tiles = index.div %r_pad, %c128 : index
+  %c_pad = index.add %outputs, %c127 : index
+  %c_tiles = index.div %c_pad, %c128 : index
+  %panels = index.mul %r_tiles, %c_tiles : index
+  %block_bytes = index.constant 34 : offset
+  %blocks = index.div %inputs, %c32 : index
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %weight_origin = index.constant 0 : offset
+  %split_scales = scalar.constant false : i1
+  %elem_bytes = index.constant 2 : offset
+  %out_row_bytes = index.scale %outputs, %elem_bytes : index, offset -> offset
+  %wave_col_grp = index.rem %wave, %c2 : index
+  %wave_row_grp = index.div %wave, %c2 : index
+  %wave_channel = index.mul %wave_col_grp, %c64 : index
+  %wave_token = index.mul %wave_row_grp, %c32 : index
+  scf.for %panel = [%worker to %panels step %workers] {
+    %group = index.rem %panel, %c_tiles : index
+    %batch = index.div %panel, %c_tiles : index
+    %first = index.mul %batch, %c128 : index
+    %channel_base = index.mul %group, %c128 : index
+    %remaining_rows = index.sub %end, %first : index
+    %tile_off = index.scale %first, %out_row_bytes : index, offset -> offset
+    %output_view = buffer.view %output[%tile_off] : buffer -> view<[%remaining_rows]x[%outputs]xbf16>
+    %tile = template.apply<@ggml.q8_0_bf16.contract>(%capacity, %inputs, %outputs, %c1, %c128, %c128, %c4, %c2, %c2, %c8, %first, %end, %channel_base, %split_scales, %row_bytes, %weight_origin, %input, %weight) : (index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%c8]x8xf32>)
+    scf.for %ord = [%c0 to %c8 step %c1] unroll schedule(linear) {
+      %r_frag = index.div %ord, %c4 : index
+      %c_frag = index.rem %ord, %c4 : index
+      %frag_row = index.madd %r_frag, %c16, %wave_token : index
+      %frag_col = index.madd %c_frag, %c16, %wave_channel : index
+      %col = index.add %channel_base, %frag_col : index
+      %res = vector.extract %tile[%ord] : vector<[%c8]x8xf32> -> vector<8xf32>
+      template.apply<@tensor.matrix.store_bf16_wave32>(%remaining_rows, %outputs, %frag_row, %col, %res, %output_view) : (index, index, index, index, vector<8xf32>, view<[%remaining_rows]x[%outputs]xbf16>)
+    }
+  }
+  kernel.return
+}
+
+// Helper command dispatching wide Q8 matrix (>= 128 rows), small Q8 matrix (16..127 rows),
+// or batched-8 Q8 dot (< 16 rows).
+command.def public @dflash_project_q8(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %very_wide_rows = index.cmp uge, %live_rows, %c128 : index
+  %very_wide_out = index.cmp uge, %outputs, %c128 : index
+  %use_wide = scalar.andi %very_wide_rows, %very_wide_out : i1
+  %wide_rows = index.cmp uge, %live_rows, %c16 : index
+  %wide_out = index.cmp uge, %outputs, %c64 : index
+  %use_small_mat_raw = scalar.andi %wide_rows, %wide_out : i1
+  %not_wide = scalar.xori %use_wide, %very_wide_rows : i1
+  %use_mat_only = scf.select %use_wide, %c0, %live_rows : index
+  %small_mat_rows = scf.select %use_small_mat_raw, %use_mat_only, %c0 : index
+  %wide_mat_rows = scf.select %use_wide, %live_rows, %c0 : index
+  %dot_rows = scf.select %use_small_mat_raw, %c0, %live_rows : index
+  command.concurrent {
+    kernel.launch @dflash_matrix_q8_wide[%wide_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+// Fused Q8_0 FFN gate+up+SwiGLU for small batches (< 16 rows, e.g. M=8 single-stream
+// DFlash2 decode): reads %input once per weight column, computes silu(gate)*up in F32
+// in registers, and publishes BF16 %output directly — eliminating %ffn_gate/%ffn_up
+// global buffers (3.68 MB) and 10 kernel launches across the 5 DFlash2 layers.
+kernel.def target(@dflash_wave32) @dflash_swiglu_q8(%live_rows: index, %outputs: index) {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 32 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %padded = index.add %outputs, %c1 : index
+  %c3 = index.constant 3 : index
+  %rounded = index.add %outputs, %c3 : index
+  %total_groups = index.div %rounded, %c4 : index
+  %groups = index.min %total_groups, %budget : index
+  %threads = index.constant 128 : index
+  %enabled = index.min %live_rows, %c1 : index
+  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %input_arg: buffer, %w_gate_arg: buffer, %w_up_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %w_gate, %w_up, %output = buffer.assume.noalias %epoch_arg, %input_arg, %w_gate_arg, %w_up_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %inputs = index.constant 2560 : index
+  %outputs = index.constant 7680 : index
+  %stride = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %out_v = buffer.view %output[%origin] : buffer -> view<[%capacity]x7680xbf16>
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  %groups = index.div %outputs, %c4 : index
+  scf.for %first = [%c0 to %end step %c8] {
+    %batch_end = index.add %first, %c8 : index
+    scf.for %group = [%worker to %groups step %workers] {
+      %col = index.madd %group, %c4, %wave : index
+      %g_part = func.call @flash_next_q8_batch_partial(%inputs, %c8, %c8, %first, %batch_end, %col, %lane, %stride, %input, %w_gate) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c8]xf32>)
+      %u_part = func.call @flash_next_q8_batch_partial(%inputs, %c8, %c8, %first, %batch_end, %col, %lane, %stride, %input, %w_up) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c8]xf32>)
+      %g_sums = kernel.subgroup.reduce<addf> %g_part : vector<[%c8]xf32>
+      %u_sums = kernel.subgroup.reduce<addf> %u_part : vector<[%c8]xf32>
+      scf.if %leader {
+        scf.for %j = [%c0 to %c8 step %c1] unroll schedule(linear) {
+          %row = index.add %first, %j : index
+          %in_row = index.cmp ult, %row, %end : index
+          scf.if %in_row {
+            %g = vector.extract %g_sums[%j] : vector<[%c8]xf32> -> f32
+            %u = vector.extract %u_sums[%j] : vector<[%c8]xf32> -> f32
+            %sg = scalar.siluf<afn> %g : f32
+            %val = scalar.mulf %sg, %u : f32
+            %bf = scalar.fptrunc %val : f32 to bf16
+            view.store %bf, %out_v[%row, %col] : bf16, view<[%capacity]x7680xbf16>
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+// RMSNorm (H=2560, eps=1e-6): reads BF16 or F32 input, writes BF16 output.
+// 320 threads x 8 elements = 2560 (zero inner loop).
+kernel.def target(@dflash_wave32) @dflash_rmsnorm_bf16(%max_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 320 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c8 = index.constant 8 : index
+  %ch = index.mul %thread, %c8 : index
+  %origin = index.constant 0 : offset
+  %in_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x2560xbf16>
+  %w_view = buffer.view %weight[%origin] : buffer -> view<2560xf32>
+  %out_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x2560xbf16>
+  %wv = vector.load %w_view[%ch] : view<2560xf32> -> vector<8xf32>
+  %c0_f = scalar.constant 0.0 : f32
+  %inv_h = scalar.constant 0.00039062500000000002 : f32
+  %eps = scalar.constant 9.9999999999999995e-07 : f32
+  scf.for %row = [%first to %end step %workers] {
+    %packed = vector.load %in_view[%row, %ch] : view<[%capacity]x2560xbf16> -> vector<8xbf16>
+    %vals = vector.extf %packed : vector<8xbf16> to vector<8xf32>
+    %sq = vector.mulf %vals, %vals : vector<8xf32>
+    %local = vector.reduce<addf> %sq, %c0_f : vector<8xf32>, f32
+    %sum = kernel.workgroup.reduce<addf> %local : f32
+    %mean = scalar.mulf %sum, %inv_h : f32
+    %var = scalar.addf %mean, %eps : f32
+    %inv = scalar.rsqrtf<afn> %var : f32
+    %inv_v = vector.splat %inv : vector<8xf32>
+    %normed = vector.mulf %vals, %inv_v : vector<8xf32>
+    %scaled = vector.mulf %normed, %wv : vector<8xf32>
+    %out_bf = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+    vector.store %out_bf, %out_view[%row, %ch] : vector<8xbf16>, view<[%capacity]x2560xbf16>
+  }
+  kernel.return
+}
+
+kernel.def target(@dflash_wave32) @dflash_rmsnorm_f32(%max_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 320 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c8 = index.constant 8 : index
+  %ch = index.mul %thread, %c8 : index
+  %origin = index.constant 0 : offset
+  %in_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x2560xf32>
+  %w_view = buffer.view %weight[%origin] : buffer -> view<2560xf32>
+  %out_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x2560xbf16>
+  %wv = vector.load %w_view[%ch] : view<2560xf32> -> vector<8xf32>
+  %c0_f = scalar.constant 0.0 : f32
+  %inv_h = scalar.constant 0.00039062500000000002 : f32
+  %eps = scalar.constant 9.9999999999999995e-07 : f32
+  scf.for %row = [%first to %end step %workers] {
+    %vals = vector.load %in_view[%row, %ch] : view<[%capacity]x2560xf32> -> vector<8xf32>
+    %sq = vector.mulf %vals, %vals : vector<8xf32>
+    %local = vector.reduce<addf> %sq, %c0_f : vector<8xf32>, f32
+    %sum = kernel.workgroup.reduce<addf> %local : f32
+    %mean = scalar.mulf %sum, %inv_h : f32
+    %var = scalar.addf %mean, %eps : f32
+    %inv = scalar.rsqrtf<afn> %var : f32
+    %inv_v = vector.splat %inv : vector<8xf32>
+    %normed = vector.mulf %vals, %inv_v : vector<8xf32>
+    %scaled = vector.mulf %normed, %wv : vector<8xf32>
+    %out_bf = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+    vector.store %out_bf, %out_view[%row, %ch] : vector<8xbf16>, view<[%capacity]x2560xbf16>
+  }
+  kernel.return
+}
+
+// Single-stream F32 Q8_0 token embedding lookup (target's shared token_embd.weight,
+// 248320 x 2560, 80 Q8_0 blocks of 34 bytes per row). 80 lanes = 1 block/lane!
+kernel.def target(@dflash_wave32) @dflash_embed_q8(%max_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 96 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %ids, %weight, %output = buffer.assume.noalias %epoch_arg, %ids_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %block = kernel.workitem.id<x> : index
+  %blocks = index.constant 80 : index
+  %active = index.cmp ult, %block, %blocks : index
+  scf.if %active {
+    %c0 = index.constant 0 : index
+    %origin = index.constant 0 : offset
+    %row_bytes = index.constant 2720 : offset
+    %block_bytes = index.constant 34 : offset
+    %scale_bytes = index.constant 2 : offset
+    %id_view = buffer.view %ids[%origin] : buffer -> view<[%capacity]xi32>
+    %out_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x80x32xf32>
+    %c0_i32 = scalar.constant 0 : i32
+    %vmax = scalar.constant 248319 : i32
+    %blk_delta = index.scale %block, %block_bytes : index, offset -> offset
+    scf.for %row = [%first to %end step %workers] {
+      %raw_id = view.load %id_view[%row] : view<[%capacity]xi32> -> i32
+      %lo = scalar.maxsi %raw_id, %c0_i32 : i32
+      %clamped = scalar.minsi %lo, %vmax : i32
+      %id_b = scalar.assume %clamped [range(%clamped, 0, 248319)] : i32
+      %id = index.cast %id_b : i32 to index
+      %row_off = index.scale %id, %row_bytes : index, offset -> offset
+      %scale_off = index.add %row_off, %blk_delta : offset
+      %code_off = index.add %scale_off, %scale_bytes : offset
+      %codes, %scale = func.call @ggml_q8_0_load_block(%weight, %scale_off, %code_off) : (buffer, offset, offset) -> (vector<32xi8>, f32)
+      %cf = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+      %sv = vector.splat %scale : vector<32xf32>
+      %vals = vector.mulf %cf, %sv : vector<32xf32>
+      vector.store %vals, %out_view[%row, %block, %c0] : vector<32xf32>, view<[%capacity]x80x32xf32>
+    }
+  }
+  kernel.return
+}
+
+// DFlash2 2-tap grouped dynamic depthwise convolution inside each fixed 8-token block:
+//   out[t, c] = sum_{tap=0..min(rel,1)} (base[branch, tap, c] + dyn[t, branch, tap, c/16]) * in[t - tap, c]
+// add == false (branch 0): writes BF16 output; add == true (branch 1): accumulates into F32 residual.
+kernel.def target(@dflash_wave32) @dflash_conv(%max_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 320 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %branch_arg: index, %add_residual: i1, %epoch_arg: buffer, %input_arg: buffer, %dyn_arg: buffer, %base_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %dyn, %base, %output = buffer.assume.noalias %epoch_arg, %input_arg, %dyn_arg, %base_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %branch = index.assume %branch_arg [range(%branch_arg, 0, 1)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %ch = index.mul %thread, %c8 : index
+  // Group size is 16; each thread owns 8 contiguous channels inside one group = thread / 2!
+  %group = index.div %thread, %c2 : index
+  %origin = index.constant 0 : offset
+  %in_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x2560xbf16>
+  %dyn_view = buffer.view %dyn[%origin] : buffer -> view<[%capacity]x2x2x160xbf16>
+  %base_view = buffer.view %base[%origin] : buffer -> view<2x2x2560xf32>
+  %b0 = vector.load %base_view[%branch, %c0, %ch] : view<2x2x2560xf32> -> vector<8xf32>
+  %b1 = vector.load %base_view[%branch, %c1, %ch] : view<2x2x2560xf32> -> vector<8xf32>
+  scf.for %tok = [%first to %end step %workers] {
+    %rel = index.rem %tok, %c8 : index
+    %has_prev = index.cmp ne, %rel, %c0 : index
+    %x0_bf = vector.load %in_view[%tok, %ch] : view<[%capacity]x2560xbf16> -> vector<8xbf16>
+    %x0 = vector.extf %x0_bf : vector<8xbf16> to vector<8xf32>
+    %d0_bf = view.load %dyn_view[%tok, %branch, %c0, %group] : view<[%capacity]x2x2x160xbf16> -> bf16
+    %d0 = scalar.extf %d0_bf : bf16 to f32
+    %d0v = vector.splat %d0 : vector<8xf32>
+    %w0 = vector.addf %b0, %d0v : vector<8xf32>
+    %acc0 = vector.mulf %w0, %x0 : vector<8xf32>
+    %acc = scf.if %has_prev -> (vector<8xf32>) {
+      %prev_raw = index.sub %tok, %c1 : index
+      %prev = index.assume %prev_raw [range(%prev_raw, 0, 32767), lt(%prev_raw, %capacity)] : index
+      %x1_bf = vector.load %in_view[%prev, %ch] : view<[%capacity]x2560xbf16> -> vector<8xbf16>
+      %x1 = vector.extf %x1_bf : vector<8xbf16> to vector<8xf32>
+      %d1_bf = view.load %dyn_view[%tok, %branch, %c1, %group] : view<[%capacity]x2x2x160xbf16> -> bf16
+      %d1 = scalar.extf %d1_bf : bf16 to f32
+      %d1v = vector.splat %d1 : vector<8xf32>
+      %w1 = vector.addf %b1, %d1v : vector<8xf32>
+      %sum = vector.fmaf %w1, %x1, %acc0 : vector<8xf32>
+      scf.yield %sum : vector<8xf32>
+    } else {
+      scf.yield %acc0 : vector<8xf32>
+    }
+    scf.if %add_residual {
+      %res_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x2560xf32>
+      %old = vector.load %res_view[%tok, %ch] : view<[%capacity]x2560xf32> -> vector<8xf32>
+      %sum = vector.addf %old, %acc : vector<8xf32>
+      vector.store %sum, %res_view[%tok, %ch] : vector<8xf32>, view<[%capacity]x2560xf32>
+    } else {
+      %out_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x2560xbf16>
+      %packed = vector.fptrunc %acc : vector<8xf32> to vector<8xbf16>
+      vector.store %packed, %out_view[%tok, %ch] : vector<8xbf16>, view<[%capacity]x2560xbf16>
+    }
+  }
+  kernel.return
+}
+
+// Elementwise SwiGLU (intermediate=7680): out = silu(gate) * up -> BF16.
+// 256 threads x 30 -> loop step 256*8=2048 over 7680 (320 threads x 24 = 3x8).
+kernel.def target(@dflash_wave32) @dflash_swiglu(%max_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 320 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer) {
+  %epoch, %gate, %up, %output = buffer.assume.noalias %epoch_arg, %gate_arg, %up_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %c2560 = index.constant 2560 : index
+  %base_ch = index.mul %thread, %c8 : index
+  %origin = index.constant 0 : offset
+  %g_view = buffer.view %gate[%origin] : buffer -> view<[%capacity]x7680xbf16>
+  %u_view = buffer.view %up[%origin] : buffer -> view<[%capacity]x7680xbf16>
+  %o_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x7680xbf16>
+  scf.for %row = [%first to %end step %workers] {
+    scf.for %p = [%c0 to %c3 step %c1] unroll schedule(linear) {
+      %ch = index.madd %p, %c2560, %base_ch : index
+      %gb = vector.load %g_view[%row, %ch] : view<[%capacity]x7680xbf16> -> vector<8xbf16>
+      %ub = vector.load %u_view[%row, %ch] : view<[%capacity]x7680xbf16> -> vector<8xbf16>
+      %gf = vector.extf %gb : vector<8xbf16> to vector<8xf32>
+      %uf = vector.extf %ub : vector<8xbf16> to vector<8xf32>
+      %silu = vector.siluf<afn> %gf : vector<8xf32>
+      %prod = vector.mulf %silu, %uf : vector<8xf32>
+      %out_bf = vector.fptrunc %prod : vector<8xf32> to vector<8xbf16>
+      vector.store %out_bf, %o_view[%row, %ch] : vector<8xbf16>, view<[%capacity]x7680xbf16>
+    }
+  }
+  kernel.return
+}
+
+// Per-head RMSNorm (eps=1e-6) + NeoX RoPE (theta=10000) for DFlash2 block Q (32 heads) or K (8 heads).
+kernel.def target(@dflash_wave32) @dflash_qk_prep(%max_rows: index, %heads_grid: index) {
+  %threads = index.constant 64 : index
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %heads_grid, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %heads_grid, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %heads_arg: index, %epoch_arg: buffer, %info_arg: buffer, %in_arg: buffer, %norm_arg: buffer, %out_arg: buffer) {
+  %epoch, %info, %in_buf, %norm, %out_buf = buffer.assume.noalias %epoch_arg, %info_arg, %in_arg, %norm_arg, %out_arg : buffer, buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %heads = index.assume %heads_arg [range(%heads_arg, 8, 32)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %head_raw = kernel.workgroup.id<y> : index
+  %head_ok = index.cmp ult, %head_raw, %heads : index
+  %pair = kernel.workitem.id<x> : index
+  %c64 = index.constant 64 : index
+  %pair2 = index.add %pair, %c64 : index
+  %origin = index.constant 0 : offset
+  %info_v = buffer.view %info[%origin] : buffer -> view<[%capacity]x4xi32>
+  %in_v = buffer.view %in_buf[%origin] : buffer -> view<[%capacity]x[%heads]x128xbf16>
+  %out_v = buffer.view %out_buf[%origin] : buffer -> view<[%capacity]x[%heads]x128xf32>
+  %w_v = buffer.view %norm[%origin] : buffer -> view<128xf32>
+  %wa = view.load %w_v[%pair] : view<128xf32> -> f32
+  %wb = view.load %w_v[%pair2] : view<128xf32> -> f32
+  %inv_d = scalar.constant 0.0078125 : f32
+  %eps = scalar.constant 9.9999999999999995e-07 : f32
+  scf.if %head_ok {
+    %head = index.assume %head_raw [range(%head_raw, 0, 31), lt(%head_raw, %heads)] : index
+    scf.for %row = [%first to %end step %workers] {
+      %a_bf = view.load %in_v[%row, %head, %pair] : view<[%capacity]x[%heads]x128xbf16> -> bf16
+      %b_bf = view.load %in_v[%row, %head, %pair2] : view<[%capacity]x[%heads]x128xbf16> -> bf16
+      %a = scalar.extf %a_bf : bf16 to f32
+      %b = scalar.extf %b_bf : bf16 to f32
+      %aa = scalar.mulf %a, %a : f32
+      %sq = scalar.fmaf %b, %b, %aa : f32
+      %sum = kernel.workgroup.reduce<addf> %sq : f32
+      %mean = scalar.mulf %sum, %inv_d : f32
+      %var = scalar.addf %mean, %eps : f32
+      %inv = scalar.rsqrtf<afn> %var : f32
+      %na = scalar.mulf %a, %inv : f32
+      %nb = scalar.mulf %b, %inv : f32
+      %sa = scalar.mulf %na, %wa : f32
+      %sb = scalar.mulf %nb, %wb : f32
+      %rot_word = view.load %info_v[%row, 3] : view<[%capacity]x4xi32> -> i32
+      %sine, %cosine = func.call @dflash_rotary_sincos(%rot_word, %pair) : (i32, index) -> (f32, f32)
+      %ac = scalar.mulf %sa, %cosine : f32
+      %bs = scalar.mulf %sb, %sine : f32
+      %bc = scalar.mulf %sb, %cosine : f32
+      %as = scalar.mulf %sa, %sine : f32
+      %ra = scalar.subf %ac, %bs : f32
+      %rb = scalar.addf %bc, %as : f32
+      view.store %ra, %out_v[%row, %head, %pair] : f32, view<[%capacity]x[%heads]x128xf32>
+      view.store %rb, %out_v[%row, %head, %pair2] : f32, view<[%capacity]x[%heads]x128xf32>
+    }
+  }
+  kernel.return
+}
+
+// Prepare fixed block_size=8 DFlash2 input blocks for every live proposing span
+// remaining in %draft after optional prompt lookup.
+// Always uses BLOCK_SIZE=8 ([anchor, 248077 x 7]) regardless of draft_depth (Inkling-2 Lesson 1 & Bug 4).
+// Outputs:
+//   %block_epoch: [live_spans * 8, live_spans, 0]
+//   %block_ids:   [max_spans * 8] i32
+//   %block_info:  [max_spans * 8, 4] i32 = (owner, logical_pos, span_idx, rotary_pos)
+//   %span_meta:   [max_spans, 4] i32 = (owner, start_pos, anchor_id, rot_start_pos)
+kernel.def @dflash_prepare_blocks() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%draft_arg: buffer, %draft_ids_arg: buffer, %block_epoch_arg: buffer, %block_ids_arg: buffer, %block_info_arg: buffer, %span_meta_arg: buffer) {
+  %draft, %draft_ids, %block_epoch, %block_ids, %block_info, %span_meta = buffer.assume.noalias %draft_arg, %draft_ids_arg, %block_epoch_arg, %block_ids_arg, %block_info_arg, %span_meta_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %max_tokens = index.mul %max_spans, %c8 : index
+  %origin = index.constant 0 : offset
+  %desc_origin = index.constant 12 : offset
+  %dheader = buffer.view %draft[%origin] : buffer -> view<3xi32>
+  %dspans = buffer.view %draft[%desc_origin] : buffer -> view<[%max_spans]x6xi32>
+  %dids = buffer.view %draft_ids[%origin] : buffer -> view<[%max_spans]xi32>
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %bids = buffer.view %block_ids[%origin] : buffer -> view<[%max_tokens]xi32>
+  %binfo = buffer.view %block_info[%origin] : buffer -> view<[%max_tokens]x4xi32>
+  %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
+  %count_word = view.load %dheader[1] : view<3xi32> -> i32
+  %count_val = index.cast %count_word : i32 to index
+  %count = index.assume %count_val [range(%count_val, 0, %max_spans)] : index
+  %mask_id = scalar.constant 248077 : i32
+  %c0_i32 = scalar.constant 0 : i32
+  scf.for %s = [%c0 to %count step %c1] {
+    %pos = view.load %dspans[%s, 1] : view<[%max_spans]x6xi32> -> i32
+    %owner = view.load %dspans[%s, 3] : view<[%max_spans]x6xi32> -> i32
+    %rot = view.load %dspans[%s, 4] : view<[%max_spans]x6xi32> -> i32
+    %anchor = view.load %dids[%s] : view<[%max_spans]xi32> -> i32
+    %s_i32 = index.cast %s : index to i32
+    view.store %owner, %smeta[%s, 0] : i32, view<[%max_spans]x4xi32>
+    view.store %pos, %smeta[%s, 1] : i32, view<[%max_spans]x4xi32>
+    view.store %anchor, %smeta[%s, 2] : i32, view<[%max_spans]x4xi32>
+    view.store %rot, %smeta[%s, 3] : i32, view<[%max_spans]x4xi32>
+    %base = index.mul %s, %c8 : index
+    scf.for %j = [%c0 to %c8 step %c1] unroll schedule(linear) {
+      %tok = index.add %base, %j : index
+      %tok_b = index.assume %tok [lt(%tok, %max_tokens)] : index
+      %is_anchor = index.cmp eq, %j, %c0 : index
+      %tid = scf.select %is_anchor, %anchor, %mask_id : i32
+      %j_i32 = index.cast %j : index to i32
+      %p_j = scalar.addi %pos, %j_i32 : i32
+      %r_j = scalar.addi %rot, %j_i32 : i32
+      view.store %tid, %bids[%tok_b] : i32, view<[%max_tokens]xi32>
+      view.store %owner, %binfo[%tok_b, 0] : i32, view<[%max_tokens]x4xi32>
+      view.store %p_j, %binfo[%tok_b, 1] : i32, view<[%max_tokens]x4xi32>
+      view.store %s_i32, %binfo[%tok_b, 2] : i32, view<[%max_tokens]x4xi32>
+      view.store %r_j, %binfo[%tok_b, 3] : i32, view<[%max_tokens]x4xi32>
+    }
+  }
+  %total_tokens = index.mul %count, %c8 : index
+  %total_word = index.cast %total_tokens : index to i32
+  view.store %total_word, %bheader[0] : i32, view<3xi32>
+  view.store %count_word, %bheader[1] : i32, view<3xi32>
+  view.store %c0_i32, %bheader[2] : i32, view<3xi32>
+  kernel.return
+}
+
+// Extract masked positions 1..7 of each 8-token block into compact [live_spans * 7, 2560] BF16
+// and publish %masked_epoch = [live_spans * 7, live_spans, 0].
+kernel.def target(@dflash_wave32) @dflash_extract_masked(%max_spans: index) {
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %max_masked = index.mul %max_spans, %c7 : index
+  %threads = index.constant 320 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_masked, %c1, %units) : (index, index, index) -> (index)
+  %groups = index.max %workers, %c1 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%block_epoch_arg: buffer, %normed_arg: buffer, %masked_epoch_arg: buffer, %masked_arg: buffer) {
+  %block_epoch, %normed, %masked_epoch, %masked = buffer.assume.noalias %block_epoch_arg, %normed_arg, %masked_epoch_arg, %masked_arg : buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %max_blocks = index.mul %max_spans, %c8 : index
+  %max_masked = index.mul %max_spans, %c7 : index
+  %origin = index.constant 0 : offset
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %spans_word = view.load %bheader[1] : view<3xi32> -> i32
+  %spans_val = index.cast %spans_word : i32 to index
+  %spans = index.assume %spans_val [range(%spans_val, 0, %max_spans)] : index
+  %total = index.mul %spans, %c7 : index
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %is_g0 = index.cmp eq, %first, %c0 : index
+  %is_t0 = index.cmp eq, %thread, %c0 : index
+  %pub = scalar.andi %is_g0, %is_t0 : i1
+  scf.if %pub {
+    %mheader = buffer.view %masked_epoch[%origin] : buffer -> view<3xi32>
+    %total_word = index.cast %total : index to i32
+    %c0_i32 = scalar.constant 0 : i32
+    view.store %total_word, %mheader[0] : i32, view<3xi32>
+    view.store %spans_word, %mheader[1] : i32, view<3xi32>
+    view.store %c0_i32, %mheader[2] : i32, view<3xi32>
+  }
+  %ch = index.mul %thread, %c8 : index
+  %src_v = buffer.view %normed[%origin] : buffer -> view<[%max_blocks]x2560xbf16>
+  %dst_v = buffer.view %masked[%origin] : buffer -> view<[%max_masked]x2560xbf16>
+  scf.for %m = [%first to %total step %workers] {
+    %span = index.div %m, %c7 : index
+    %j = index.rem %m, %c7 : index
+    %base = index.mul %span, %c8 : index
+    %j1 = index.add %j, %c1 : index
+    %src_tok = index.add %base, %j1 : index
+    %src_b = index.assume %src_tok [lt(%src_tok, %max_blocks)] : index
+    %v = vector.load %src_v[%src_b, %ch] : view<[%max_blocks]x2560xbf16> -> vector<8xbf16>
+    vector.store %v, %dst_v[%m, %ch] : vector<8xbf16>, view<[%max_masked]x2560xbf16>
+  }
+  kernel.return
+}

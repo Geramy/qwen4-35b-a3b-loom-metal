@@ -1,98 +1,130 @@
-# HRX System
+# Qwen4-35B-A3B on Apple Silicon with Loom
 
-**[Documentation](https://rocm.github.io/hrx-system/loom/) ·
-[Get the SDK](https://rocm.github.io/hrx-system/loom/getting-started/acquiring-loom/) ·
-[Build from source](BUILDING.md)**
+This repository runs Qwen4-35B-A3B on an M5 Max GPU, using a native Metal backend for
+[Loom](https://github.com/ROCm/hrx-system). Loom's compiler writes Metal code (AIR) directly and uses the neural
+accelerators in the M5 GPU. The server speaks the OpenAI chat API and accepts text and images.
 
-[Loom](loom/) is a language and compiler for native programs on CPUs, GPUs, and NPUs.
-Its microsecond-scale JIT, runtime, and inference server fit in a megabyte-scale
-SDK, with no LLVM or ROCm dependency.
-[LibHRX](libhrx/) is a C API for graph-based heterogeneous compute with an optional
-[HIP compatibility layer](libhrx/src/binding/hip/).
+It is an experiment: a full copy of the Loom source plus the model package, so you can build and run everything from
+here. We plan to send the Metal backend upstream later.
 
-This repository contains the compiler, execution libraries, native AMD device
-support, and `loom-serve`: an inference engine that hosts multiple models and
-modalities together. The pieces can be embedded independently, from compiling
-one program for an existing runtime to running a shared model server.
+- [Performance](#performance)
+- [Build and run](#build-and-run)
+- [Known issues](#known-issues)
+- **[Loom Metal Instruction Set Reference (PDF, 131 pages)](metal/loom-metal-isa.pdf)**: how Loom programs map to Metal
+  and the M5's tensor instructions, with examples
 
-> [!TIP]
-> **To run models or troubleshoot a model, start at [loom-dev](https://loom-fun.github.io/loom-dev/).**
-> [Loom skills](https://github.com/loom-fun/loom-skills) help your agent set up,
-> run, and adapt models; the [Loom docs](https://rocm.github.io/hrx-system/loom/)
-> cover installation, serving, and authoring.
->
-> `hrx-system` is the engineering repository for Loom's compiler, runtime, and tools.
+## Performance
 
-<!-- Keep adjacent GitHub alerts as separate blockquotes. -->
+Measured on December 6, 2026 on a MacBook Pro with an M5 Max (40 GPU cores, 128 GB), macOS 26.6.
 
-> [!NOTE]
-> This is a tech preview. Interfaces and target coverage are evolving; see the
-> [target guide](https://rocm.github.io/hrx-system/loom/targets/) for current
-> support. The project is not an official component of the ROCm stack.
+| | |
+|---|---|
+| Model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
+| Weights | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), UD-Q4_K_XL, unmodified |
+| MTP draft head | Q8_0, up to 3 drafted tokens per step |
+| Vision encoder | BF16 |
 
-<sub>This project has been engineered with the assistance of agents.</sub>
+### Decode
 
-## How it fits together
+Tokens per second, all streams together (per stream in brackets):
 
-Programs can be written in a [subset of C++](https://rocm.github.io/hrx-system/loom/getting-started/first-kernel/#write-the-same-kernel-in-cpp)
-or directly in [Loom IR](https://rocm.github.io/hrx-system/loom/getting-started/first-kernel/#create-one-source-file).
-Functions, kernels, command programs, and pipelines share a compiler that can
-link and specialize them using shapes, configuration, and target capabilities.
-The same compiler runs ahead of time or inside an application. Kernels compile
-in microseconds to milliseconds, making specialization practical when the
-application has the information it needs.
+| Streams | MTP off | MTP always on | Automatic (default) |
+|---|---|---|---|
+| 1 | 98.7 | **143.1** | 141.5 |
+| 2 | 141.8 (71) | **160.7 (80)** | 159.4 (80) |
+| 4 | 208.1 (52) | 216.6 (54) | **220.8 (55)** |
+| 8 | 285.2 (36) | 80.1 (10) | **304.0 (38)** |
 
-[Model packages](https://rocm.github.io/hrx-system/loom/serving/model-documents/)
-bundle source or bytecode, weights, and a JSON descriptor. The model supplies its
-implementation; Loom services provide execution, batching, residency, and
-scheduling, with `loom-serve` adding HTTP endpoints and server controls. Models
-can share a process and its resources, and implementations can be changed while
-the server is running. Adding a model means supplying a program to the platform.
+MTP (multi-token prediction) drafts several tokens and checks them in one step. It helps with a few streams and hurts
+with many, so the default uses it for 1 to 3 streams and turns it off from 4.
 
-[![HRX architecture: Loom authoring forms and compiler, model services, compiler API, shared runtime, and CPU, AMD GPU, XDNA, and Vulkan execution paths.](docs/assets/loom-platform.svg)](docs/assets/loom-platform.svg)
+Each request writes about 400 tokens of ordinary text at temperature 0. Figures are the average of two benchmark runs,
+taken in turn with a minute of rest before each; a single run repeats each stream count three times. At 1 stream they
+are the median over eight prompts, and speed with MTP depends on how predictable the text is. "MTP off" uses a 64k
+context and the other two columns 32k, so at 4 and 8 streams "Automatic" and "MTP off" are not the same setup.
 
-The compiler emits ELF, HSACO, SPIR-V, WebAssembly, and other artifacts. An
-application can load that output through its own runtime, or use the execution
-libraries here. The shared HAL provides CPU execution, Vulkan execution, and
-native AMD GPU and XDNA execution. Native AMD access uses `libamdf` and the OS
-drivers; it does not require a ROCm SDK or ROCr installation. Vulkan uses the
-system's Vulkan implementation.
+### Prefill
 
-These boundaries keep model behavior out of the compiler and hardware layers.
-A new implementation can reuse the surrounding software, and an improvement to
-the compiler or runtime can benefit the programs already using it. `libhrx` is
-another client of the shared runtime, exposing a native HRX API and a HIP
-compatibility binding. Loom's compiler and services use the runtime directly.
+Tokens per second for one request with no cached prefix:
 
-## Find your way around
+| Prompt length (tokens) | MTP off | Automatic (default) |
+|---|---|---|
+| 450 | 3,550 | 3,050 |
+| 1,800 | 5,930 | 4,980 |
+| 3,600 | **6,520** | **5,520** |
+| 7,200 | 6,370 | 5,330 |
+| 14,000 | 5,800 | not measured |
 
-| Package | What lives here |
-| --- | --- |
-| [Loom](loom/README.md) | Language, compiler, public compiler C API, tools, model execution, serving, and SDK packaging. Start here for Loom development. |
-| [Shared runtime](runtime/README.md) | HAL, VM, CPU task system, asynchronous I/O, networking, storage, and tokenization. |
-| [libamdf](libamdf/README.md) | Native AMD GPU and NPU access: device capabilities, memory backing, queues, and OS integration. |
-| [libhrx](libhrx/README.md) | Native HRX API, HIP compatibility, conformance tests, and package installation. |
-| [Hardware reference](docs/reference/amd/README.md) | AMD GPU and NPU programming contracts and execution mechanisms. |
-| [Build tools](BUILDING.md) | Source setup, Bazel and CMake workflows, dependency configuration, tests, and embedding. |
+With MTP, the draft head reads the prompt too, which makes prefill slower.
 
-The shared runtime grew from [IREE](https://github.com/iree-org/iree), which
-explains the `iree/` source paths and API names. Its current contracts live beside
-the implementation in this repository.
+### Images
 
-## Build on it
+The vision encoder takes 14 to 138 ms of GPU time per image, depending on its size.
 
-The [Loom library](https://github.com/ROCm/hrx-loom-library) is the home for
-reusable model programs, kernels, and their tests. Community efforts such as
-[loom-fun's models](https://huggingface.co/loom-fun) and
-[authoring skills](https://github.com/loom-fun/loom-skills) show how that corpus
-can grow independently of the compiler and server.
+## Build and run
 
-For changes to the core, start with [Building](BUILDING.md) and
-[Contributing](CONTRIBUTING.md), then the README, headers, and tests nearest the
-component you are changing. Model ports and experiments belong with their model
-sources; fixes and capabilities that other programs can reuse belong in the
-compiler, runtime, or shared libraries.
+You need:
 
-See [Security](SECURITY.md) for reporting vulnerabilities and
-[LICENSE](LICENSE) for the Apache 2.0 license with LLVM exceptions. Individual
-third-party components and assets retain their own license notices.
+- a Mac with an M5-family GPU. The kernels use its neural accelerators. Only the M5 Max has been tested.
+- about 45 GB of free memory and 50 GB of disk space. Only a 128 GB Mac has been tested.
+- macOS 26 and Xcode or its Command Line Tools
+- the build tools: `brew install cmake ninja python node corepack`
+
+```bash
+git clone --depth 1 https://github.com/Geramy/qwen4-35b-a3b-loom-metal.git
+cd qwen4-35b-a3b-loom-metal
+
+metal/build.sh       # builds the server
+metal/download.sh    # downloads and checks 39 GB of weights; rerun it to resume
+metal/serve.sh       # starts the server on http://127.0.0.1:8080
+```
+
+Then, from another terminal:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "loom-fun-Qwen4-35B-A3B-UD-Q4_K_XL-loom",
+  "messages": [{"role": "user", "content": "Why is the sky blue?"}]
+}'
+```
+
+Any OpenAI-compatible client works; point it at `http://127.0.0.1:8080/v1`.
+
+`metal/serve.sh` takes a preset:
+
+| Preset | Context | MTP |
+|---|---|---|
+| `vision-mtp-32k` (default) | 32k | automatic |
+| `vision-mtp-128k`, `vision-mtp-256k`, `vision-mtp-512k` | 128k to 512k | automatic |
+| `vision-mtp` | 1M | automatic |
+| `vision-metal` | 64k | off |
+
+The tables above use `vision-mtp-32k` and `vision-metal`.
+
+To measure your own machine, run `python3 metal/bench.py` while the server is up.
+
+## Known issues
+
+- **A reply can depend on other requests.** The expert kernels add numbers in an order that depends on how many tokens
+  share a batch, so tiny rounding differences can change the text. Even identical requests sometimes get different
+  replies at temperature 0. A fix is being tested.
+- **Copying long text is not perfect.** Asked to repeat a passage exactly, the model got 387 of 400 right. Four replies
+  were garbage.
+
+## What is where
+
+| Path | Contents |
+|---|---|
+| [`metal/qwen4-35b-a3b`](metal/qwen4-35b-a3b) | The model package: Loom programs, kernels, tokenizer |
+| [`metal/package-builder`](metal/package-builder) | Scripts and kernels that turn the original AMD package into this one |
+| [`metal/loom-metal-isa.pdf`](metal/loom-metal-isa.pdf) | The Metal instruction set reference |
+| [`loom/src/loom/target/emit/metal`](loom/src/loom/target/emit/metal) | The compiler's Metal code generator |
+| [`loom/src/loom/target/arch/metal`](loom/src/loom/target/arch/metal) | The Metal target description |
+| [`runtime/src/iree/hal/driver/metal`](runtime/src/iree/hal/driver/metal) | The Metal runtime driver |
+
+## Credits and license
+
+Loom comes from [ROCm/hrx-system](https://github.com/ROCm/hrx-system); its own README is
+[README-hrx-system.md](README-hrx-system.md). The model package is based on
+[loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom](https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom), made for AMD
+GPUs. The code is under the [Apache License 2.0](LICENSE), and so are the model weights.

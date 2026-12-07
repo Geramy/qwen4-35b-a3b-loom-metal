@@ -1,0 +1,121 @@
+// Metal provider of the short-packet BF16 indexer and PLE projections (QSA
+// idx_k/idx_q and the PLE key/value rows, K = 2048, widths 128..8192),
+// selected by dot_packet 2 and 3 (at most four live rows).
+//
+// @qsa_index_dot_coal_dyn contracts each K slice as a 16x16x16 product with
+// the live rows padded to 16 and four useful output columns per tile. On
+// Metal that product runs on simdgroup_matrix at 1/64 utilisation for one
+// row, and the projection streams its weights at 11-26 GB/s. A row dot needs
+// no padding: one wave per output channel, each lane taking eight-element K
+// slices at lane*8 + 256*j, F32 fma per slice, then a vector reduce and a
+// subgroup sum. Each weight slice is loaded once and applied to four token
+// accumulators; a token's accumulator sees the same operations in the same
+// order whatever the packet size, so a verify row equals the one-row result.
+// The summation order differs from the matrix kernels. Launch contract and
+// output layout (BF16 [tokens][width]) are @qsa_index_dot_coal_dyn's.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+metal.target<apple9> @qsa_rowdot_metal {subgroup_size = 32}
+
+kernel.def target(@qsa_rowdot_metal) @qsa_index_rowdot(%count: index, %width: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %live = index.cmp ugt, %count, %c0 : index
+  %groups_raw = index.div %width, %c8 : index
+  %groups = scf.select %live, %groups_raw, %c0 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%width: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %input, %weight, %output = buffer.assume.noalias %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer
+  %rows = index.assume %width [range(%width, 128, 8192), multiple_of(%width, 16)] : index
+  %tokens = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span_arg, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %wg = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %row_v = index.madd %wg, %c8, %wave : index
+  %row = index.assume %row_v [ge(%row_v, 0), lt(%row_v, %rows)] : index
+  %lane_begin = index.mul %lane, %c8 : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  %in_view = buffer.view %input[%o0] : buffer -> view<[%tokens]x2048xbf16>
+  %w_view = buffer.view %weight[%o0] : buffer -> view<[%rows]x2048xbf16>
+  %out_view = buffer.view %output[%o0] : buffer -> view<[%tokens]x[%rows]xbf16>
+  scf.for %t0 = [%c0 to %end step %c4] {
+    %t1 = index.add %t0, %c1 : index
+    %t2 = index.add %t0, %c2 : index
+    %t3 = index.add %t0, %c3 : index
+    %live1 = index.cmp ult, %t1, %end : index
+    %live2 = index.cmp ult, %t2, %end : index
+    %live3 = index.cmp ult, %t3, %end : index
+    %s1v = scf.select %live1, %t1, %t0 : index
+    %s2v = scf.select %live2, %t2, %t0 : index
+    %s3v = scf.select %live3, %t3, %t0 : index
+    %k0 = index.assume %t0 [ge(%t0, 0), lt(%t0, %tokens)] : index
+    %k1 = index.assume %s1v [ge(%s1v, 0), lt(%s1v, %tokens)] : index
+    %k2 = index.assume %s2v [ge(%s2v, 0), lt(%s2v, %tokens)] : index
+    %k3 = index.assume %s3v [ge(%s3v, 0), lt(%s3v, %tokens)] : index
+    %p0, %p1, %p2, %p3 = scf.for %block = [%c0 to %c8 step %c1](%a0 = %zero8 : vector<8xf32>, %a1 = %zero8 : vector<8xf32>, %a2 = %zero8 : vector<8xf32>, %a3 = %zero8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) pipeline(%c2) {
+      %ch = index.madd %block, %c256, %lane_begin : index
+      %wb = vector.load %w_view[%row, %ch] : view<[%rows]x2048xbf16> -> vector<8xbf16>
+      %wf = vector.extf %wb : vector<8xbf16> to vector<8xf32>
+      %x0b = vector.load %in_view[%k0, %ch] : view<[%tokens]x2048xbf16> -> vector<8xbf16>
+      %x1b = vector.load %in_view[%k1, %ch] : view<[%tokens]x2048xbf16> -> vector<8xbf16>
+      %x2b = vector.load %in_view[%k2, %ch] : view<[%tokens]x2048xbf16> -> vector<8xbf16>
+      %x3b = vector.load %in_view[%k3, %ch] : view<[%tokens]x2048xbf16> -> vector<8xbf16>
+      %x0 = vector.extf %x0b : vector<8xbf16> to vector<8xf32>
+      %x1 = vector.extf %x1b : vector<8xbf16> to vector<8xf32>
+      %x2 = vector.extf %x2b : vector<8xbf16> to vector<8xf32>
+      %x3 = vector.extf %x3b : vector<8xbf16> to vector<8xf32>
+      %n0 = vector.fmaf %x0, %wf, %a0 : vector<8xf32>
+      %n1 = vector.fmaf %x1, %wf, %a1 : vector<8xf32>
+      %n2 = vector.fmaf %x2, %wf, %a2 : vector<8xf32>
+      %n3 = vector.fmaf %x3, %wf, %a3 : vector<8xf32>
+      scf.yield %n0, %n1, %n2, %n3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    %r0 = vector.reduce<addf> %p0, %zero : vector<8xf32>, f32
+    %r1 = vector.reduce<addf> %p1, %zero : vector<8xf32>, f32
+    %r2 = vector.reduce<addf> %p2, %zero : vector<8xf32>, f32
+    %r3 = vector.reduce<addf> %p3, %zero : vector<8xf32>, f32
+    %v0 = vector.splatf 0.0 : vector<4xf32>
+    %v1 = vector.insert %r0 into %v0[%c0] : f32, vector<4xf32>
+    %v2 = vector.insert %r1 into %v1[%c1] : f32, vector<4xf32>
+    %v3 = vector.insert %r2 into %v2[%c2] : f32, vector<4xf32>
+    %v4 = vector.insert %r3 into %v3[%c3] : f32, vector<4xf32>
+    %sums = kernel.subgroup.reduce<addf> %v4 : vector<4xf32>
+    scf.if %leader {
+      %e0 = vector.extract %sums[%c0] : vector<4xf32> -> f32
+      %b0 = scalar.fptrunc %e0 : f32 to bf16
+      view.store %b0, %out_view[%k0, %row] : bf16, view<[%tokens]x[%rows]xbf16>
+      scf.if %live1 {
+        %e1 = vector.extract %sums[%c1] : vector<4xf32> -> f32
+        %b1 = scalar.fptrunc %e1 : f32 to bf16
+        view.store %b1, %out_view[%k1, %row] : bf16, view<[%tokens]x[%rows]xbf16>
+      }
+      scf.if %live2 {
+        %e2 = vector.extract %sums[%c2] : vector<4xf32> -> f32
+        %b2 = scalar.fptrunc %e2 : f32 to bf16
+        view.store %b2, %out_view[%k2, %row] : bf16, view<[%tokens]x[%rows]xbf16>
+      }
+      scf.if %live3 {
+        %e3 = vector.extract %sums[%c3] : vector<4xf32> -> f32
+        %b3 = scalar.fptrunc %e3 : f32 to bf16
+        view.store %b3, %out_view[%k3, %row] : bf16, view<[%tokens]x[%rows]xbf16>
+      }
+    }
+  }
+  kernel.return
+}

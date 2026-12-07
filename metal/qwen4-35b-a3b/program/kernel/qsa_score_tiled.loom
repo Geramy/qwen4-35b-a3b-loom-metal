@@ -1,0 +1,926 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.context_capacity : %value: index where [range(%value, 64, 1048576), multiple_of(%value, 64)]
+
+config.decl @flash_next.pool_capacity : %value: index where [range(%value, 64, 2147483584), multiple_of(%value, 64)]
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+func.decl pure @qsa_score_layout(%tokens: index, %context: index) -> (index, offset, offset) where [range(%tokens, 1, 32768), range(%context, 64, 1048576), multiple_of(%context, 64)]
+
+func.decl @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @qsa_tile_rows(%end: index, %begin: index, %capacity: index) -> (index)
+
+func.decl @flash_next_cache_origin(%rows: buffer, %row: index, %plane_origin: offset) -> (offset)
+
+func.decl @flash_next_physical_token(%rows: buffer, %row: index, %position: index) -> (index)
+
+metal.target<apple9> @qsa_score_tiled_wave32 {subgroup_size = 32}
+
+// Zero-Query-LDS 8-wave 2x2 WMMA block scorer retaining 64 pooled keys across
+// a 512-query window (17408 B LDS, 1 barrier per 64-key panel, 4x less K DRAM
+// traffic). Each wave computes 2 query phases x 2 key tiles (4 WMMAs per K=16)
+// in exact K=0..112 order (0-ULP bit-exact with the original tiled scorer) with
+// a branchless interior store fast path for fully causal sparse key panels.
+func.def inline @qsa_score_tiled_impl(%max_complete: index, %tile_rows_in: index, %query_begin_arg: index, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer) {
+
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %base_qcap, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %c4_st = index.constant 4 : index
+  %cap_blks_st = index.div %capacity, %c4_st : index
+  %stride_blks_st = index.min %cap_blks_st, %max_complete : index
+  %row_b_st = index.mul %stride_blks_st, %c4_st : index
+  %ws_i_st = index.cast %workspace_bytes : offset to index
+  %qcap_raw_st = index.div %ws_i_st, %row_b_st : index
+  %qcap_tok_st = index.min %tokens, %qcap_raw_st : index
+  %query_capacity = index.min %qcap_tok_st, %tile_rows_in : index
+  %pool = config.get @flash_next.pool_capacity : index
+  %spans = config.get @flash_next.span_capacity : index
+  %live_span_value = func.call @flash_next_span_count(%epoch) : (buffer) -> (index)
+  %live_spans = index.assume %live_span_value [range(%live_span_value, 0, %spans)] : index
+  %span_worker = kernel.workgroup.id<z> : index
+  %span_workers = kernel.workgroup.count<z> : index
+  scf.for %span = [%span_worker to %live_spans step %span_workers] {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c2 = index.constant 2 : index
+    %c4 = index.constant 4 : index
+    %c8 = index.constant 8 : index
+    %c16 = index.constant 16 : index
+    %c32 = index.constant 32 : index
+    %group_queries = index.constant 512 : index
+    %matrix_width = index.constant 16 : index
+    %key_tile = index.constant 64 : index
+    %channels = index.constant 128 : index
+    %budget = index.constant 512 : index
+    %header_bytes = index.constant 12 : offset
+    %record_bytes = index.constant 24 : offset
+    %record_relative = index.scale %span, %record_bytes : index, offset -> offset
+    %record_origin = index.add %header_bytes, %record_relative : offset
+    %record = buffer.view %epoch[%record_origin] : buffer -> view<6xi32>
+    %length_word = view.load %record[0] : view<6xi32> -> i32
+    %position_word = view.load %record[1] : view<6xi32> -> i32
+    %begin_word = view.load %record[2] : view<6xi32> -> i32
+    %row_word = view.load %record[3] : view<6xi32> -> i32
+    %length_value = index.cast %length_word : i32 to index
+    %length = index.assume %length_value [range(%length_value, 1, %tokens)] : index
+    %span_begin_value = index.cast %begin_word : i32 to index
+    %span_begin = index.assume %span_begin_value [range(%span_begin_value, 0, %tokens)] : index
+    %span_end_value = index.add %span_begin, %length : index
+    %span_end = index.assume %span_end_value [range(%span_end_value, 1, %tokens)] : index
+    %first_value = index.cast %position_word : i32 to index
+    %first = index.assume %first_value [range(%first_value, 0, %capacity)] : index
+    %row_value = index.cast %row_word : i32 to index
+    %resident_row = index.assume %row_value [range(%row_value, 0, 2147483647)] : index
+    %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
+    %query_worker = kernel.workgroup.id<y> : index
+    %query_workers = kernel.workgroup.count<y> : index
+    %query_round = index.constant 511 : index
+    %first_row = func.call pure @qsa_tile_rows(%span_begin, %query_begin, %query_capacity) : (index, index, index) -> (index)
+    %last_row = func.call pure @qsa_tile_rows(%span_end, %query_begin, %query_capacity) : (index, index, index) -> (index)
+    %first_group = index.div %first_row, %group_queries : index
+    %first_owned = index.add %first_group, %query_worker : index
+    %rounded_queries = index.add %last_row, %query_round : index
+    %query_groups = index.div %rounded_queries, %group_queries : index
+    scf.for %query_group = [%first_owned to %query_groups step %query_workers] {
+      %group_begin = index.madd %query_group, %group_queries, %query_begin : index
+      %group_end = index.add %group_begin, %group_queries : index
+      %earlier_begin = index.cmp ult, %group_begin, %span_begin : index
+      %intersection_begin = scf.select %earlier_begin, %span_begin, %group_begin : index
+      %earlier_end = index.cmp ult, %group_end, %span_end : index
+      %span_intersection_end = scf.select %earlier_end, %group_end, %span_end : index
+      %cohort_end = index.add %query_begin, %query_capacity : index
+      %before_cohort_end = index.cmp ult, %span_intersection_end, %cohort_end : index
+      %intersection_end = scf.select %before_cohort_end, %span_intersection_end, %cohort_end : index
+      %overlaps = index.cmp ult, %intersection_begin, %intersection_end : index
+      scf.if %overlaps {
+        %relative_begin_sp = index.sub %intersection_begin, %span_begin : index
+        %first_pos_in = index.add %first, %relative_begin_sp : index
+        %first_vis_val = index.add %first_pos_in, %c1 : index
+        %first_vis = index.assume %first_vis_val [range(%first_vis_val, 1, %capacity)] : index
+        %first_complete = index.div %first_vis, %c4 : index
+
+        %relative_end = index.sub %intersection_end, %span_begin : index
+        %visible_end_value = index.add %first, %relative_end : index
+        %visible_end = index.assume %visible_end_value [range(%visible_end_value, 1, %capacity)] : index
+        %complete_value = index.div %visible_end, %c4 : index
+        %blocks = index.min %cap_blks_st, %max_complete : index
+        %complete = index.assume %complete_value [range(%complete_value, 0, %blocks)] : index
+        %sparse_lo = index.cmp ugt, %complete, %budget : index
+        %sparse_hi = index.cmp ule, %first_complete, %max_complete : index
+        %sparse = scalar.andi %sparse_lo, %sparse_hi : i1
+        %key_worker = kernel.workgroup.id<x> : index
+        %key_workers = kernel.workgroup.count<x> : index
+        %key_round = index.constant 63 : index
+        %rounded_keys = index.add %complete, %key_round : index
+        %key_groups = index.div %rounded_keys, %key_tile : index
+        scf.for %key_group = [%key_worker to %key_groups step %key_workers] {
+          %key_begin = index.mul %key_group, %key_tile : index
+          %causal = index.cmp ult, %key_begin, %complete : index
+          %active = scalar.andi %sparse, %causal : i1
+          scf.if %active {
+            %origin = index.constant 0 : offset
+            %query_view = buffer.view %queries[%origin] : buffer -> view<[%tokens]x4x128xbf16>
+            %cache_origin = func.call @flash_next_cache_origin(%rows, %resident_row, %index_origin) : (buffer, index, offset) -> (offset)
+            %physical_blocks = index.div %pool, %c4 : index
+            %key_view = buffer.view %arena[%cache_origin] : buffer -> view<[%physical_blocks]x128xbf16>
+            %outputs = buffer.view %scores[%origin] : buffer -> view<[%query_capacity]x[%blocks]xf32>
+            %shared_bytes = index.constant 17408 : offset
+            %shared = buffer.alloca<workgroup> align(16) %shared_bytes : buffer
+            %keys = buffer.view %shared[%origin] : buffer -> view<64x136xbf16>
+            %key_layout = encoding.layout.strided [1, 136] : encoding<layout>
+            %key_transpose = buffer.view %shared[%origin] : buffer -> view<128x64xbf16, %key_layout>
+            %thread = kernel.workitem.id<x> : index
+            %lane = kernel.subgroup.lane.id : index
+            %wave = kernel.subgroup.id : index
+            %stage_row = index.div %thread, %c8 : index
+            %stage_packet = index.rem %thread, %c8 : index
+            %stage_channel = index.mul %stage_packet, %matrix_width : index
+            %padding = vector.splatf 0.0 : vector<16xbf16>
+            scf.for %round = [%c0 to %c2 step %c1] unroll {
+              %tile_row = index.madd %round, %c32, %stage_row : index
+              %block = index.add %key_begin, %tile_row : index
+              %valid = index.cmp ult, %block, %complete : index
+              %packet = scf.if %valid -> (vector<16xbf16>) {
+                %logical_value = index.mul %block, %c4 : index
+                %logical = index.assume %logical_value [lt(%logical_value, %capacity)] : index
+                %physical_token = func.call @flash_next_physical_token(%rows, %resident_row, %logical) : (buffer, index, index) -> (index)
+                %physical = index.div %physical_token, %c4 : index
+                %loaded = vector.load %key_view[%physical, %stage_channel] : view<[%physical_blocks]x128xbf16> -> vector<16xbf16>
+                scf.yield %loaded : vector<16xbf16>
+              } else {
+                scf.yield %padding : vector<16xbf16>
+              }
+              vector.store %packet, %keys[%tile_row, %stage_channel] : vector<16xbf16>, view<64x136xbf16>
+            }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %w_key = index.rem %wave, %c2 : index
+            %w_q = index.div %wave, %c2 : index
+            %col0 = index.mul %w_key, %c32 : index
+            %col1 = index.add %col0, %c16 : index
+            %lane_row = index.rem %lane, %matrix_width : index
+            %q_slot = index.div %lane_row, %c4 : index
+            %q_head = index.rem %lane_row, %c4 : index
+            %initial_values = vector.splatf 0.0 : vector<8xf32>
+            %initial = vector.fragment<init> %initial_values shape [%matrix_width, %matrix_width] : vector<8xf32>
+            %relative_begin_value = index.sub %intersection_begin, %group_begin : index
+            %relative_begin = index.assume %relative_begin_value [range(%relative_begin_value, 0, 511)] : index
+            %first_phase_group = index.div %relative_begin, %c32 : index
+            %first_base = index.mul %first_phase_group, %c32 : index
+            %w_q_off = index.mul %w_q, %c8 : index
+            %first_phase = index.add %first_base, %w_q_off : index
+            %phase_end_value = index.sub %intersection_end, %group_begin : index
+            %phase_end = index.assume %phase_end_value [range(%phase_end_value, 1, 512)] : index
+            %lane_column = index.rem %lane, %matrix_width : index
+            %rel_k0 = index.add %col0, %lane_column : index
+            %rel_k1 = index.add %col1, %lane_column : index
+            %blk0_val = index.add %key_begin, %rel_k0 : index
+            %blk1_val = index.add %key_begin, %rel_k1 : index
+            %leader = index.cmp ult, %lane, %matrix_width : index
+            %head_partner = scalar.constant 16 : i32
+            %wave_width = scalar.constant 32 : i32
+
+            %key_panel_end = index.add %key_begin, %key_tile : index
+            %all_keys_causal = index.cmp ule, %key_panel_end, %first_complete : index
+            %all_q_sparse = index.cmp ugt, %first_complete, %budget : index
+            %all_q_short = index.cmp ule, %complete, %max_complete : index
+            %all_q_in_band = scalar.andi %all_q_sparse, %all_q_short : i1
+            %interior_keys = scalar.andi %all_keys_causal, %all_q_in_band : i1
+
+            scf.for %phase = [%first_phase to %phase_end step %c32] {
+              %pb0 = index.add %group_begin, %phase : index
+              %pb1 = index.add %pb0, %c4 : index
+              %pb_end = index.add %pb0, %c8 : index
+              %qt0 = index.add %pb0, %q_slot : index
+              %qt1 = index.add %pb1, %q_slot : index
+              %a0 = index.cmp uge, %qt0, %intersection_begin : index
+              %b0 = index.cmp ult, %qt0, %intersection_end : index
+              %v0 = scalar.andi %a0, %b0 : i1
+              %st0_v = scf.select %v0, %qt0, %c0 : index
+              %st0 = index.assume %st0_v [range(%st0_v, 0, 32767), lt(%st0_v, %tokens)] : index
+              %a1 = index.cmp uge, %qt1, %intersection_begin : index
+              %b1 = index.cmp ult, %qt1, %intersection_end : index
+              %v1 = scalar.andi %a1, %b1 : i1
+              %st1_v = scf.select %v1, %qt1, %c0 : index
+              %st1 = index.assume %st1_v [range(%st1_v, 0, 32767), lt(%st1_v, %tokens)] : index
+              %p00, %p01, %p10, %p11 = scf.for %channel = [%c0 to %channels step %matrix_width](%c00 = %initial : vector<8xf32>, %c01 = %initial : vector<8xf32>, %c10 = %initial : vector<8xf32>, %c11 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+                %qp0 = vector.load %query_view[%st0, %q_head, %channel] : view<[%tokens]x4x128xbf16> -> vector<16xbf16>
+                %qp1 = vector.load %query_view[%st1, %q_head, %channel] : view<[%tokens]x4x128xbf16> -> vector<16xbf16>
+                %qf0 = vector.fragment<lhs> %qp0 shape [%matrix_width, %matrix_width] : vector<16xbf16>
+                %qf1 = vector.fragment<lhs> %qp1 shape [%matrix_width, %matrix_width] : vector<16xbf16>
+                %kf0 = vector.fragment.load<rhs> %key_transpose[%channel, %col0] shape [%matrix_width, %matrix_width] : view<128x64xbf16, %key_layout> -> vector<16xbf16>
+                %kf1 = vector.fragment.load<rhs> %key_transpose[%channel, %col1] shape [%matrix_width, %matrix_width] : view<128x64xbf16, %key_layout> -> vector<16xbf16>
+                %n00 = vector.mma %qf0, %kf0, %c00 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+                %n01 = vector.mma %qf0, %kf1, %c01 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+                %n10 = vector.mma %qf1, %kf0, %c10 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+                %n11 = vector.mma %qf1, %kf1, %c11 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+                scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+              }
+              %pos00 = vector.maxnumf %p00, %initial_values : vector<8xf32>
+              %pos01 = vector.maxnumf %p01, %initial_values : vector<8xf32>
+              %pos10 = vector.maxnumf %p10, %initial_values : vector<8xf32>
+              %pos11 = vector.maxnumf %p11, %initial_values : vector<8xf32>
+
+              %full_lo = index.cmp uge, %pb0, %intersection_begin : index
+              %full_hi = index.cmp ule, %pb_end, %intersection_end : index
+              %full_q = scalar.andi %full_lo, %full_hi : i1
+              %fast_store = scalar.andi %interior_keys, %full_q : i1
+              scf.if %fast_store {
+                %b0_ok = index.assume %blk0_val [ge(%blk0_val, 0), lt(%blk0_val, %blocks)] : index
+                %b1_ok = index.assume %blk1_val [ge(%blk1_val, 0), lt(%blk1_val, %blocks)] : index
+                scf.for %query = [%c0 to %c4 step %c1] unroll {
+                  %even = index.mul %query, %c2 : index
+                  %odd = index.add %even, %c1 : index
+                  %e00 = vector.extract %pos00[%even] : vector<8xf32> -> f32
+                  %o00 = vector.extract %pos00[%odd] : vector<8xf32> -> f32
+                  %pr00 = scalar.addf %e00, %o00 : f32
+                  %x00, %u00 = kernel.subgroup.shuffle<xor> %pr00, %head_partner, %wave_width : f32, i32, i32
+                  %sc00 = scalar.addf %pr00, %x00 : f32
+                  %e01 = vector.extract %pos01[%even] : vector<8xf32> -> f32
+                  %o01 = vector.extract %pos01[%odd] : vector<8xf32> -> f32
+                  %pr01 = scalar.addf %e01, %o01 : f32
+                  %x01, %u01 = kernel.subgroup.shuffle<xor> %pr01, %head_partner, %wave_width : f32, i32, i32
+                  %sc01 = scalar.addf %pr01, %x01 : f32
+                  %e10 = vector.extract %pos10[%even] : vector<8xf32> -> f32
+                  %o10 = vector.extract %pos10[%odd] : vector<8xf32> -> f32
+                  %pr10 = scalar.addf %e10, %o10 : f32
+                  %x10, %u10 = kernel.subgroup.shuffle<xor> %pr10, %head_partner, %wave_width : f32, i32, i32
+                  %sc10 = scalar.addf %pr10, %x10 : f32
+                  %e11 = vector.extract %pos11[%even] : vector<8xf32> -> f32
+                  %o11 = vector.extract %pos11[%odd] : vector<8xf32> -> f32
+                  %pr11 = scalar.addf %e11, %o11 : f32
+                  %x11, %u11 = kernel.subgroup.shuffle<xor> %pr11, %head_partner, %wave_width : f32, i32, i32
+                  %sc11 = scalar.addf %pr11, %x11 : f32
+                  scf.if %leader {
+                    %t0 = index.add %pb0, %query : index
+                    %t1 = index.add %pb1, %query : index
+                    %rq0_v = index.sub %t0, %query_begin : index
+                    %rq1_v = index.sub %t1, %query_begin : index
+                    %rq0 = index.assume %rq0_v [ge(%rq0_v, 0), lt(%rq0_v, %query_capacity)] : index
+                    %rq1 = index.assume %rq1_v [ge(%rq1_v, 0), lt(%rq1_v, %query_capacity)] : index
+                    view.store %sc00, %outputs[%rq0, %b0_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    view.store %sc01, %outputs[%rq0, %b1_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    view.store %sc10, %outputs[%rq1, %b0_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    view.store %sc11, %outputs[%rq1, %b1_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                  }
+                }
+              } else {
+                scf.for %query = [%c0 to %c4 step %c1] unroll {
+                  %even = index.mul %query, %c2 : index
+                  %odd = index.add %even, %c1 : index
+                  %e00 = vector.extract %pos00[%even] : vector<8xf32> -> f32
+                  %o00 = vector.extract %pos00[%odd] : vector<8xf32> -> f32
+                  %pr00 = scalar.addf %e00, %o00 : f32
+                  %x00, %u00 = kernel.subgroup.shuffle<xor> %pr00, %head_partner, %wave_width : f32, i32, i32
+                  %sc00 = scalar.addf %pr00, %x00 : f32
+                  %e01 = vector.extract %pos01[%even] : vector<8xf32> -> f32
+                  %o01 = vector.extract %pos01[%odd] : vector<8xf32> -> f32
+                  %pr01 = scalar.addf %e01, %o01 : f32
+                  %x01, %u01 = kernel.subgroup.shuffle<xor> %pr01, %head_partner, %wave_width : f32, i32, i32
+                  %sc01 = scalar.addf %pr01, %x01 : f32
+                  %e10 = vector.extract %pos10[%even] : vector<8xf32> -> f32
+                  %o10 = vector.extract %pos10[%odd] : vector<8xf32> -> f32
+                  %pr10 = scalar.addf %e10, %o10 : f32
+                  %x10, %u10 = kernel.subgroup.shuffle<xor> %pr10, %head_partner, %wave_width : f32, i32, i32
+                  %sc10 = scalar.addf %pr10, %x10 : f32
+                  %e11 = vector.extract %pos11[%even] : vector<8xf32> -> f32
+                  %o11 = vector.extract %pos11[%odd] : vector<8xf32> -> f32
+                  %pr11 = scalar.addf %e11, %o11 : f32
+                  %x11, %u11 = kernel.subgroup.shuffle<xor> %pr11, %head_partner, %wave_width : f32, i32, i32
+                  %sc11 = scalar.addf %pr11, %x11 : f32
+
+                  %tok0 = index.add %pb0, %query : index
+                  %as0 = index.cmp uge, %tok0, %intersection_begin : index
+                  %bs0 = index.cmp ult, %tok0, %intersection_end : index
+                  %lq0 = scalar.andi %as0, %bs0 : i1
+                  %pub0 = scalar.andi %leader, %lq0 : i1
+                  scf.if %pub0 {
+                    %rt0 = index.sub %tok0, %span_begin : index
+                    %p0 = index.add %first, %rt0 : index
+                    %vis0_v = index.add %p0, %c1 : index
+                    %vis0 = index.assume %vis0_v [range(%vis0_v, 1, %capacity)] : index
+                    %qc0_v = index.div %vis0, %c4 : index
+                    %qc0 = index.assume %qc0_v [range(%qc0_v, 0, %blocks)] : index
+                    %qs0_lo = index.cmp ugt, %qc0, %budget : index
+                    %qs0_hi = index.cmp ule, %qc0, %max_complete : index
+                    %qs0 = scalar.andi %qs0_lo, %qs0_hi : i1
+                    %rq0_v = index.sub %tok0, %query_begin : index
+                    %rq0 = index.assume %rq0_v [ge(%rq0_v, 0), lt(%rq0_v, %query_capacity)] : index
+                    %kv00 = index.cmp ult, %blk0_val, %qc0 : index
+                    %lk00 = scalar.andi %qs0, %kv00 : i1
+                    scf.if %lk00 {
+                      %b0_ok = index.assume %blk0_val [ge(%blk0_val, 0), lt(%blk0_val, %blocks)] : index
+                      view.store %sc00, %outputs[%rq0, %b0_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    }
+                    %kv01 = index.cmp ult, %blk1_val, %qc0 : index
+                    %lk01 = scalar.andi %qs0, %kv01 : i1
+                    scf.if %lk01 {
+                      %b1_ok = index.assume %blk1_val [ge(%blk1_val, 0), lt(%blk1_val, %blocks)] : index
+                      view.store %sc01, %outputs[%rq0, %b1_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    }
+                  }
+
+                  %tok1 = index.add %pb1, %query : index
+                  %as1 = index.cmp uge, %tok1, %intersection_begin : index
+                  %bs1 = index.cmp ult, %tok1, %intersection_end : index
+                  %lq1 = scalar.andi %as1, %bs1 : i1
+                  %pub1 = scalar.andi %leader, %lq1 : i1
+                  scf.if %pub1 {
+                    %rt1 = index.sub %tok1, %span_begin : index
+                    %p1 = index.add %first, %rt1 : index
+                    %vis1_v = index.add %p1, %c1 : index
+                    %vis1 = index.assume %vis1_v [range(%vis1_v, 1, %capacity)] : index
+                    %qc1_v = index.div %vis1, %c4 : index
+                    %qc1 = index.assume %qc1_v [range(%qc1_v, 0, %blocks)] : index
+                    %qs1_lo = index.cmp ugt, %qc1, %budget : index
+                    %qs1_hi = index.cmp ule, %qc1, %max_complete : index
+                    %qs1 = scalar.andi %qs1_lo, %qs1_hi : i1
+                    %rq1_v = index.sub %tok1, %query_begin : index
+                    %rq1 = index.assume %rq1_v [ge(%rq1_v, 0), lt(%rq1_v, %query_capacity)] : index
+                    %kv10 = index.cmp ult, %blk0_val, %qc1 : index
+                    %lk10 = scalar.andi %qs1, %kv10 : i1
+                    scf.if %lk10 {
+                      %b0_ok = index.assume %blk0_val [ge(%blk0_val, 0), lt(%blk0_val, %blocks)] : index
+                      view.store %sc10, %outputs[%rq1, %b0_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    }
+                    %kv11 = index.cmp ult, %blk1_val, %qc1 : index
+                    %lk11 = scalar.andi %qs1, %kv11 : i1
+                    scf.if %lk11 {
+                      %b1_ok = index.assume %blk1_val [ge(%blk1_val, 0), lt(%blk1_val, %blocks)] : index
+                      view.store %sc11, %outputs[%rq1, %b1_ok] : f32, view<[%query_capacity]x[%blocks]xf32>
+                    }
+                  }
+                }
+              }
+            }
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          }
+        }
+      }
+    }
+  }
+    func.return
+}
+
+kernel.def target(@qsa_score_tiled_wave32) @qsa_score_tiled(%tile_rows_arg: index) {
+  %tokens = config.get @flash_next.token_count : index
+  %tile_rows = index.assume %tile_rows_arg [range(%tile_rows_arg, 0, %tokens)] : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %spans = config.get @flash_next.span_capacity : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %group_queries = index.constant 512 : index
+  %round_queries = index.sub %group_queries, %c1 : index
+  %key_tile = index.constant 64 : index
+  %round_keys = index.constant 63 : index
+  %blocks = index.div %capacity, %c4 : index
+  %rounded_blocks = index.add %blocks, %round_keys : index
+  %key_groups = index.div %rounded_blocks, %key_tile : index
+  %rounded_queries = index.add %tile_rows, %round_queries : index
+  %query_groups = index.div %rounded_queries, %group_queries : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 32 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %span_limit = index.constant 16 : index
+  %span_capacity = index.min %spans, %span_limit : index
+  %span_workers = index.min %span_capacity, %tile_rows : index
+  %span_divisor = index.max %span_workers, %c1 : index
+  %query_budget = index.div %budget, %span_divisor : index
+  %query_workers = index.min %query_groups, %query_budget : index
+  %row_workers = index.mul %span_workers, %query_workers : index
+  %owners = index.max %row_workers, %c1 : index
+  %key_budget = index.div %budget, %owners : index
+  %key_workers = index.min %key_groups, %key_budget : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%key_workers, %query_workers, %span_workers) workgroup_size(%threads, %c1, %c1) : index
+} launch(%query_begin_arg: index, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer) {
+  %c262144_f = index.constant 262144 : index
+  %tok_f = config.get @flash_next.token_count : index
+  func.call @qsa_score_tiled_impl(%c262144_f, %tok_f, %query_begin_arg, %index_origin, %epoch, %mapping, %rows, %queries, %arena, %scores) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@qsa_score_tiled_wave32) @qsa_score_tiled_short(%tile_rows_arg: index) {
+  %tokens = config.get @flash_next.token_count : index
+  %tile_rows = index.assume %tile_rows_arg [range(%tile_rows_arg, 0, %tokens)] : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %spans = config.get @flash_next.span_capacity : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %group_queries = index.constant 512 : index
+  %round_queries = index.sub %group_queries, %c1 : index
+  %key_tile = index.constant 64 : index
+  %round_keys = index.constant 63 : index
+  %c16384_cfg = index.constant 16384 : index
+  %blocks_cap = index.div %capacity, %c4 : index
+  %blocks = index.min %blocks_cap, %c16384_cfg : index
+  %rounded_blocks = index.add %blocks, %round_keys : index
+  %key_groups = index.div %rounded_blocks, %key_tile : index
+  %rounded_queries = index.add %tile_rows, %round_queries : index
+  %query_groups = index.div %rounded_queries, %group_queries : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 32 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %span_limit = index.constant 16 : index
+  %span_capacity = index.min %spans, %span_limit : index
+  %span_workers = index.min %span_capacity, %tile_rows : index
+  %span_divisor = index.max %span_workers, %c1 : index
+  %query_budget = index.div %budget, %span_divisor : index
+  %query_workers = index.min %query_groups, %query_budget : index
+  %row_workers = index.mul %span_workers, %query_workers : index
+  %owners = index.max %row_workers, %c1 : index
+  %key_budget = index.div %budget, %owners : index
+  %key_workers = index.min %key_groups, %key_budget : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%key_workers, %query_workers, %span_workers) workgroup_size(%threads, %c1, %c1) : index
+} launch(%tile_rows_in: index, %query_begin_arg: index, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer) {
+  %c16384 = index.constant 16384 : index
+  func.call @qsa_score_tiled_impl(%c16384, %tile_rows_in, %query_begin_arg, %index_origin, %epoch, %mapping, %rows, %queries, %arena, %scores) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+
+kernel.def target(@qsa_score_tiled_wave32) @qsa_score_regq(%tile_rows_arg: index) {
+  %tokens = config.get @flash_next.token_count : index
+  %tile_rows = index.assume %tile_rows_arg [range(%tile_rows_arg, 0, %tokens)] : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %spans = config.get @flash_next.span_capacity : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %key_tile = index.constant 64 : index
+  %round_keys = index.constant 63 : index
+  %blocks = index.div %capacity, %c4 : index
+  %rounded_blocks = index.add %blocks, %round_keys : index
+  %key_groups = index.div %rounded_blocks, %key_tile : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 8 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %has_rows = index.cmp ugt, %tile_rows, %c0 : index
+  %multi_span = index.cmp ugt, %tile_rows, %c8 : index
+  %c4_spans = index.min %spans, %c4 : index
+  %active_spans = scf.select %multi_span, %c4_spans, %c1 : index
+  %span_workers = scf.select %has_rows, %active_spans, %c0 : index
+  %span_divisor = index.max %span_workers, %c1 : index
+  %key_budget = index.div %budget, %span_divisor : index
+  %key_workers = index.min %key_groups, %key_budget : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%key_workers, %c1, %span_workers) workgroup_size(%threads, %c1, %c1) : index
+} launch(%query_begin_arg: index, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %queries: buffer, %arena: buffer, %scores: buffer, %gmax_buf: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %capacity = config.get @flash_next.context_capacity : index
+  %query_capacity, %output_bytes, %workspace_bytes = func.call pure @qsa_score_layout(%tokens, %capacity) : (index, index) -> (index, offset, offset)
+  %pool = config.get @flash_next.pool_capacity : index
+  %spans = config.get @flash_next.span_capacity : index
+  %live_span_value = func.call @flash_next_span_count(%epoch) : (buffer) -> (index)
+  %live_spans = index.assume %live_span_value [range(%live_span_value, 0, %spans)] : index
+  %span_worker = kernel.workgroup.id<z> : index
+  %span_workers = kernel.workgroup.count<z> : index
+  %query_begin = index.assume %query_begin_arg [range(%query_begin_arg, 0, %tokens)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
+  %c80 = index.constant 80 : index
+  %c96 = index.constant 96 : index
+  %c112 = index.constant 112 : index
+  %c128 = index.constant 128 : index
+  %key_tile = index.constant 64 : index
+  %budget = index.constant 512 : index
+  %origin = index.constant 0 : offset
+  %query_view = buffer.view %queries[%origin] : buffer -> view<[%tokens]x4x128xbf16>
+  %blocks = index.div %capacity, %c4 : index
+  %physical_blocks = index.div %pool, %c4 : index
+  %outputs = buffer.view %scores[%origin] : buffer -> view<[%query_capacity]x[%blocks]xf32>
+  %gblocks = index.div %blocks, %c8 : index
+  %gmax_out = buffer.view %gmax_buf[%origin] : buffer -> view<32x[%gblocks]xf32>
+  %c8192_gm = index.constant 8192 : index
+
+  %shared_bytes = index.constant 17408 : offset
+  %shared = buffer.alloca<workgroup> align(16) %shared_bytes : buffer
+  %keys = buffer.view %shared[%origin] : buffer -> view<64x136xbf16>
+  %key_layout = encoding.layout.strided [1, 136] : encoding<layout>
+  %key_transpose = buffer.view %shared[%origin] : buffer -> view<128x64xbf16, %key_layout>
+
+  %thread = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %stage_row = index.div %thread, %c8 : index
+  %stage_packet = index.rem %thread, %c8 : index
+  %stage_channel = index.mul %stage_packet, %c16 : index
+  %padding = vector.splatf 0.0 : vector<16xbf16>
+  %initial_values = vector.splatf 0.0 : vector<8xf32>
+  %initial = vector.fragment<init> %initial_values shape [%c16, %c16] : vector<8xf32>
+  %column = index.mul %wave, %c16 : index
+  %lane_column = index.rem %lane, %c16 : index
+  %relative_key = index.add %column, %lane_column : index
+  %leader = index.cmp ult, %lane, %c16 : index
+  %head_partner = scalar.constant 16 : i32
+  %wave_width = scalar.constant 32 : i32
+  %r_q = index.rem %lane, %c16 : index
+  %q_slot = index.div %r_q, %c4 : index
+  %q_head = index.rem %r_q, %c4 : index
+
+  scf.for %span = [%span_worker to %live_spans step %span_workers] {
+    %header_bytes = index.constant 12 : offset
+    %record_bytes = index.constant 24 : offset
+    %record_relative = index.scale %span, %record_bytes : index, offset -> offset
+    %record_origin = index.add %header_bytes, %record_relative : offset
+    %record = buffer.view %epoch[%record_origin] : buffer -> view<6xi32>
+    %length_word = view.load %record[0] : view<6xi32> -> i32
+    %position_word = view.load %record[1] : view<6xi32> -> i32
+    %begin_word = view.load %record[2] : view<6xi32> -> i32
+    %row_word = view.load %record[3] : view<6xi32> -> i32
+    %length_value = index.cast %length_word : i32 to index
+    %length = index.assume %length_value [range(%length_value, 1, %tokens)] : index
+    %span_begin_value = index.cast %begin_word : i32 to index
+    %span_begin = index.assume %span_begin_value [range(%span_begin_value, 0, %tokens)] : index
+    %span_end_value = index.add %span_begin, %length : index
+    %span_end = index.assume %span_end_value [range(%span_end_value, 1, %tokens)] : index
+    %first_value = index.cast %position_word : i32 to index
+    %first = index.assume %first_value [range(%first_value, 0, %capacity)] : index
+    %row_value = index.cast %row_word : i32 to index
+    %resident_row = index.assume %row_value [range(%row_value, 0, 2147483647)] : index
+    %cohort_end = index.add %query_begin, %query_capacity : index
+    %ib = index.max %span_begin, %query_begin : index
+    %ie = index.min %span_end, %cohort_end : index
+    %overlaps = index.cmp ult, %ib, %ie : index
+    scf.if %overlaps {
+      %rel_end = index.sub %ie, %span_begin : index
+      %vis_end_v = index.add %first, %rel_end : index
+      %vis_end = index.assume %vis_end_v [range(%vis_end_v, 1, %capacity)] : index
+      %complete_v = index.div %vis_end, %c4 : index
+      %complete = index.assume %complete_v [range(%complete_v, 0, %blocks)] : index
+      %sparse = index.cmp ugt, %complete, %budget : index
+      scf.if %sparse {
+        %cache_origin = func.call @flash_next_cache_origin(%rows, %resident_row, %index_origin) : (buffer, index, offset) -> (offset)
+        %key_view = buffer.view %arena[%cache_origin] : buffer -> view<[%physical_blocks]x128xbf16>
+        %key_worker = kernel.workgroup.id<x> : index
+        %key_workers = kernel.workgroup.count<x> : index
+        %key_round = index.constant 63 : index
+        %rounded_keys = index.add %complete, %key_round : index
+        %key_groups = index.div %rounded_keys, %key_tile : index
+        %do_gmax = index.cmp ugt, %complete, %c8192_gm : index
+
+        %p1_beg = index.add %ib, %c4 : index
+        %has_p1 = index.cmp ult, %p1_beg, %ie : index
+        %q0_tok = index.add %ib, %q_slot : index
+        %q0_live = index.cmp ult, %q0_tok, %ie : index
+        %q0_safe = scf.select %q0_live, %q0_tok, %ib : index
+        %q0_bt = index.assume %q0_safe [range(%q0_safe, 0, 32767), lt(%q0_safe, %tokens)] : index
+        %q1_tok = index.add %p1_beg, %q_slot : index
+        %q1_live = index.cmp ult, %q1_tok, %ie : index
+        %q1_safe = scf.select %q1_live, %q1_tok, %ib : index
+        %q1_bt = index.assume %q1_safe [range(%q1_safe, 0, 32767), lt(%q1_safe, %tokens)] : index
+
+        scf.for %key_group = [%key_worker to %key_groups step %key_workers] {
+          %key_begin = index.mul %key_group, %key_tile : index
+          %pb_b1 = index.add %key_begin, %c16 : index
+          %pb_b2 = index.add %key_begin, %c32 : index
+          %pb_b3 = index.add %key_begin, %c48 : index
+          %pv1 = index.cmp ult, %pb_b1, %complete : index
+          %pv2 = index.cmp ult, %pb_b2, %complete : index
+          %pv3 = index.cmp ult, %pb_b3, %complete : index
+          %s_b1 = scf.select %pv1, %pb_b1, %key_begin : index
+          %s_b2 = scf.select %pv2, %pb_b2, %key_begin : index
+          %s_b3 = scf.select %pv3, %pb_b3, %key_begin : index
+          %lp0 = index.mul %key_begin, %c4 : index
+          %lp1 = index.mul %s_b1, %c4 : index
+          %lp2 = index.mul %s_b2, %c4 : index
+          %lp3 = index.mul %s_b3, %c4 : index
+          %pt0 = func.call @flash_next_physical_token(%rows, %resident_row, %lp0) : (buffer, index, index) -> (index)
+          %pt1 = func.call @flash_next_physical_token(%rows, %resident_row, %lp1) : (buffer, index, index) -> (index)
+          %pt2 = func.call @flash_next_physical_token(%rows, %resident_row, %lp2) : (buffer, index, index) -> (index)
+          %pt3 = func.call @flash_next_physical_token(%rows, %resident_row, %lp3) : (buffer, index, index) -> (index)
+          %pp0 = index.div %pt0, %c4 : index
+          %pp1 = index.div %pt1, %c4 : index
+          %pp2 = index.div %pt2, %c4 : index
+          %pp3 = index.div %pt3, %c4 : index
+
+          %bk0 = index.add %key_begin, %stage_row : index
+          %bk1 = index.add %pb_b1, %stage_row : index
+          %bk2 = index.add %pb_b2, %stage_row : index
+          %bk3 = index.add %pb_b3, %stage_row : index
+          %vl0 = index.cmp ult, %bk0, %complete : index
+          %vl1 = index.cmp ult, %bk1, %complete : index
+          %vl2 = index.cmp ult, %bk2, %complete : index
+          %vl3 = index.cmp ult, %bk3, %complete : index
+          %sr0 = scf.select %vl0, %stage_row, %c0 : index
+          %sr1 = scf.select %vl1, %stage_row, %c0 : index
+          %sr2 = scf.select %vl2, %stage_row, %c0 : index
+          %sr3 = scf.select %vl3, %stage_row, %c0 : index
+          %pk0_i = index.add %pp0, %sr0 : index
+          %pk1_i = index.add %pp1, %sr1 : index
+          %pk2_i = index.add %pp2, %sr2 : index
+          %pk3_i = index.add %pp3, %sr3 : index
+          %pk0 = index.assume %pk0_i [lt(%pk0_i, %physical_blocks)] : index
+          %pk1 = index.assume %pk1_i [lt(%pk1_i, %physical_blocks)] : index
+          %pk2 = index.assume %pk2_i [lt(%pk2_i, %physical_blocks)] : index
+          %pk3 = index.assume %pk3_i [lt(%pk3_i, %physical_blocks)] : index
+          %kl0 = vector.load %key_view[%pk0, %stage_channel] : view<[%physical_blocks]x128xbf16> -> vector<16xbf16>
+          %kl1 = vector.load %key_view[%pk1, %stage_channel] : view<[%physical_blocks]x128xbf16> -> vector<16xbf16>
+          %kl2 = vector.load %key_view[%pk2, %stage_channel] : view<[%physical_blocks]x128xbf16> -> vector<16xbf16>
+          %kl3 = vector.load %key_view[%pk3, %stage_channel] : view<[%physical_blocks]x128xbf16> -> vector<16xbf16>
+          %m0 = vector.splat %vl0 : vector<16xi1>
+          %m1 = vector.splat %vl1 : vector<16xi1>
+          %m2 = vector.splat %vl2 : vector<16xi1>
+          %m3 = vector.splat %vl3 : vector<16xi1>
+          %ks0 = vector.select %m0, %kl0, %padding : vector<16xbf16>
+          %ks1 = vector.select %m1, %kl1, %padding : vector<16xbf16>
+          %ks2 = vector.select %m2, %kl2, %padding : vector<16xbf16>
+          %ks3 = vector.select %m3, %kl3, %padding : vector<16xbf16>
+          %tr1 = index.add %stage_row, %c16 : index
+          %tr2 = index.add %stage_row, %c32 : index
+          %tr3 = index.add %stage_row, %c48 : index
+          vector.store %ks0, %keys[%stage_row, %stage_channel] : vector<16xbf16>, view<64x136xbf16>
+          vector.store %ks1, %keys[%tr1, %stage_channel] : vector<16xbf16>, view<64x136xbf16>
+          vector.store %ks2, %keys[%tr2, %stage_channel] : vector<16xbf16>, view<64x136xbf16>
+          vector.store %ks3, %keys[%tr3, %stage_channel] : vector<16xbf16>, view<64x136xbf16>
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+          %block = index.add %key_begin, %relative_key : index
+          scf.if %has_p1 {
+            // Fused 2-phase (R=5..8 DFlash2): load each kf from LDS ONCE, compute BOTH acc0 & acc1!
+            %p0_acc, %p1_acc = scf.for %ch = [%c0 to %c128 step %c16](%a0 = %initial : vector<8xf32>, %a1 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) unroll {
+              %q0v = vector.load %query_view[%q0_bt, %q_head, %ch] : view<[%tokens]x4x128xbf16> -> vector<16xbf16>
+              %q1v = vector.load %query_view[%q1_bt, %q_head, %ch] : view<[%tokens]x4x128xbf16> -> vector<16xbf16>
+              %kf = vector.fragment.load<rhs> %key_transpose[%ch, %column] shape [%c16, %c16] : view<128x64xbf16, %key_layout> -> vector<16xbf16>
+              %q0f = vector.fragment<lhs> %q0v shape [%c16, %c16] : vector<16xbf16>
+              %q1f = vector.fragment<lhs> %q1v shape [%c16, %c16] : vector<16xbf16>
+              %na0 = vector.mma %q0f, %kf, %a0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+              %na1 = vector.mma %q1f, %kf, %a1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+              scf.yield %na0, %na1 : vector<8xf32>, vector<8xf32>
+            }
+            %pos0 = vector.maxnumf %p0_acc, %initial_values : vector<8xf32>
+            scf.for %q = [%c0 to %c4 step %c1] unroll {
+              %ev = index.mul %q, %c2 : index
+              %od = index.add %ev, %c1 : index
+              %p0 = vector.extract %pos0[%ev] : vector<8xf32> -> f32
+              %p1 = vector.extract %pos0[%od] : vector<8xf32> -> f32
+              %pair = scalar.addf %p0, %p1 : f32
+              %other, %ov = kernel.subgroup.shuffle<xor> %pair, %head_partner, %wave_width : f32, i32, i32
+              %score = scalar.addf %pair, %other : f32
+              %tok = index.add %ib, %q : index
+              %lq = index.cmp ult, %tok, %ie : index
+              %pub = scalar.andi %leader, %lq : i1
+              %live_k = scf.if %pub -> (i1) {
+                %rt = index.sub %tok, %span_begin : index
+                %pos = index.add %first, %rt : index
+                %vv = index.add %pos, %c1 : index
+                %vis = index.assume %vv [range(%vv, 1, %capacity)] : index
+                %qcv = index.div %vis, %c4 : index
+                %qc = index.assume %qcv [range(%qcv, 0, %blocks)] : index
+                %qs = index.cmp ugt, %qc, %budget : index
+                %kv = index.cmp ult, %block, %qc : index
+                %lk = scalar.andi %qs, %kv : i1
+                scf.if %lk {
+                  %rqv = index.sub %tok, %query_begin : index
+                  %rq = index.assume %rqv [ge(%rqv, 0), lt(%rqv, %query_capacity)] : index
+                  view.store %score, %outputs[%rq, %block] : f32, view<[%query_capacity]x[%blocks]xf32>
+                }
+                scf.yield %lk : i1
+              } else {
+                %fa_lk = scalar.constant false : i1
+                scf.yield %fa_lk : i1
+              }
+              scf.if %do_gmax {
+                %f0_gm = scalar.constant 0.0 : f32
+                %c4_gm = scalar.constant 4 : i32
+                %c2_gm = scalar.constant 2 : i32
+                %c1_gm = scalar.constant 1 : i32
+                %c8_gm = scalar.constant 8 : i32
+                %gm_val = scf.select %live_k, %score, %f0_gm : f32
+                %gm4, %gok4 = kernel.subgroup.shuffle<xor> %gm_val, %c4_gm, %c8_gm : f32, i32, i32
+                %m4 = scalar.maxnumf %gm_val, %gm4 : f32
+                %gm2, %gok2 = kernel.subgroup.shuffle<xor> %m4, %c2_gm, %c8_gm : f32, i32, i32
+                %m2 = scalar.maxnumf %m4, %gm2 : f32
+                %gm1, %gok1 = kernel.subgroup.shuffle<xor> %m2, %c1_gm, %c8_gm : f32, i32, i32
+                %m1 = scalar.maxnumf %m2, %gm1 : f32
+                %lig = index.rem %lane, %c8 : index
+                %is_gld = index.cmp eq, %lig, %c0 : index
+                %gpub = scalar.andi %live_k, %is_gld : i1
+                scf.if %gpub {
+                  %rqv = index.sub %tok, %query_begin : index
+                  %rq_gm = index.assume %rqv [range(%rqv, 0, 31)] : index
+                  %gidx_v = index.div %block, %c8 : index
+                  %gidx = index.assume %gidx_v [lt(%gidx_v, %gblocks)] : index
+                  view.store %m1, %gmax_out[%rq_gm, %gidx] : f32, view<32x[%gblocks]xf32>
+                }
+              }
+            }
+            %pos1 = vector.maxnumf %p1_acc, %initial_values : vector<8xf32>
+            scf.for %q = [%c0 to %c4 step %c1] unroll {
+              %ev = index.mul %q, %c2 : index
+              %od = index.add %ev, %c1 : index
+              %p0 = vector.extract %pos1[%ev] : vector<8xf32> -> f32
+              %p1 = vector.extract %pos1[%od] : vector<8xf32> -> f32
+              %pair = scalar.addf %p0, %p1 : f32
+              %other, %ov = kernel.subgroup.shuffle<xor> %pair, %head_partner, %wave_width : f32, i32, i32
+              %score = scalar.addf %pair, %other : f32
+              %tok = index.add %p1_beg, %q : index
+              %lq = index.cmp ult, %tok, %ie : index
+              %pub = scalar.andi %leader, %lq : i1
+              %live_k = scf.if %pub -> (i1) {
+                %rt = index.sub %tok, %span_begin : index
+                %pos = index.add %first, %rt : index
+                %vv = index.add %pos, %c1 : index
+                %vis = index.assume %vv [range(%vv, 1, %capacity)] : index
+                %qcv = index.div %vis, %c4 : index
+                %qc = index.assume %qcv [range(%qcv, 0, %blocks)] : index
+                %qs = index.cmp ugt, %qc, %budget : index
+                %kv = index.cmp ult, %block, %qc : index
+                %lk = scalar.andi %qs, %kv : i1
+                scf.if %lk {
+                  %rqv = index.sub %tok, %query_begin : index
+                  %rq = index.assume %rqv [ge(%rqv, 0), lt(%rqv, %query_capacity)] : index
+                  view.store %score, %outputs[%rq, %block] : f32, view<[%query_capacity]x[%blocks]xf32>
+                }
+                scf.yield %lk : i1
+              } else {
+                %fa_lk = scalar.constant false : i1
+                scf.yield %fa_lk : i1
+              }
+              scf.if %do_gmax {
+                %f0_gm = scalar.constant 0.0 : f32
+                %c4_gm = scalar.constant 4 : i32
+                %c2_gm = scalar.constant 2 : i32
+                %c1_gm = scalar.constant 1 : i32
+                %c8_gm = scalar.constant 8 : i32
+                %gm_val = scf.select %live_k, %score, %f0_gm : f32
+                %gm4, %gok4 = kernel.subgroup.shuffle<xor> %gm_val, %c4_gm, %c8_gm : f32, i32, i32
+                %m4 = scalar.maxnumf %gm_val, %gm4 : f32
+                %gm2, %gok2 = kernel.subgroup.shuffle<xor> %m4, %c2_gm, %c8_gm : f32, i32, i32
+                %m2 = scalar.maxnumf %m4, %gm2 : f32
+                %gm1, %gok1 = kernel.subgroup.shuffle<xor> %m2, %c1_gm, %c8_gm : f32, i32, i32
+                %m1 = scalar.maxnumf %m2, %gm1 : f32
+                %lig = index.rem %lane, %c8 : index
+                %is_gld = index.cmp eq, %lig, %c0 : index
+                %gpub = scalar.andi %live_k, %is_gld : i1
+                scf.if %gpub {
+                  %rqv = index.sub %tok, %query_begin : index
+                  %rq_gm = index.assume %rqv [range(%rqv, 0, 31)] : index
+                  %gidx_v = index.div %block, %c8 : index
+                  %gidx = index.assume %gidx_v [lt(%gidx_v, %gblocks)] : index
+                  view.store %m1, %gmax_out[%rq_gm, %gidx] : f32, view<32x[%gblocks]xf32>
+                }
+              }
+            }
+            // Tail phases if R > 8 in a single span (9..16)
+            %p2_beg = index.add %ib, %c8 : index
+            scf.for %phase_begin = [%p2_beg to %ie step %c4] {
+              %qt = index.add %phase_begin, %q_slot : index
+              %ql = index.cmp ult, %qt, %ie : index
+              %qs_t = scf.select %ql, %qt, %ib : index
+              %qb = index.assume %qs_t [range(%qs_t, 0, 32767), lt(%qs_t, %tokens)] : index
+              %bprod = scf.for %ch = [%c0 to %c128 step %c16](%acc = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
+                %pr = vector.load %query_view[%qb, %q_head, %ch] : view<[%tokens]x4x128xbf16> -> vector<16xbf16>
+                %pf = vector.fragment<lhs> %pr shape [%c16, %c16] : vector<16xbf16>
+                %kf = vector.fragment.load<rhs> %key_transpose[%ch, %column] shape [%c16, %c16] : view<128x64xbf16, %key_layout> -> vector<16xbf16>
+                %nxt = vector.mma %pf, %kf, %acc : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+                scf.yield %nxt : vector<8xf32>
+              }
+              %bpos = vector.maxnumf %bprod, %initial_values : vector<8xf32>
+              scf.for %q = [%c0 to %c4 step %c1] unroll {
+                %ev = index.mul %q, %c2 : index
+                %od = index.add %ev, %c1 : index
+                %p0 = vector.extract %bpos[%ev] : vector<8xf32> -> f32
+                %p1 = vector.extract %bpos[%od] : vector<8xf32> -> f32
+                %pair = scalar.addf %p0, %p1 : f32
+                %other, %ov = kernel.subgroup.shuffle<xor> %pair, %head_partner, %wave_width : f32, i32, i32
+                %score = scalar.addf %pair, %other : f32
+                %tok = index.add %phase_begin, %q : index
+                %lq = index.cmp ult, %tok, %ie : index
+                %pub = scalar.andi %leader, %lq : i1
+                %live_k = scf.if %pub -> (i1) {
+                  %rt = index.sub %tok, %span_begin : index
+                  %pos = index.add %first, %rt : index
+                  %vv = index.add %pos, %c1 : index
+                  %vis = index.assume %vv [range(%vv, 1, %capacity)] : index
+                  %qcv = index.div %vis, %c4 : index
+                  %qc = index.assume %qcv [range(%qcv, 0, %blocks)] : index
+                  %qs = index.cmp ugt, %qc, %budget : index
+                  %kv = index.cmp ult, %block, %qc : index
+                  %lk = scalar.andi %qs, %kv : i1
+                  scf.if %lk {
+                    %rqv = index.sub %tok, %query_begin : index
+                    %rq = index.assume %rqv [ge(%rqv, 0), lt(%rqv, %query_capacity)] : index
+                    view.store %score, %outputs[%rq, %block] : f32, view<[%query_capacity]x[%blocks]xf32>
+                  }
+                  scf.yield %lk : i1
+                } else {
+                  %fa_lk = scalar.constant false : i1
+                  scf.yield %fa_lk : i1
+                }
+                scf.if %do_gmax {
+                  %f0_gm = scalar.constant 0.0 : f32
+                  %c4_gm = scalar.constant 4 : i32
+                  %c2_gm = scalar.constant 2 : i32
+                  %c1_gm = scalar.constant 1 : i32
+                  %c8_gm = scalar.constant 8 : i32
+                  %gm_val = scf.select %live_k, %score, %f0_gm : f32
+                  %gm4, %gok4 = kernel.subgroup.shuffle<xor> %gm_val, %c4_gm, %c8_gm : f32, i32, i32
+                  %m4 = scalar.maxnumf %gm_val, %gm4 : f32
+                  %gm2, %gok2 = kernel.subgroup.shuffle<xor> %m4, %c2_gm, %c8_gm : f32, i32, i32
+                  %m2 = scalar.maxnumf %m4, %gm2 : f32
+                  %gm1, %gok1 = kernel.subgroup.shuffle<xor> %m2, %c1_gm, %c8_gm : f32, i32, i32
+                  %m1 = scalar.maxnumf %m2, %gm1 : f32
+                  %lig = index.rem %lane, %c8 : index
+                  %is_gld = index.cmp eq, %lig, %c0 : index
+                  %gpub = scalar.andi %live_k, %is_gld : i1
+                  scf.if %gpub {
+                    %rqv = index.sub %tok, %query_begin : index
+                    %rq_gm = index.assume %rqv [range(%rqv, 0, 31)] : index
+                    %gidx_v = index.div %block, %c8 : index
+                    %gidx = index.assume %gidx_v [lt(%gidx_v, %gblocks)] : index
+                    view.store %m1, %gmax_out[%rq_gm, %gidx] : f32, view<32x[%gblocks]xf32>
+                  }
+                }
+              }
+            }
+          } else {
+            // Single-phase fast path (R=1..4, AR + MTP!): low-VGPR loop -> higher occupancy!
+            %products = scf.for %ch = [%c0 to %c128 step %c16](%acc = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
+              %q0v = vector.load %query_view[%q0_bt, %q_head, %ch] : view<[%tokens]x4x128xbf16> -> vector<16xbf16>
+              %q0f = vector.fragment<lhs> %q0v shape [%c16, %c16] : vector<16xbf16>
+              %kf = vector.fragment.load<rhs> %key_transpose[%ch, %column] shape [%c16, %c16] : view<128x64xbf16, %key_layout> -> vector<16xbf16>
+              %nxt = vector.mma %q0f, %kf, %acc : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+              scf.yield %nxt : vector<8xf32>
+            }
+            %positive = vector.maxnumf %products, %initial_values : vector<8xf32>
+            scf.for %q = [%c0 to %c4 step %c1] unroll {
+              %ev = index.mul %q, %c2 : index
+              %od = index.add %ev, %c1 : index
+              %p0 = vector.extract %positive[%ev] : vector<8xf32> -> f32
+              %p1 = vector.extract %positive[%od] : vector<8xf32> -> f32
+              %pair = scalar.addf %p0, %p1 : f32
+              %other, %ov = kernel.subgroup.shuffle<xor> %pair, %head_partner, %wave_width : f32, i32, i32
+              %score = scalar.addf %pair, %other : f32
+              %tok = index.add %ib, %q : index
+              %lq = index.cmp ult, %tok, %ie : index
+              %pub = scalar.andi %leader, %lq : i1
+              %live_k = scf.if %pub -> (i1) {
+                %rt = index.sub %tok, %span_begin : index
+                %pos = index.add %first, %rt : index
+                %vv = index.add %pos, %c1 : index
+                %vis = index.assume %vv [range(%vv, 1, %capacity)] : index
+                %qcv = index.div %vis, %c4 : index
+                %qc = index.assume %qcv [range(%qcv, 0, %blocks)] : index
+                %qs = index.cmp ugt, %qc, %budget : index
+                %kv = index.cmp ult, %block, %qc : index
+                %lk = scalar.andi %qs, %kv : i1
+                scf.if %lk {
+                  %rqv = index.sub %tok, %query_begin : index
+                  %rq = index.assume %rqv [ge(%rqv, 0), lt(%rqv, %query_capacity)] : index
+                  view.store %score, %outputs[%rq, %block] : f32, view<[%query_capacity]x[%blocks]xf32>
+                }
+                scf.yield %lk : i1
+              } else {
+                %fa_lk = scalar.constant false : i1
+                scf.yield %fa_lk : i1
+              }
+              scf.if %do_gmax {
+                %f0_gm = scalar.constant 0.0 : f32
+                %c4_gm = scalar.constant 4 : i32
+                %c2_gm = scalar.constant 2 : i32
+                %c1_gm = scalar.constant 1 : i32
+                %c8_gm = scalar.constant 8 : i32
+                %gm_val = scf.select %live_k, %score, %f0_gm : f32
+                %gm4, %gok4 = kernel.subgroup.shuffle<xor> %gm_val, %c4_gm, %c8_gm : f32, i32, i32
+                %m4 = scalar.maxnumf %gm_val, %gm4 : f32
+                %gm2, %gok2 = kernel.subgroup.shuffle<xor> %m4, %c2_gm, %c8_gm : f32, i32, i32
+                %m2 = scalar.maxnumf %m4, %gm2 : f32
+                %gm1, %gok1 = kernel.subgroup.shuffle<xor> %m2, %c1_gm, %c8_gm : f32, i32, i32
+                %m1 = scalar.maxnumf %m2, %gm1 : f32
+                %lig = index.rem %lane, %c8 : index
+                %is_gld = index.cmp eq, %lig, %c0 : index
+                %gpub = scalar.andi %live_k, %is_gld : i1
+                scf.if %gpub {
+                  %rqv = index.sub %tok, %query_begin : index
+                  %rq_gm = index.assume %rqv [range(%rqv, 0, 31)] : index
+                  %gidx_v = index.div %block, %c8 : index
+                  %gidx = index.assume %gidx_v [lt(%gidx_v, %gblocks)] : index
+                  view.store %m1, %gmax_out[%rq_gm, %gidx] : f32, view<32x[%gblocks]xf32>
+                }
+              }
+            }
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        }
+      }
+    }
+  }
+  kernel.return
+}

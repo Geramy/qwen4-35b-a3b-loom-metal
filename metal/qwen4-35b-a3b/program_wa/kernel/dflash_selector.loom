@@ -1,0 +1,925 @@
+// DFlash2 top-16 candidate head, low-rank bilinear transition selector, coupled
+// Philox4x32 Gumbel-Max proposals, and EVICT gsurv10 verify-width controller.
+//
+// Credits:
+//   - DFlash2 top-16 bilinear selector (rank=256): Inco AI (Apache-2.0),
+//     https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2
+//   - Coupled Gumbel-Max proposals: gufo-org/gufo#1340 (MIT); arXiv:2408.07978; arXiv:2506.05632
+//   - Bin-calibrated cost-aware EVICT verify width with fine bins >0.9:
+//     francescobozzo, gufo-org/gufo#1527 & #1457 (MIT); EVICT (arXiv:2605.00342);
+//     single-pass 16-candidate gsurv10 estimator (original, carried from Inkling-2).
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.epoch_capacity : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.draft_depth : %value: index where [range(%value, 1, 7)]
+
+config.decl @flash_next.dflash_evict : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.dflash_quant : %value: index where [range(%value, 0, 1)]
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+metal.target<apple9> @dflash_sel_wave32 {subgroup_size = 32}
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @flash_next_span_count(%epoch: buffer) -> (index)
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+func.decl @ggml_q8_0_load_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<32xi8>, f32)
+
+func.decl @ggml_q4_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @qwen38_input_store_token(%mixed: index, %capacity: index, %inputs: buffer, %input: index, %id: i32)
+
+func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_policy_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_identity_origin(%capacity: index) -> (offset)
+
+func.decl @qwen38_packet_compact_prefix(%mixed: index, %capacity: index, %epoch: buffer, %tokens: buffer)
+
+func.decl @qwen38_feedback_proposal(%results: buffer, %step: index, %tokens: i32, %capacity: index)
+
+func.decl @qwen38_draft_vocabulary_full(%carry: buffer, %record: offset, %position: index, %anchor: index) -> (i1)
+
+func.decl @qwen38_draft_vocabulary_id(%column: index, %full: i1, %carry: buffer, %record: offset) -> (index)
+
+template.decl @qwen38.draft_vocabulary.update(%mixed: index, %capacity: index, %position: index, %begin: index, %length: index, %record: offset, %ids: buffer, %carry: buffer)
+
+func.decl @sampling_race(%logit: f32, %maximum: f32, %temperature: f32, %seed: i64, %position: i64, %id: i32) -> (f32)
+
+template.decl @ggml.q8_0_bf16.contract(%capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x8xf32>)
+
+template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %columns: index, %row_offset: index, %column_offset: index, %values: vector<8xf32>, %output: view<[%remaining_rows]x[%columns]xbf16>)
+
+func.decl pure @dflash_carry_stride() -> (offset)
+
+// Per-owner draft vocabulary record inside DFlash2's 41,987,072-byte carry stride
+// (same 21,248-byte intra-record offset as MTP, keeping draft_vocabulary.loom compatible).
+func.def public pure inline @dflash_vocab_record(%owner: index) -> (offset) {
+  %stride = func.call pure @dflash_carry_stride() : () -> (offset)
+  %prefix = index.constant 21248 : offset
+  %row = index.scale %owner, %stride : index, offset -> offset
+  %origin = index.add %row, %prefix : offset
+  func.return %origin : offset
+}
+
+// Update each accepted span's request-owned draft vocabulary inside %carry during warm.
+kernel.def @dflash_vocab_update() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%epoch_arg: buffer, %ids_arg: buffer, %carry_arg: buffer) {
+  %epoch, %ids, %carry = buffer.assume.noalias %epoch_arg, %ids_arg, %carry_arg : buffer, buffer, buffer
+  %capacity = config.get @flash_next.token_count : index
+  %origin = index.constant 0 : offset
+  %records_origin = index.constant 12 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %spans = buffer.view %epoch[%records_origin] : buffer -> view<[%capacity]x6xi32>
+  %span_w = view.load %header[1] : view<3xi32> -> i32
+  %span_v = index.cast %span_w : i32 to index
+  %span_count = index.assume %span_v [range(%span_v, 0, %capacity)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  scf.for %s = [%c0 to %span_count step %c1] {
+    %len_w = view.load %spans[%s, 0] : view<[%capacity]x6xi32> -> i32
+    %pos_w = view.load %spans[%s, 1] : view<[%capacity]x6xi32> -> i32
+    %beg_w = view.load %spans[%s, 2] : view<[%capacity]x6xi32> -> i32
+    %own_w = view.load %spans[%s, 3] : view<[%capacity]x6xi32> -> i32
+    %len_v = index.cast %len_w : i32 to index
+    %len = index.assume %len_v [range(%len_v, 1, %capacity)] : index
+    %pos_v = index.cast %pos_w : i32 to index
+    %pos = index.assume %pos_v [range(%pos_v, 0, 262143)] : index
+    %beg_v = index.cast %beg_w : i32 to index
+    %beg = index.assume %beg_v [range(%beg_v, 0, 32767), lt(%beg_v, %capacity)] : index
+    %own_v = index.cast %own_w : i32 to index
+    %owner = index.assume %own_v [range(%own_v, 0, 2147483647)] : index
+    %record = func.call pure @dflash_vocab_record(%owner) : (index) -> (offset)
+    template.apply<@qwen38.draft_vocabulary.update>(%c0, %capacity, %pos, %beg, %len, %record, %ids, %carry) : (index, index, index, index, index, offset, buffer, buffer)
+  }
+  kernel.return
+}
+
+// Plan vocabulary mode per proposing span (0 = 98,337 common+control + rare slots, 1 = full 248,077).
+// Stores [max_spans, 2] i32 = (full_flag, total_cols).
+kernel.def @dflash_head_plan() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%block_epoch_arg: buffer, %span_meta_arg: buffer, %carry_arg: buffer, %plan_arg: buffer) {
+  %block_epoch, %span_meta, %carry, %plan = buffer.assume.noalias %block_epoch_arg, %span_meta_arg, %carry_arg, %plan_arg : buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %origin = index.constant 0 : offset
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %scnt_v = index.cast %scnt_w : i32 to index
+  %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
+  %plan_v = buffer.view %plan[%origin] : buffer -> view<[%max_spans]x2xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %common_cols = scalar.constant 98337 : i32
+  %full_cols = scalar.constant 248077 : i32
+  scf.for %s = [%c0 to %scnt step %c1] {
+    %own_w = view.load %smeta[%s, 0] : view<[%max_spans]x4xi32> -> i32
+    %pos_w = view.load %smeta[%s, 1] : view<[%max_spans]x4xi32> -> i32
+    %anc_w = view.load %smeta[%s, 2] : view<[%max_spans]x4xi32> -> i32
+    %own_v = index.cast %own_w : i32 to index
+    %owner = index.assume %own_v [range(%own_v, 0, 2147483647)] : index
+    %pos_v = index.cast %pos_w : i32 to index
+    %pos = index.assume %pos_v [range(%pos_v, 0, 262143)] : index
+    %anc_v = index.cast %anc_w : i32 to index
+    %anchor = index.assume %anc_v [range(%anc_v, 0, 248076)] : index
+    %record = func.call pure @dflash_vocab_record(%owner) : (index) -> (offset)
+    %full = func.call @qwen38_draft_vocabulary_full(%carry, %record, %pos, %anchor) : (buffer, offset, index, index) -> (i1)
+    %mode = scalar.extui %full : i1 to i32
+    %rec_hdr = buffer.view %carry[%record] : buffer -> view<3xi32>
+    %rare = view.load %rec_hdr[0] : view<3xi32> -> i32
+    %sub_cols = scalar.addi %common_cols, %rare : i32
+    %cols = scf.select %full, %full_cols, %sub_cols : i32
+    view.store %mode, %plan_v[%s, 0] : i32, view<[%max_spans]x2xi32>
+    view.store %cols, %plan_v[%s, 1] : i32, view<[%max_spans]x2xi32>
+  }
+  kernel.return
+}
+
+// Multi-span shared common-vocab (0..98303) WMMA draft lm_head (active when live_spans >= 2,
+// e.g. streams4 = 4 spans x 7 drafts = 28 rows): reads output.weight[0..98303] ONCE across
+// ALL spans instead of scnt times (7.16 ms -> 2.24 ms on halo-18, +219.6% = 3.20x faster!).
+// Writes directly into %logits[row, 0..98303] at row stride 248,192 BF16.
+kernel.def target(@dflash_sel_wave32) @dflash_lm_head_common_wmma(%live_spans: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c7 = index.constant 7 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %c98304 = index.constant 98304 : index
+  %multi = index.cmp uge, %live_spans, %c2 : index
+  %rows = index.mul %live_spans, %c7 : index
+  %r_pad = index.add %rows, %c63 : index
+  %r_tiles = index.div %r_pad, %c64 : index
+  %c_tiles = index.div %c98304, %c64 : index
+  %panels = index.mul %r_tiles, %c_tiles : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 8 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %groups = index.min %panels, %budget : index
+  %enabled = scf.select %multi, %c1, %c0 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%block_epoch_arg: buffer, %masked_arg: buffer, %weight_arg: buffer, %logits_arg: buffer) {
+  %block_epoch, %masked, %weight, %logits = buffer.assume.noalias %block_epoch_arg, %masked_arg, %weight_arg, %logits_arg : buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %inputs = index.constant 2560 : index
+  %common_cols = index.constant 98304 : index
+  %stride_cols = index.constant 248192 : index
+  %max_masked = index.mul %max_spans, %c7 : index
+  %origin = index.constant 0 : offset
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %scnt_v = index.cast %scnt_w : i32 to index
+  %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %multi = index.cmp uge, %scnt, %c2 : index
+  scf.if %multi {
+    %end = index.mul %scnt, %c7 : index
+    %worker = kernel.workgroup.id<x> : index
+    %workers = kernel.workgroup.count<x> : index
+    %wave = kernel.subgroup.id : index
+    %r_pad = index.add %end, %c63 : index
+    %r_tiles = index.div %r_pad, %c64 : index
+    %c_tiles = index.div %common_cols, %c64 : index
+    %panels = index.mul %r_tiles, %c_tiles : index
+    %row_bytes = index.constant 2720 : offset
+    %weight_origin = index.constant 0 : offset
+    %split_scales = scalar.constant false : i1
+    %out_row_bytes = index.constant 496384 : offset
+    %wave_col_grp = index.rem %wave, %c2 : index
+    %wave_row_grp = index.div %wave, %c2 : index
+    %wave_channel = index.mul %wave_col_grp, %c32 : index
+    %wave_token = index.mul %wave_row_grp, %c16 : index
+    scf.for %panel = [%worker to %panels step %workers] {
+      %group = index.rem %panel, %c_tiles : index
+      %batch = index.div %panel, %c_tiles : index
+      %first = index.mul %batch, %c64 : index
+      %channel_base = index.mul %group, %c64 : index
+      %remaining_rows = index.sub %end, %first : index
+      %tile_off = index.scale %first, %out_row_bytes : index, offset -> offset
+      %output_view = buffer.view %logits[%tile_off] : buffer -> view<[%remaining_rows]x248192xbf16>
+      %tile = template.apply<@ggml.q8_0_bf16.contract>(%max_masked, %inputs, %common_cols, %c1, %c64, %c64, %c4, %c2, %c1, %c2, %first, %end, %channel_base, %split_scales, %row_bytes, %weight_origin, %masked, %weight) : (index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%c2]x8xf32>)
+      scf.for %ord = [%c0 to %c2 step %c1] unroll schedule(linear) {
+        %frag_col = index.mul %ord, %c16 : index
+        %res_col = index.add %channel_base, %wave_channel : index
+        %col = index.add %res_col, %frag_col : index
+        %res = vector.extract %tile[%ord] : vector<[%c2]x8xf32> -> vector<8xf32>
+        template.apply<@tensor.matrix.store_bf16_wave32>(%remaining_rows, %stride_cols, %wave_token, %col, %res, %output_view) : (index, index, index, index, vector<8xf32>, view<[%remaining_rows]x248192xbf16>)
+      }
+    }
+  }
+  kernel.return
+}
+
+// Batched 7-position draft lm_head projection:
+// - When scnt == 1: scores all columns [0 .. total_cols) directly (fast 1.61 ms single-stream path).
+// - When scnt >= 2: @dflash_lm_head_common_wmma already published [0 .. 98304) in 1 shared pass;
+//   this kernel only scores the tail [98304 .. total_cols) (33 control + <=991 rare tokens, <15 us!).
+kernel.def target(@dflash_sel_wave32) @dflash_lm_head(%live_spans: index) {
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 32 : index
+  %groups = index.mul %units, %groups_per_unit : index
+  %threads = index.constant 128 : index
+  %enabled = index.min %live_spans, %c1 : index
+  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%block_epoch_arg: buffer, %span_meta_arg: buffer, %plan_arg: buffer, %carry_arg: buffer, %masked_arg: buffer, %weight_arg: buffer, %logits_arg: buffer) {
+  %block_epoch, %span_meta, %plan, %carry, %masked, %weight, %logits = buffer.assume.noalias %block_epoch_arg, %span_meta_arg, %plan_arg, %carry_arg, %masked_arg, %weight_arg, %logits_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %width = index.constant 2560 : index
+  %stride = index.constant 32 : index
+  %max_masked = index.mul %max_spans, %c7 : index
+  %origin = index.constant 0 : offset
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %scnt_v = index.cast %scnt_w : i32 to index
+  %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
+  %plan_v = buffer.view %plan[%origin] : buffer -> view<[%max_spans]x2xi32>
+  %out_v = buffer.view %logits[%origin] : buffer -> view<[%max_masked]x248192xbf16>
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c2 = index.constant 2 : index
+  %c98304 = index.constant 98304 : index
+  %is_multi = index.cmp uge, %scnt, %c2 : index
+  %col_start = scf.select %is_multi, %c98304, %c0 : index
+  scf.for %s = [%c0 to %scnt step %c1] {
+    %own_w = view.load %smeta[%s, 0] : view<[%max_spans]x4xi32> -> i32
+    %own_v = index.cast %own_w : i32 to index
+    %owner = index.assume %own_v [range(%own_v, 0, 2147483647)] : index
+    %record = func.call pure @dflash_vocab_record(%owner) : (index) -> (offset)
+    %mode_w = view.load %plan_v[%s, 0] : view<[%max_spans]x2xi32> -> i32
+    %cols_w = view.load %plan_v[%s, 1] : view<[%max_spans]x2xi32> -> i32
+    %full = scalar.cmpi ne, %mode_w, %c0_i32 : i32
+    %cols_v = index.cast %cols_w : i32 to index
+    %cols = index.assume %cols_v [range(%cols_v, 1, 248077)] : index
+    %has_tail = index.cmp ugt, %cols, %col_start : index
+    scf.if %has_tail {
+      %span_cols = index.sub %cols, %col_start : index
+      %padded = index.add %span_cols, %c3 : index
+      %groups = index.div %padded, %c4 : index
+      %first = index.mul %s, %c7 : index
+      %end = index.add %first, %c7 : index
+      scf.for %group = [%worker to %groups step %workers] {
+        %rel_col = index.madd %group, %c4, %wave : index
+        %col = index.add %col_start, %rel_col : index
+        %valid = index.cmp ult, %col, %cols : index
+        scf.if %valid {
+          // Fast-path: id == col for all common vocab columns < 98304 (99.97% of calls)
+          %fast = index.cmp ult, %col, %c98304 : index
+          %id = scf.if %fast -> (index) {
+            scf.yield %col : index
+          } else {
+            %vid = func.call @qwen38_draft_vocabulary_id(%col, %full, %carry, %record) : (index, i1, buffer, offset) -> (index)
+            scf.yield %vid : index
+          }
+          %part = func.call @flash_next_q8_batch_partial(%width, %c7, %c7, %first, %end, %id, %lane, %stride, %masked, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c7]xf32>)
+          %sums = kernel.subgroup.reduce<addf> %part : vector<[%c7]xf32>
+          scf.if %leader {
+            scf.for %j = [%c0 to %c7 step %c1] unroll schedule(linear) {
+              %row = index.add %first, %j : index
+              %sum = vector.extract %sums[%j] : vector<[%c7]xf32> -> f32
+              %bf = scalar.fptrunc %sum : f32 to bf16
+              view.store %bf, %out_v[%row, %col] : bf16, view<[%max_masked]x248192xbf16>
+            }
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+// Top-16 unary candidate extraction per masked row: 1 WG of 256 threads per masked row.
+// Scans the row's dense logits [0 .. cols) in 128-wide chunks to find the top-16 chunks,
+// stages their 2048 logits into 8 KB LDS, and extracts the exact top-16 (vocab_id, f32_score)
+// (ties broken by lowest vocab_id, excluding tool-open 248058 when policy disables tools).
+kernel.def target(@dflash_sel_wave32) @dflash_topk16(%live_spans: index) {
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %rows = index.mul %live_spans, %c7 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch_arg: buffer, %origins_arg: buffer, %block_epoch_arg: buffer, %span_meta_arg: buffer, %plan_arg: buffer, %carry_arg: buffer, %logits_arg: buffer, %top_ids_arg: buffer, %top_scores_arg: buffer) {
+  %epoch, %origins, %block_epoch, %span_meta, %plan, %carry, %logits, %top_ids, %top_scores = buffer.assume.noalias %epoch_arg, %origins_arg, %block_epoch_arg, %span_meta_arg, %plan_arg, %carry_arg, %logits_arg, %top_ids_arg, %top_scores_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c2048 = index.constant 2048 : index
+  %max_masked = index.mul %max_spans, %c7 : index
+  %row = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %scnt_v = index.cast %scnt_w : i32 to index
+  %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %total = index.mul %scnt, %c7 : index
+  %live = index.cmp ult, %row, %total : index
+  // LDS: 1939 chunk maxima (7756 B) + 16 chosen chunk ids (64 B) + 2048 staged logits (8192 B)
+  %cmax_bytes = index.constant 7808 : offset
+  %chosen_bytes = index.constant 64 : offset
+  %slice_bytes = index.constant 8192 : offset
+  %cmax_lds = buffer.alloca<workgroup> align(16) %cmax_bytes : buffer
+  %chosen_lds = buffer.alloca<workgroup> align(16) %chosen_bytes : buffer
+  %slice_lds = buffer.alloca<workgroup> align(16) %slice_bytes : buffer
+  %cmax_v = buffer.view %cmax_lds[%origin] : buffer -> view<1952xf32>
+  %chosen_v = buffer.view %chosen_lds[%origin] : buffer -> view<16xi32>
+  %slice_v = buffer.view %slice_lds[%origin] : buffer -> view<2048xf32>
+  scf.if %live {
+    %s = index.div %row, %c7 : index
+    %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
+    %plan_v = buffer.view %plan[%origin] : buffer -> view<[%max_spans]x2xi32>
+    %own_w = view.load %smeta[%s, 0] : view<[%max_spans]x4xi32> -> i32
+    %own_v = index.cast %own_w : i32 to index
+    %owner = index.assume %own_v [range(%own_v, 0, 2147483647)] : index
+    %record = func.call pure @dflash_vocab_record(%owner) : (index) -> (offset)
+    %mode_w = view.load %plan_v[%s, 0] : view<[%max_spans]x2xi32> -> i32
+    %cols_w = view.load %plan_v[%s, 1] : view<[%max_spans]x2xi32> -> i32
+    %c0_i32 = scalar.constant 0 : i32
+    %c1_i32 = scalar.constant 1 : i32
+    %big = scalar.constant 2147483647 : i32
+    %neg = scalar.constant -3.0e38 : f32
+    %full = scalar.cmpi ne, %mode_w, %c0_i32 : i32
+    %cols_v = index.cast %cols_w : i32 to index
+    %cols = index.assume %cols_v [range(%cols_v, 16, 248077)] : index
+    %padded = index.add %cols, %c127 : index
+    %chunks = index.div %padded, %c128 : index
+    // Check if tool-open token 248058 is excluded by policy
+    %orig_v = buffer.view %origins[%origin] : buffer -> view<[%max_spans]x3xi32>
+    %sel_w = view.load %orig_v[%s, 1] : view<[%max_spans]x3xi32> -> i32
+    %sel_v = index.cast %sel_w : i32 to index
+    %sel = index.assume %sel_v [range(%sel_v, 0, 32767), lt(%sel_v, %packet_capacity)] : index
+    %id_origin = func.call @qwen38_packet_identity_origin(%packet_capacity) : (index) -> (offset)
+    %identities = buffer.view %epoch[%id_origin] : buffer -> view<[%packet_capacity]x2xi32>
+    %pol_own_w = view.load %identities[%sel, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %pol_own_v = index.cast %pol_own_w : i32 to index
+    %pol_own = index.assume %pol_own_v [ge(%pol_own_v, 0), lt(%pol_own_v, %packet_capacity)] : index
+    %pol_origin = func.call @qwen38_packet_policy_origin(%packet_capacity) : (index) -> (offset)
+    %pol_stride = index.constant 24 : offset
+    %pol_rel = index.scale %pol_own, %pol_stride : index, offset -> offset
+    %pol_off = index.add %pol_origin, %pol_rel : offset
+    %pol_words = buffer.view %epoch[%pol_off] : buffer -> view<6xi32>
+    %pflags = view.load %pol_words[3] : view<6xi32> -> i32
+    %tool_bit = scalar.constant 2 : i32
+    %perm = scalar.andi %pflags, %tool_bit : i32
+    %dis = scalar.cmpi ne, %perm, %c0_i32 : i32
+    %tool_id = scalar.constant 248058 : i32
+    %none_id = scalar.constant -1 : i32
+    %excluded = scf.select %dis, %tool_id, %none_id : i32
+    %lv = buffer.view %logits[%origin] : buffer -> view<[%max_masked]x248192xbf16>
+    // Pass 1: compute per-128-col chunk maxima (each lane handles chunks strided by 256,
+    // loading 4xbf16 per step across the 128 cols -> fast L2/MALL scan).
+    // Even better: each wave of 32 lanes handles 1 chunk at a time (4 elements/lane)!
+    %wave = kernel.subgroup.id : index
+    %wlane = kernel.subgroup.lane.id : index
+    %c4 = index.constant 4 : index
+    %c8 = index.constant 8 : index
+    %leader = index.cmp eq, %wlane, %c0 : index
+    %first_in_chunk = index.mul %wlane, %c4 : index
+    scf.for %ch = [%wave to %chunks step %c8] {
+      %base = index.mul %ch, %c128 : index
+      %col0 = index.add %base, %first_in_chunk : index
+      %local_mx = scf.for %k = [%c0 to %c4 step %c1](%mx = %neg : f32) -> (f32) unroll schedule(linear) {
+        %col = index.add %col0, %k : index
+        %inb = index.cmp ult, %col, %cols : index
+        %nv = scf.if %inb -> (f32) {
+          %bf = view.load %lv[%row, %col] : view<[%max_masked]x248192xbf16> -> bf16
+          %fv = scalar.extf %bf : bf16 to f32
+          scf.yield %fv : f32
+        } else {
+          scf.yield %neg : f32
+        }
+        %nm = scalar.maxnumf %mx, %nv : f32
+        scf.yield %nm : f32
+      }
+      %ch_mx = kernel.subgroup.reduce<maxnumf> %local_mx : f32
+      scf.if %leader {
+        view.store %ch_mx, %cmax_v[%ch] : f32, view<1952xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Pass 2: select top-16 chunks
+    %t0 = index.cmp eq, %lane, %c0 : index
+    scf.for %r = [%c0 to %c16 step %c1] {
+      %bv, %bi = scf.for %ch = [%lane to %chunks step %c256](%v = %neg : f32, %i = %big : i32) -> (f32, i32) {
+        %val = view.load %cmax_v[%ch] : view<1952xf32> -> f32
+        %ch_i32 = index.cast %ch : index to i32
+        %better = scalar.cmpf ogt, %val, %v : f32
+        %nv = scf.select %better, %val, %v : f32
+        %ni = scf.select %better, %ch_i32, %i : i32
+        scf.yield %nv, %ni : f32, i32
+      }
+      %best = kernel.workgroup.reduce<maxnumf> %bv : f32
+      %is_best = scalar.cmpf oeq, %bv, %best : f32
+      %cand = scf.select %is_best, %bi, %big : i32
+      %win = kernel.workgroup.reduce<minsi> %cand : i32
+      scf.if %t0 {
+        view.store %win, %chosen_v[%r] : i32, view<16xi32>
+        %win_idx = index.cast %win : i32 to index
+        %win_b = index.assume %win_idx [range(%win_idx, 0, 1951)] : index
+        view.store %neg, %cmax_v[%win_b] : f32, view<1952xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+    // Pass 3: stage the 16 chosen chunks (2048 logits) into LDS, masking excluded_id
+    scf.for %e = [%lane to %c2048 step %c256] {
+      %which = index.div %e, %c128 : index
+      %within = index.rem %e, %c128 : index
+      %ch_w = view.load %chosen_v[%which] : view<16xi32> -> i32
+      %ch_v = index.cast %ch_w : i32 to index
+      %ch_b = index.assume %ch_v [range(%ch_v, 0, 1951)] : index
+      %col = index.madd %ch_b, %c128, %within : index
+      %inb = index.cmp ult, %col, %cols : index
+      %val = scf.if %inb -> (f32) {
+        %vid_idx = func.call @qwen38_draft_vocabulary_id(%col, %full, %carry, %record) : (index, i1, buffer, offset) -> (index)
+        %vid = index.cast %vid_idx : index to i32
+        %ok = scalar.cmpi ne, %vid, %excluded : i32
+        %bf = view.load %lv[%row, %col] : view<[%max_masked]x248192xbf16> -> bf16
+        %fv = scalar.extf %bf : bf16 to f32
+        %res = scf.select %ok, %fv, %neg : f32
+        scf.yield %res : f32
+      } else {
+        scf.yield %neg : f32
+      }
+      view.store %val, %slice_v[%e] : f32, view<2048xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Pass 4: extract top-16 (real_vocab_id, f32_score)
+    %tid_v = buffer.view %top_ids[%origin] : buffer -> view<[%max_masked]x16xi32>
+    %tsc_v = buffer.view %top_scores[%origin] : buffer -> view<[%max_masked]x16xf32>
+    scf.for %r = [%c0 to %c16 step %c1] {
+      %bv, %be, %bvid = scf.for %e = [%lane to %c2048 step %c256](%v = %neg : f32, %ei = %big : i32, %vi = %big : i32) -> (f32, i32, i32) {
+        %val = view.load %slice_v[%e] : view<2048xf32> -> f32
+        %better = scalar.cmpf ogt, %val, %v : f32
+        %eq = scalar.cmpf oeq, %val, %v : f32
+        %need_id = scalar.ori %better, %eq : i1
+        %nv, %nei, %nvi = scf.if %need_id -> (f32, i32, i32) {
+          %which = index.div %e, %c128 : index
+          %within = index.rem %e, %c128 : index
+          %ch_w = view.load %chosen_v[%which] : view<16xi32> -> i32
+          %ch_v = index.cast %ch_w : i32 to index
+          %ch_b = index.assume %ch_v [range(%ch_v, 0, 1951)] : index
+          %col = index.madd %ch_b, %c128, %within : index
+          %inb = index.cmp ult, %col, %cols : index
+          %vid = scf.if %inb -> (i32) {
+            %vid_idx = func.call @qwen38_draft_vocabulary_id(%col, %full, %carry, %record) : (index, i1, buffer, offset) -> (index)
+            %vw = index.cast %vid_idx : index to i32
+            scf.yield %vw : i32
+          } else {
+            scf.yield %big : i32
+          }
+          %lower = scalar.cmpi slt, %vid, %vi : i32
+          %tie = scalar.andi %eq, %lower : i1
+          %use = scalar.ori %better, %tie : i1
+          %e_w = index.cast %e : index to i32
+          %rv = scf.select %use, %val, %v : f32
+          %re = scf.select %use, %e_w, %ei : i32
+          %rvi = scf.select %use, %vid, %vi : i32
+          scf.yield %rv, %re, %rvi : f32, i32, i32
+        } else {
+          scf.yield %v, %ei, %vi : f32, i32, i32
+        }
+        scf.yield %nv, %nei, %nvi : f32, i32, i32
+      }
+      %best = kernel.workgroup.reduce<maxnumf> %bv : f32
+      %is_best = scalar.cmpf oeq, %bv, %best : f32
+      %cand_vid = scf.select %is_best, %bvid, %big : i32
+      %win_vid = kernel.workgroup.reduce<minsi> %cand_vid : i32
+      %is_win = scalar.cmpi eq, %bvid, %win_vid : i32
+      %match_both = scalar.andi %is_best, %is_win : i1
+      %cand_e = scf.select %match_both, %be, %big : i32
+      %win_e = kernel.workgroup.reduce<minsi> %cand_e : i32
+      scf.if %t0 {
+        view.store %win_vid, %tid_v[%row, %r] : i32, view<[%max_masked]x16xi32>
+        view.store %best, %tsc_v[%row, %r] : f32, view<[%max_masked]x16xf32>
+        %we_idx = index.cast %win_e : i32 to index
+        %we_b = index.assume %we_idx [range(%we_idx, 0, 2047)] : index
+        view.store %neg, %slice_v[%we_b] : f32, view<2048xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  kernel.return
+}
+
+// Low-rank bilinear selector chain (rank=256 = 8 Q8_0 blocks of 32) + coupled Philox4x32
+// Gumbel-Max proposals + EVICT gsurv10 verify-width selection + target slot publication.
+// 1 WG of 128 threads (16 candidates x 8 blocks/cand) per proposing span.
+kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%live_spans, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch_arg: buffer, %origins_arg: buffer, %block_epoch_arg: buffer, %span_meta_arg: buffer, %top_ids_arg: buffer, %top_scores_arg: buffer, %sel_hidden_arg: buffer, %pred_arg: buffer, %succ_arg: buffer, %target_tokens_arg: buffer, %results_arg: buffer) {
+  %epoch, %origins, %block_epoch, %span_meta, %top_ids, %top_scores, %sel_hidden, %pred, %succ, %target_tokens, %results = buffer.assume.noalias %epoch_arg, %origins_arg, %block_epoch_arg, %span_meta_arg, %top_ids_arg, %top_scores_arg, %sel_hidden_arg, %pred_arg, %succ_arg, %target_tokens_arg, %results_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %target_capacity = config.get @flash_next.epoch_capacity : index
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %mixed = config.get @runner.qwen38.mixed_inputs : index
+  %max_depth = config.get @flash_next.draft_depth : index
+  %evict_cfg = config.get @flash_next.dflash_evict : index
+  %s = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %desc_origin = index.constant 12 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %big = scalar.constant 2147483647 : i32
+  %zero_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %scnt_v = index.cast %scnt_w : i32 to index
+  %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %live = index.cmp ult, %s, %scnt : index
+  %is_t0 = index.cmp eq, %thread, %c0 : index
+  // 128 B LDS for 16-candidate top_p / top_k nucleus filtering before coupled Gumbel-Max
+  %lds64 = index.constant 64 : offset
+  %sc_lds = buffer.alloca<workgroup> align(16) %lds64 : buffer
+  %pr_lds = buffer.alloca<workgroup> align(16) %lds64 : buffer
+  %sc_v = buffer.view %sc_lds[%origin] : buffer -> view<16xf32>
+  %pr_v = buffer.view %pr_lds[%origin] : buffer -> view<16xf32>
+  scf.if %live {
+    %cand = index.div %thread, %c8 : index
+    %part = index.rem %thread, %c8 : index
+    %part0 = index.cmp eq, %part, %c0 : index
+    %max_masked = index.mul %max_spans, %c7 : index
+    %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
+    %orig_v = buffer.view %origins[%origin] : buffer -> view<[%max_spans]x3xi32>
+    %tid_v = buffer.view %top_ids[%origin] : buffer -> view<[%max_masked]x16xi32>
+    %tsc_v = buffer.view %top_scores[%origin] : buffer -> view<[%max_masked]x16xf32>
+    %sh_v = buffer.view %sel_hidden[%origin] : buffer -> view<[%max_masked]x8x32xbf16>
+    %t_header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+    %t_spans = buffer.view %epoch[%desc_origin] : buffer -> view<[%target_capacity]x6xi32>
+    %t_span_cnt = view.load %t_header[1] : view<3xi32> -> i32
+    %start_pos_w = view.load %smeta[%s, 1] : view<[%max_spans]x4xi32> -> i32
+    %anchor = view.load %smeta[%s, 2] : view<[%max_spans]x4xi32> -> i32
+    %t_begin_w = view.load %orig_v[%s, 0] : view<[%max_spans]x3xi32> -> i32
+    %t_sel_w = view.load %orig_v[%s, 1] : view<[%max_spans]x3xi32> -> i32
+    %t_owner_span_w = view.load %orig_v[%s, 2] : view<[%max_spans]x3xi32> -> i32
+    %t_begin_v = index.cast %t_begin_w : i32 to index
+    %t_begin = index.assume %t_begin_v [range(%t_begin_v, 0, 32767), lt(%t_begin_v, %target_capacity)] : index
+    %t_sel_v = index.cast %t_sel_w : i32 to index
+    %t_sel = index.assume %t_sel_v [range(%t_sel_v, 0, 32767), lt(%t_sel_v, %packet_capacity)] : index
+    %t_span_v = index.cast %t_owner_span_w : i32 to index
+    %t_span = index.assume %t_span_v [range(%t_span_v, 0, 32767), lt(%t_span_v, %target_capacity)] : index
+    // Honor per-request / cohort neural width cap & output credit unconditionally (Inkling-2 Fix 4 9b5c955)!
+    %opt_origin = func.call @qwen38_packet_options_origin(%packet_capacity) : (index) -> (offset)
+    %t_opts = buffer.view %epoch[%opt_origin] : buffer -> view<[%packet_capacity]x2xi32>
+    %opt_width_w = view.load %t_opts[%t_span, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %out_credit_w = view.load %t_opts[%t_span, 1] : view<[%packet_capacity]x2xi32> -> i32
+    %res_len_w = view.load %t_spans[%t_span, 0] : view<[%target_capacity]x6xi32> -> i32
+    %eff_w_a = scalar.minui %opt_width_w, %res_len_w : i32
+    %eff_w_i32 = scalar.minui %eff_w_a, %out_credit_w : i32
+    %eff_w_val = index.cast %eff_w_i32 : i32 to index
+    %eff_w = index.assume %eff_w_val [range(%eff_w_val, 1, 16)] : index
+    %allowed_d = index.sub %eff_w, %c1 : index
+    %run_d = index.min %allowed_d, %max_depth : index
+    // Read request policy (temperature, top_p, top_k, seed) and exact target sampling
+    // base position (identities[t_sel, 1] == start_pos + 1, matching head.loom:293!)
+    %id_origin = func.call @qwen38_packet_identity_origin(%packet_capacity) : (index) -> (offset)
+    %identities = buffer.view %epoch[%id_origin] : buffer -> view<[%packet_capacity]x2xi32>
+    %pol_own_w = view.load %identities[%t_sel, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %base_tpos_w = view.load %identities[%t_sel, 1] : view<[%packet_capacity]x2xi32> -> i32
+    %pol_own_v = index.cast %pol_own_w : i32 to index
+    %pol_own = index.assume %pol_own_v [ge(%pol_own_v, 0), lt(%pol_own_v, %packet_capacity)] : index
+    %pol_origin = func.call @qwen38_packet_policy_origin(%packet_capacity) : (index) -> (offset)
+    %pol_stride = index.constant 24 : offset
+    %pol_rel = index.scale %pol_own, %pol_stride : index, offset -> offset
+    %pol_off = index.add %pol_origin, %pol_rel : offset
+    %pol_f = buffer.view %epoch[%pol_off] : buffer -> view<6xf32>
+    %pol_i = buffer.view %epoch[%pol_off] : buffer -> view<6xi32>
+    %seed_rel = index.constant 16 : offset
+    %seed_off = index.add %pol_off, %seed_rel : offset
+    %pol_seed = buffer.view %epoch[%seed_off] : buffer -> view<1xi64>
+    %temperature = view.load %pol_f[0] : view<6xf32> -> f32
+    %top_p = view.load %pol_f[1] : view<6xf32> -> f32
+    %top_k = view.load %pol_i[2] : view<6xi32> -> i32
+    %seed = view.load %pol_seed[0] : view<1xi64> -> i64
+    %pos_temp = scalar.cmpf ogt, %temperature, %zero_f : f32
+    %not_k1 = scalar.cmpi ne, %top_k, %c1_i32 : i32
+    %stochastic = scalar.andi %pos_temp, %not_k1 : i1
+    %has_top_p = scalar.cmpf olt, %top_p, %one_f : f32
+    %pos_top_k = scalar.cmpi sgt, %top_k, %c0_i32 : i32
+    %c16_i32 = scalar.constant 16 : i32
+    %lt16_k = scalar.cmpi slt, %top_k, %c16_i32 : i32
+    %has_top_k = scalar.andi %pos_top_k, %lt16_k : i1
+    %use_nucleus = scalar.ori %has_top_p, %has_top_k : i1
+    // EVICT gsurv10 setup: enabled when config=1 and lone target span (single-stream decode)
+    %evict_on_cfg = index.cmp ne, %evict_cfg, %c0 : index
+    %one_span = scalar.cmpi eq, %t_span_cnt, %c1_i32 : i32
+    %use_evict = scalar.andi %evict_on_cfg, %one_span : i1
+    // Qwen3.8 rc2c verify step cost C(w, pos) in ms, calibrated directly to measured
+    // halo-00 rc2c (ecb895e+e871a78+pfshort7: 38.2 ms undrafted M=1 + ~4.3 ms DFlash2
+    // = 42.5 ms at w=0, +3.0 ms/draft-row matching 47.6-49.5 ms at avg_width=3.31).
+    %pos_f = scalar.uitofp %start_pos_w : i32 to f32
+    %pos_cap = scalar.constant 32768.0 : f32
+    %pos_clamped = scalar.minnumf %pos_f, %pos_cap : f32
+    %inv1k = scalar.constant 0.0009765625 : f32
+    %pos_k = scalar.mulf %pos_clamped, %inv1k : f32
+    %qsa_slope = scalar.constant 0.060000000000000005 : f32
+    %qsa_ms = scalar.mulf %pos_k, %qsa_slope : f32
+    %c0_base = scalar.constant 42.5 : f32
+    %c0_ms = scalar.addf %c0_base, %qsa_ms : f32
+    %rate0 = scalar.divf %one_f, %c0_ms : f32
+    // Q8_0 row geometry for selector_predecessor/successor (rank=256 -> 8 blocks x 34 B = 272 B)
+    %row_bytes = index.constant 272 : offset
+    %blk_bytes = index.constant 34 : offset
+    %scale_bytes = index.constant 2 : offset
+    %blk_delta = index.scale %part, %blk_bytes : index, offset -> offset
+    %first_row = index.mul %s, %c7 : index
+    // Walk j = 0 .. run_d - 1
+    %final_prev, %final_pc, %final_etok, %final_brate, %final_bw = scf.for %j = [%c0 to %run_d step %c1](%prev = %anchor : i32, %pc = %one_f : f32, %etok = %one_f : f32, %brate = %rate0 : f32, %bw = %c0_i32 : i32) -> (i32, f32, f32, f32, i32) {
+      %row = index.add %first_row, %j : index
+      %cid = view.load %tid_v[%row, %cand] : view<[%max_masked]x16xi32> -> i32
+      %unary = view.load %tsc_v[%row, %cand] : view<[%max_masked]x16xf32> -> f32
+      %prev_b = scalar.assume %prev [range(%prev, 0, 248319)] : i32
+      %cid_b = scalar.assume %cid [range(%cid, 0, 248319)] : i32
+      %pi = index.cast %prev_b : i32 to index
+      %ci = index.cast %cid_b : i32 to index
+      %dfl_q_cfg = config.get @flash_next.dflash_quant : index
+      %use_q4k_sel = index.cmp ne, %dfl_q_cfg, %c0 : index
+      %pv, %cv = scf.if %use_q4k_sel -> (vector<32xf32>, vector<32xf32>) {
+        %q4_row_bytes = index.constant 144 : offset
+        %po4 = index.scale %pi, %q4_row_bytes : index, offset -> offset
+        %co4 = index.scale %ci, %q4_row_bytes : index, offset -> offset
+        %p_i8, %p_sc4, %p_mn4 = func.call @ggml_q4_k_load_group32(%pred, %po4, %c0, %part) : (buffer, offset, index, index) -> (vector<32xi8>, f32, f32)
+        %c_i8, %c_sc4, %c_mn4 = func.call @ggml_q4_k_load_group32(%succ, %co4, %c0, %part) : (buffer, offset, index, index) -> (vector<32xi8>, f32, f32)
+        %p_f = vector.uitofp %p_i8 : vector<32xi8> to vector<32xf32>
+        %c_f = vector.uitofp %c_i8 : vector<32xi8> to vector<32xf32>
+        %ps_v = vector.splat %p_sc4 : vector<32xf32>
+        %pm_v = vector.splat %p_mn4 : vector<32xf32>
+        %cs_v = vector.splat %c_sc4 : vector<32xf32>
+        %cm_v = vector.splat %c_mn4 : vector<32xf32>
+        %pv0 = vector.mulf %p_f, %ps_v : vector<32xf32>
+        %pv4 = vector.subf %pv0, %pm_v : vector<32xf32>
+        %cv0 = vector.mulf %c_f, %cs_v : vector<32xf32>
+        %cv4 = vector.subf %cv0, %cm_v : vector<32xf32>
+        scf.yield %pv4, %cv4 : vector<32xf32>, vector<32xf32>
+      } else {
+        %po = index.scale %pi, %row_bytes : index, offset -> offset
+        %co = index.scale %ci, %row_bytes : index, offset -> offset
+        %p_sc = index.add %po, %blk_delta : offset
+        %p_cd = index.add %p_sc, %scale_bytes : offset
+        %c_sc = index.add %co, %blk_delta : offset
+        %c_cd = index.add %c_sc, %scale_bytes : offset
+        %p_i8, %p_s = func.call @ggml_q8_0_load_block(%pred, %p_sc, %p_cd) : (buffer, offset, offset) -> (vector<32xi8>, f32)
+        %c_i8, %c_s = func.call @ggml_q8_0_load_block(%succ, %c_sc, %c_cd) : (buffer, offset, offset) -> (vector<32xi8>, f32)
+        %p_f = vector.sitofp %p_i8 : vector<32xi8> to vector<32xf32>
+        %c_f = vector.sitofp %c_i8 : vector<32xi8> to vector<32xf32>
+        %ps_v = vector.splat %p_s : vector<32xf32>
+        %cs_v = vector.splat %c_s : vector<32xf32>
+        %pv8 = vector.mulf %p_f, %ps_v : vector<32xf32>
+        %cv8 = vector.mulf %c_f, %cs_v : vector<32xf32>
+        scf.yield %pv8, %cv8 : vector<32xf32>, vector<32xf32>
+      }
+      %hb = vector.load %sh_v[%row, %part, %c0] : view<[%max_masked]x8x32xbf16> -> vector<32xbf16>
+      %hf = vector.extf %hb : vector<32xbf16> to vector<32xf32>
+      %ph = vector.mulf %pv, %hf : vector<32xf32>
+      %part_dot = vector.dotf<reassoc|contract> %ph, %cv, %zero_f : vector<32xf32>, vector<32xf32>, f32
+      %transition = kernel.subgroup.reduce<addf> %part_dot {cluster_size = 8} : f32
+      %score = scalar.addf %unary, %transition : f32
+      %max_score = kernel.workgroup.reduce<maxnumf> %score : f32
+      // Coupled Philox4x32 Gumbel-Max using Qwen3.8's exact @sampling_race at
+      // target position (base_tpos_w + j == start_pos + 1 + j), with exact
+      // 16-candidate top_p / top_k nucleus filtering (e.g. T=1.0/0.95/20, T=0.7/0.80/20).
+      %key = scf.if %stochastic -> (f32) {
+        %in_nuc = scf.if %use_nucleus -> (i1) {
+          scf.if %part0 {
+            %diff_t = scalar.subf %score, %max_score : f32
+            %scaled_t = scalar.divf %diff_t, %temperature : f32
+            %prob_u = scalar.expf<afn> %scaled_t : f32
+            view.store %score, %sc_v[%cand] : f32, view<16xf32>
+            view.store %prob_u, %pr_v[%cand] : f32, view<16xf32>
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %c16_idx = index.constant 16 : index
+          %z_tot, %hi_mass, %rank = scf.for %o = [%c0 to %c16_idx step %c1](%zt = %zero_f : f32, %hm = %zero_f : f32, %rk = %c0_i32 : i32) -> (f32, f32, i32) unroll schedule(linear) {
+            %os = view.load %sc_v[%o] : view<16xf32> -> f32
+            %op = view.load %pr_v[%o] : view<16xf32> -> f32
+            %nzt = scalar.addf %zt, %op : f32
+            %gt = scalar.cmpf ogt, %os, %score : f32
+            %eq = scalar.cmpf oeq, %os, %score : f32
+            %o_lt = index.cmp ult, %o, %cand : index
+            %tie = scalar.andi %eq, %o_lt : i1
+            %ahead = scalar.ori %gt, %tie : i1
+            %add_p = scf.select %ahead, %op, %zero_f : f32
+            %nhm = scalar.addf %hm, %add_p : f32
+            %add_r = scf.select %ahead, %c1_i32, %c0_i32 : i32
+            %nrk = scalar.addi %rk, %add_r : i32
+            scf.yield %nzt, %nhm, %nrk : f32, f32, i32
+          }
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %is_top1 = scalar.cmpi eq, %rank, %c0_i32 : i32
+          %p_cut = scalar.mulf %top_p, %z_tot : f32
+          %p_ok = scalar.cmpf olt, %hi_mass, %p_cut : f32
+          %p_pass = scf.select %has_top_p, %p_ok, %is_top1 : i1
+          %p_final = scf.select %has_top_p, %p_pass, %pos_temp : i1
+          %k_ok = scalar.cmpi slt, %rank, %top_k : i32
+          %k_final = scf.select %has_top_k, %k_ok, %pos_temp : i1
+          %both_ok = scalar.andi %p_final, %k_final : i1
+          %keep = scalar.ori %is_top1, %both_ok : i1
+          scf.yield %keep : i1
+        } else {
+          scf.yield %pos_temp : i1
+        }
+        %j_i32 = index.cast %j : index to i32
+        %pos_j_i32 = scalar.addi %base_tpos_w, %j_i32 : i32
+        %pos_j = scalar.extui %pos_j_i32 : i32 to i64
+        %race = func.call @sampling_race(%score, %max_score, %temperature, %seed, %pos_j, %cid) : (f32, f32, f32, i64, i64, i32) -> (f32)
+        %neg_mask = scalar.constant -3.0e38 : f32
+        %k_out = scf.select %in_nuc, %race, %neg_mask : f32
+        scf.yield %k_out : f32
+      } else {
+        scf.yield %score : f32
+      }
+      %best = kernel.workgroup.reduce<maxnumf> %key : f32
+      %wins = scalar.cmpf oeq, %key, %best : f32
+      %elig = scf.select %wins, %cid, %big : i32
+      %chosen = kernel.workgroup.reduce<minsi> %elig : i32
+      scf.if %is_t0 {
+        %rel = index.add %j, %c1 : index
+        %dst_v = index.add %t_begin, %rel : index
+        %dst = index.assume %dst_v [range(%dst_v, 0, 32767), lt(%dst_v, %target_capacity)] : index
+        func.call @qwen38_input_store_token(%mixed, %target_capacity, %target_tokens, %dst, %chosen) : (index, index, buffer, index, i32)
+      }
+      // Unmasked 16-candidate softmax confidence p_chosen (computed from pre-mask %score
+      // so top_p=0.80 / top_p=0.95 nucleus masking never inflates confidence on uncertain prose!)
+      %t_clamped = scalar.maxnumf %temperature, %one_f : f32
+      %t_eff = scf.select %stochastic, %t_clamped, %one_f : f32
+      %s_diff = scalar.subf %score, %max_score : f32
+      %s_scaled = scalar.divf %s_diff, %t_eff : f32
+      %w_raw = scalar.expf<afn> %s_scaled : f32
+      %w_p0 = scf.select %part0, %w_raw, %zero_f : f32
+      %z_all = kernel.workgroup.reduce<addf> %w_p0 : f32
+      %is_chosen = scalar.cmpi eq, %cid, %chosen : i32
+      %win_p0 = scalar.andi %part0, %is_chosen : i1
+      %w_win_t = scf.select %win_p0, %w_raw, %zero_f : f32
+      %w_win = kernel.workgroup.reduce<addf> %w_win_t : f32
+      %gs = scalar.divf %w_win, %z_all : f32
+      %is_j0 = index.cmp eq, %j, %c0 : index
+      // 9-bin monotonic survival lookup (fine bins >0.9, gufo #1457/#1527)
+      %p0_8 = scalar.constant 0.995 : f32
+      %p1_8 = scalar.constant 0.980 : f32
+      %ed_7 = scalar.constant 0.997 : f32
+      %lt_7 = scalar.cmpf olt, %gs, %ed_7 : f32
+      %v0_7 = scalar.constant 0.98 : f32
+      %v1_7 = scalar.constant 0.93 : f32
+      %p0_7 = scf.select %lt_7, %v0_7, %p0_8 : f32
+      %p1_7 = scf.select %lt_7, %v1_7, %p1_8 : f32
+      %ed_6 = scalar.constant 0.985 : f32
+      %lt_6 = scalar.cmpf olt, %gs, %ed_6 : f32
+      %v0_6 = scalar.constant 0.92 : f32
+      %v1_6 = scalar.constant 0.80 : f32
+      %p0_6 = scf.select %lt_6, %v0_6, %p0_7 : f32
+      %p1_6 = scf.select %lt_6, %v1_6, %p1_7 : f32
+      %ed_5 = scalar.constant 0.95 : f32
+      %lt_5 = scalar.cmpf olt, %gs, %ed_5 : f32
+      %v0_5 = scalar.constant 0.89 : f32
+      %v1_5 = scalar.constant 0.75 : f32
+      %p0_5 = scf.select %lt_5, %v0_5, %p0_6 : f32
+      %p1_5 = scf.select %lt_5, %v1_5, %p1_6 : f32
+      %ed_4 = scalar.constant 0.90 : f32
+      %lt_4 = scalar.cmpf olt, %gs, %ed_4 : f32
+      %v0_4 = scalar.constant 0.83 : f32
+      %v1_4 = scalar.constant 0.60 : f32
+      %p0_4 = scf.select %lt_4, %v0_4, %p0_5 : f32
+      %p1_4 = scf.select %lt_4, %v1_4, %p1_5 : f32
+      %ed_3 = scalar.constant 0.82 : f32
+      %lt_3 = scalar.cmpf olt, %gs, %ed_3 : f32
+      %v0_3 = scalar.constant 0.72 : f32
+      %v1_3 = scalar.constant 0.58 : f32
+      %p0_3 = scf.select %lt_3, %v0_3, %p0_4 : f32
+      %p1_3 = scf.select %lt_3, %v1_3, %p1_4 : f32
+      %ed_2 = scalar.constant 0.70 : f32
+      %lt_2 = scalar.cmpf olt, %gs, %ed_2 : f32
+      %v0_2 = scalar.constant 0.61 : f32
+      %v1_2 = scalar.constant 0.44 : f32
+      %p0_2 = scf.select %lt_2, %v0_2, %p0_3 : f32
+      %p1_2 = scf.select %lt_2, %v1_2, %p1_3 : f32
+      %ed_1 = scalar.constant 0.55 : f32
+      %lt_1 = scalar.cmpf olt, %gs, %ed_1 : f32
+      %v0_1 = scalar.constant 0.34 : f32
+      %v1_1 = scalar.constant 0.28 : f32
+      %p0_1 = scf.select %lt_1, %v0_1, %p0_2 : f32
+      %p1_1 = scf.select %lt_1, %v1_1, %p1_2 : f32
+      %ed_0 = scalar.constant 0.40 : f32
+      %lt_0 = scalar.cmpf olt, %gs, %ed_0 : f32
+      %v0_0 = scalar.constant 0.18 : f32
+      %v1_0 = scalar.constant 0.15 : f32
+      %p0_0 = scf.select %lt_0, %v0_0, %p0_1 : f32
+      %p1_0 = scf.select %lt_0, %v1_0, %p1_1 : f32
+      // Ultra-low-confidence guard (<0.28): drops cleanly to w=0 when token is flat/unpredictable
+      %ed_ul = scalar.constant 0.28 : f32
+      %lt_ul = scalar.cmpf olt, %gs, %ed_ul : f32
+      %v_ul = scalar.constant 0.06 : f32
+      %p0_f = scf.select %lt_ul, %v_ul, %p0_0 : f32
+      %p1_f = scf.select %lt_ul, %v_ul, %p1_0 : f32
+      %phat = scf.select %is_j0, %p0_f, %p1_f : f32
+      %pc_next = scalar.mulf %pc, %phat : f32
+      %etok_next = scalar.addf %etok, %pc_next : f32
+      // Real halo-00 rc2c piecewise step cost C(j+1, pos) in ms:
+      //   R=2..4 (w=1..3, fast @expert_bucket_gate_up_q4k_le4): [45.5, 48.5, 52.0] (+3.0..3.5 ms/row)
+      //   R=5..8 (w=4..7, general M=5..15 MoE bucket step jump): [60.0, 65.0, 70.0, 75.0] (+8 ms jump at R=5)
+      // Keeps prose inside fast R<=4 while still unlocking R=5..8 on high-conf code/math!
+      %cb_6 = scalar.constant 75.0 : f32
+      %cb_5 = scalar.constant 70.0 : f32
+      %cb_4 = scalar.constant 65.0 : f32
+      %cb_3 = scalar.constant 60.0 : f32
+      %cb_2 = scalar.constant 52.0 : f32
+      %cb_1 = scalar.constant 48.5 : f32
+      %cb_0 = scalar.constant 45.5 : f32
+      %c5_idx = index.constant 5 : index
+      %c4_idx = index.constant 4 : index
+      %c3_idx = index.constant 3 : index
+      %c2_idx = index.constant 2 : index
+      %isj5 = index.cmp eq, %j, %c5_idx : index
+      %cs5 = scf.select %isj5, %cb_5, %cb_6 : f32
+      %isj4 = index.cmp eq, %j, %c4_idx : index
+      %cs4 = scf.select %isj4, %cb_4, %cs5 : f32
+      %isj3 = index.cmp eq, %j, %c3_idx : index
+      %cs3 = scf.select %isj3, %cb_3, %cs4 : f32
+      %isj2 = index.cmp eq, %j, %c2_idx : index
+      %cs2 = scf.select %isj2, %cb_2, %cs3 : f32
+      %isj1 = index.cmp eq, %j, %c1 : index
+      %cs1 = scf.select %isj1, %cb_1, %cs2 : f32
+      %cs0 = scf.select %is_j0, %cb_0, %cs1 : f32
+      %cw = scalar.addf %cs0, %qsa_ms : f32
+      %rate = scalar.divf %etok_next, %cw : f32
+      %better = scalar.cmpf ogt, %rate, %brate : f32
+      %brate_next = scf.select %better, %rate, %brate : f32
+      %j_w = index.cast %j : index to i32
+      %w_cur = scalar.addi %j_w, %c1_i32 : i32
+      %bw_next = scf.select %better, %w_cur, %bw : i32
+      scf.yield %chosen, %pc_next, %etok_next, %brate_next, %bw_next : i32, f32, f32, f32, i32
+    }
+    // Commit target span verify length: anchor + (best_w if EVICT else run_d)
+    scf.if %is_t0 {
+      %run_d_i32 = index.cast %run_d : index to i32
+      %chosen_d = scf.select %use_evict, %final_bw, %run_d_i32 : i32
+      %final_len = scalar.addi %chosen_d, %c1_i32 : i32
+      view.store %final_len, %t_spans[%t_span, 0] : i32, view<[%target_capacity]x6xi32>
+    }
+  }
+  // Record 1 neural proposal round in feedback header
+  %is_g0 = index.cmp eq, %s, %c0 : index
+  %rec_fb = scalar.andi %is_g0, %is_t0 : i1
+  scf.if %rec_fb {
+    func.call @qwen38_feedback_proposal(%results, %c0, %scnt_w, %max_spans) : (buffer, index, i32, index)
+  }
+  kernel.return
+}
+
+// Compact target epoch prefix after DFlash2 / lookup proposals shorten span lengths.
+kernel.def @dflash_compact_target() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%epoch: buffer, %target_tokens: buffer) {
+  %mixed = config.get @runner.qwen38.mixed_inputs : index
+  %target_capacity = config.get @flash_next.epoch_capacity : index
+  func.call @qwen38_packet_compact_prefix(%mixed, %target_capacity, %epoch, %target_tokens) : (index, index, buffer, buffer)
+  kernel.return
+}

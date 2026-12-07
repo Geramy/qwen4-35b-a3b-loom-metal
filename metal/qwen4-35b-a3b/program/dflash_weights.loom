@@ -1,0 +1,8 @@
+// Identity weight preparation policy for the DFlash2 drafter (@dflash2 scope).
+// Keeps raw Q8_0 / F32 checkpoint bytes untouched and places DFlash2 tensors
+// in a separate parameter root placement bank from the target checkpoint's
+// weights.loom so identically named blk.0..4.* tensors never collide.
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %keep_raw = scalar.constant 0 : i64
+  func.return %keep_raw : i64
+}

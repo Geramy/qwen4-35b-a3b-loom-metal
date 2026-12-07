@@ -1,0 +1,115 @@
+// Parameter preparation policy (Qwen4-35B-A3B UD-Q4_K_XL).
+// Fused .attn_qkv_gate.weight [2048, 12288] Q8_0 and .ssm_out.weight [4096, 2048] Q8_0
+// permute scales & codes in-place per independent 4-row group.
+// BF16-exact F32 router (.ffn_gate_inp [256, 2048]) & shared gate ([1, 2048]) pack to BF16 in-place.
+// Note: .ssm_beta_alpha.weight is Q8_0 (not F32) and read directly without F32 packing.
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+
+func.def @has_tensor_suffix(%key: buffer, %prefix_length: offset, %suffix: buffer) -> (i1) {
+  %length = buffer.length %key
+  %suffix_length = buffer.length %suffix
+  %minimum_length = index.add %prefix_length, %suffix_length : offset
+  %fits = index.cmp uge, %length, %minimum_length : offset
+  %matches = scf.if %fits -> (i1) {
+    %origin = index.constant 0 : offset
+    %suffix_origin = index.sub %length, %suffix_length : offset
+    %comparison = buffer.compare %key[%suffix_origin], %suffix[%origin], %suffix_length
+    %c0 = scalar.constant 0 : i32
+    %equal = scalar.cmpi eq, %comparison, %c0 : i32
+    scf.yield %equal : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
+  func.return %matches : i1
+}
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %prefix = buffer.constant utf8("blk.") : buffer
+  %length = buffer.length %key
+  %prefix_length = buffer.length %prefix
+  %fits = index.cmp uge, %length, %prefix_length : offset
+  %bytes = scf.if %fits -> (i64) {
+    %origin = index.constant 0 : offset
+    %comparison = buffer.compare %key[%origin], %prefix[%origin], %prefix_length
+    %c0 = scalar.constant 0 : i32
+    %is_block = scalar.cmpi eq, %comparison, %c0 : i32
+    %qkv_gate_suffix = buffer.constant utf8(".attn_qkv_gate.weight") : buffer
+    %output_suffix = buffer.constant utf8(".ssm_out.weight") : buffer
+    %qsa_q_suffix = buffer.constant utf8(".attn_q.weight") : buffer
+    %qsa_o_suffix = buffer.constant utf8(".attn_output.weight") : buffer
+    %qsa_k_suffix = buffer.constant utf8(".attn_k.weight") : buffer
+    %qsa_v_suffix = buffer.constant utf8(".attn_v.weight") : buffer
+    %shdn_suffix = buffer.constant utf8(".ffn_down_shexp.weight") : buffer
+    %is_qkv_gate = func.call @has_tensor_suffix(%key, %prefix_length, %qkv_gate_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_output = func.call @has_tensor_suffix(%key, %prefix_length, %output_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_qsa_q = func.call @has_tensor_suffix(%key, %prefix_length, %qsa_q_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_qsa_o = func.call @has_tensor_suffix(%key, %prefix_length, %qsa_o_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_qsa_k = func.call @has_tensor_suffix(%key, %prefix_length, %qsa_k_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_qsa_v = func.call @has_tensor_suffix(%key, %prefix_length, %qsa_v_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_shdn = func.call @has_tensor_suffix(%key, %prefix_length, %shdn_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_4096_2048 = scalar.ori %is_output, %is_qsa_o : i1
+    %is_2048_512 = scalar.ori %is_qsa_k, %is_qsa_v : i1
+    %p_a = scalar.ori %is_qkv_gate, %is_4096_2048 : i1
+    %p_b = scalar.ori %is_qsa_q, %is_2048_512 : i1
+    %p_ab = scalar.ori %p_a, %p_b : i1
+    %gdn_projection = scalar.ori %p_ab, %is_shdn : i1
+    %selected = scalar.andi %is_block, %gdn_projection : i1
+    %router_suffix = buffer.constant utf8(".ffn_gate_inp.weight") : buffer
+    %shared_suffix = buffer.constant utf8(".ffn_gate_inp_shexp.weight") : buffer
+    %is_router = func.call @has_tensor_suffix(%key, %prefix_length, %router_suffix) : (buffer, offset, buffer) -> (i1)
+    %is_shared = func.call @has_tensor_suffix(%key, %prefix_length, %shared_suffix) : (buffer, offset, buffer) -> (i1)
+    %gate_vector = scalar.ori %is_router, %is_shared : i1
+    %packed = scalar.andi %is_block, %gate_vector : i1
+    %size = scf.if %selected -> (i64) {
+      %c512_w = scalar.constant 512 : i64
+      %hidden = scalar.constant 2048 : i64
+      %value = scalar.constant 4096 : i64
+      %c8192_w = scalar.constant 8192 : i64
+      %qkv_gate = scalar.constant 12288 : i64
+      %in_a = scf.select %is_4096_2048, %value, %hidden : i64
+      %inputs = scf.select %is_shdn, %c512_w, %in_a : i64
+      %out_a = scf.select %is_qkv_gate, %qkv_gate, %hidden : i64
+      %out_b = scf.select %is_qsa_q, %c8192_w, %out_a : i64
+      %outputs = scf.select %is_2048_512, %c512_w, %out_b : i64
+      %root = buffer.constant utf8("flash_next_prepare_q8") : buffer
+      %tag = scalar.constant 0 : i64
+      %stage = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+      %input_key = buffer.constant utf8("flash_next.prepare_inputs") : buffer
+      %output_key = buffer.constant utf8("flash_next.prepare_outputs") : buffer
+      func.call @config_i64(%stage, %input_key, %inputs) : (i32, buffer, i64)
+      func.call @config_i64(%stage, %output_key, %outputs) : (i32, buffer, i64)
+      %block_width = scalar.constant 32 : i64
+      %block_bytes = scalar.constant 34 : i64
+      %blocks = scalar.divui %inputs, %block_width : i64
+      %row_bytes = scalar.muli %blocks, %block_bytes : i64
+      %total = scalar.muli %row_bytes, %outputs : i64
+      scf.yield %total : i64
+    } else {
+      %coefficient_size = scf.if %packed -> (i64) {
+        %router_rows = scalar.constant 256 : i64
+        %shared_rows = scalar.constant 1 : i64
+        %rows = scf.select %is_router, %router_rows, %shared_rows : i64
+        %root = buffer.constant utf8("flash_next_prepare_bf16") : buffer
+        %tag = scalar.constant 0 : i64
+        %stage = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+        %rows_key = buffer.constant utf8("flash_next.prepare_rows") : buffer
+        func.call @config_i64(%stage, %rows_key, %rows) : (i32, buffer, i64)
+        %row_bytes = scalar.constant 8192 : i64
+        %total = scalar.muli %rows, %row_bytes : i64
+        scf.yield %total : i64
+      } else {
+        %empty = scalar.constant 0 : i64
+        scf.yield %empty : i64
+      }
+      scf.yield %coefficient_size : i64
+    }
+    scf.yield %size : i64
+  } else {
+    %empty = scalar.constant 0 : i64
+    scf.yield %empty : i64
+  }
+  func.return %bytes : i64
+}

@@ -1,0 +1,594 @@
+{
+  "schema": "loom-card/3",
+  "repo": "loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom",
+  "report": "generated",
+  "versions": {
+    "card_generator": "0d4b46eb1ec91477be25438f0aa30f3ba0910169"
+  },
+  "card": {
+    "license": "apache-2.0",
+    "output": "Qwen4-35B-A3B-UD-Q4_K_XL-loom",
+    "memory_bytes": 53200000000,
+    "features": {
+      "api": {
+        "status": "yes",
+        "value": {
+          "endpoint": "/v1/chat/completions",
+          "style": "openai"
+        }
+      },
+      "audio": {
+        "status": "n/a",
+        "value": null
+      },
+      "concurrency": {
+        "status": "yes",
+        "value": {
+          "pending_requests": null,
+          "rows": 4
+        }
+      },
+      "context": {
+        "status": "yes",
+        "value": {
+          "native": 1048576,
+          "tokens": 1048576
+        }
+      },
+      "image_input": {
+        "status": "yes",
+        "value": {
+          "projector": "mmproj-BF16.gguf"
+        }
+      },
+      "max_output_tokens": {
+        "status": "yes",
+        "value": {
+          "max_tokens": 65536
+        }
+      },
+      "reasoning_effort": {
+        "status": "yes",
+        "value": {
+          "default": "xhigh",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        }
+      },
+      "sampling": {
+        "status": "yes",
+        "value": null
+      },
+      "speculative_decoding": {
+        "status": "yes",
+        "value": {
+          "depth": 3,
+          "drafter": "unsloth/Qwen4-35B-A3B-GGUF",
+          "method": "mtp"
+        }
+      },
+      "thinking": {
+        "status": "yes",
+        "value": {
+          "default": true,
+          "mode": "toggle"
+        }
+      },
+      "tool_calling": {
+        "status": "yes",
+        "value": null
+      }
+    },
+    "acknowledgments": [
+      {
+        "technique": "Qwen4-35B-A3B base model architecture (GDN + QSA + 256-expert MoE + PLE + MTP + Vision)",
+        "credits": [
+          {
+            "name": "Qwen Team (Qwen/Qwen4-35B-A3B)",
+            "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+          }
+        ]
+      },
+      {
+        "technique": "UD-Q4_K_XL GGUF quantization, MTP Q8_0 sidecar, and mmproj-BF16 vision projector (rev 0813a7b)",
+        "credits": [
+          {
+            "name": "Unsloth (unsloth/Qwen4-35B-A3B-GGUF)",
+            "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+          }
+        ]
+      },
+      {
+        "technique": "Qwen4-35B-A3B graph specification, IQ4_NL PLE / Q6_K head / draft-mtp CPU & GPU reference (b1397 / 59b716523)",
+        "credits": [
+          {
+            "name": "ggml-org/llama.cpp#33626",
+            "url": "https://github.com/ggml-org/llama.cpp/pull/33626"
+          }
+        ]
+      },
+      {
+        "technique": "Compact 65,536+276 Q4_0 MTP draft head, stage-bucketed dead-launch elimination, and 0-ULP butterfly HC up",
+        "credits": [
+          {
+            "name": "loom-fun/Qwen-Qwen4-35B-A3B-loom @ 9b00167 (Apache-2.0)",
+            "url": "https://huggingface.co/loom-fun/Qwen-Qwen4-35B-A3B-loom"
+          }
+        ]
+      },
+      {
+        "technique": "Canonical JSON & non-ASCII tool serialization in chat.loom and Loom card/benchmark workflow",
+        "credits": [
+          {
+            "name": "loom-fun/loom-skills#1795",
+            "url": "https://github.com/loom-fun/loom-skills/pull/1795"
+          }
+        ]
+      },
+      {
+        "technique": "Flash-Next / QSA / speculative decode & prefill tiling techniques",
+        "credits": [
+          {
+            "name": "gufo-org/gufo (MIT)",
+            "url": "https://github.com/gufo-org/gufo"
+          }
+        ]
+      }
+    ]
+  },
+  "sources": {
+    "halo-00-main3": {
+      "kind": "local",
+      "run": "halo-00-qwen4-123w-main3-11a7ec0a",
+      "url": null,
+      "device": {
+        "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (halo-00, 123 W)",
+        "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+        "os": "Ubuntu 24.04"
+      },
+      "hrx_loom": {
+        "hrx_loom": "0.3.0",
+        "hrx_system_sha": "e2c41a720363911c04606ce0f4417e2d55630352",
+        "source": "pypi"
+      },
+      "power_mode": "123w"
+    },
+    "devlab-pr2043-main3": {
+      "kind": "devlab",
+      "run": "47452848939",
+      "url": "https://github.com/loom-fun/loom-skills/actions/runs/47452848939",
+      "device": {
+        "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (DevLab X2-LA03-S03-D06)",
+        "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+        "os": "Ubuntu 24.04"
+      },
+      "hrx_loom": {
+        "hrx_loom": "0.3.0",
+        "hrx_system_sha": "e2c41a720363911c04606ce0f4417e2d55630352",
+        "source": "pypi"
+      }
+    },
+    "halo3-main3": {
+      "kind": "local",
+      "run": "halo3-qwen4-123w-main3-11a7ec0a",
+      "url": null,
+      "device": {
+        "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (halo3 EVO-X2, 123 W)",
+        "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+        "os": "Ubuntu 24.04"
+      },
+      "hrx_loom": {
+        "hrx_loom": "0.3.0",
+        "hrx_system_sha": "e2c41a720363911c04606ce0f4417e2d55630352",
+        "source": "pypi"
+      },
+      "power_mode": "123w"
+    },
+    "halo-00-rocm-b1397": {
+      "kind": "local",
+      "run": "halo-00-llamacpp-rocm-b1397",
+      "url": null,
+      "device": {
+        "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (halo-00, 123 W)",
+        "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+        "os": "Ubuntu 24.04"
+      },
+      "hrx_loom": null,
+      "power_mode": "123w"
+    },
+    "halo-00-vulkan-b12973": {
+      "kind": "local",
+      "run": "halo-00-llamacpp-vulkan-b12973",
+      "url": null,
+      "device": {
+        "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (halo-00, 123 W)",
+        "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+        "os": "Ubuntu 24.04"
+      },
+      "hrx_loom": null,
+      "power_mode": "123w"
+    }
+  },
+  "devices": {
+    "radeon-r9700": {
+      "state": "not_a_target",
+      "reason": "Not yet supported on the R9700 (owner, Dec 3 2026): RDNA4 kernel variants are in progress and not yet validated on R9700 hardware."
+    },
+    "strix-halo": {
+      "quick_start": {
+        "preset": "vision-mtp",
+        "device": "amdgpu://?completion_spin_ns=4294967295",
+        "args": [
+          "--preset=vision-mtp"
+        ]
+      },
+      "roofline": {
+        "checkpoint": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "device": {
+          "name": "AMD Ryzen AI Max+ 395 \"Strix Halo\" (gfx1151)",
+          "bandwidth_bytes_per_s": 228000000000.0,
+          "peak_flops": 48400000000000.0,
+          "spec_peak_flops": 59000000000000.0,
+          "power_mode": "123 W"
+        },
+        "tool": {
+          "script": "qwen4_roofline.md",
+          "sha256": "584e90b352f4c51f3b5cf335e18cd7ab62148a38fdbe5719d86aed3aca965ea7",
+          "skills_commit": "0d4b46eb1ec91477be25438f0aa30f3ba0910169"
+        },
+        "drafting": {
+          "method": "mtp",
+          "depth": 3,
+          "acceptance": 0.69,
+          "tokens_per_pass": 3.07
+        },
+        "metrics": {
+          "decode": {
+            "ceiling": 149.8,
+            "single_pass": 73.41,
+            "acceptance": 0.6923,
+            "acceptance_from": "session",
+            "tokens_per_pass": 3.077
+          },
+          "decode_32k": {
+            "ceiling": 137.8,
+            "single_pass": 71.95,
+            "acceptance": 0.614,
+            "acceptance_from": "session",
+            "tokens_per_pass": 2.842
+          },
+          "prefill_1k": {
+            "ceiling": 8458.5
+          },
+          "prefill_2k": {
+            "ceiling": 8329.1
+          },
+          "prefill_8k": {
+            "ceiling": 8103.8
+          },
+          "prefill_16k": {
+            "ceiling": 8089.4
+          },
+          "prefill_32k": {
+            "ceiling": 8060.5
+          },
+          "streams4": {
+            "ceiling": 190.9
+          }
+        }
+      },
+      "gates": {
+        "golden": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "gates_full/gates.json PASS"
+        },
+        "compare": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "24/24 PASS on DevLab (CPU-F32 near-tie <= 1.0)"
+        },
+        "vision": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "6/6 PASS (PIL-exact resize, tall 61/61)"
+        },
+        "consistency": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "[T,T,T,T] conc=4 == alone; det 0/4"
+        },
+        "spec": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "16/16 T=1 identical, 69% acc; 21/21 bitwise"
+        },
+        "sampling": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "TV=0.074"
+        },
+        "agent": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "6/6 serialization_ok=true, non-ASCII 416==416"
+        },
+        "agent_think_off": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "devlab-pr2043-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "6/6 serialization_ok=true, non-ASCII 417==417"
+        },
+        "context_admit": {
+          "status": "pass",
+          "level": "full",
+          "date": "2026-12-04",
+          "source": "halo3-main3",
+          "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+          "detail": "ADMITTED 1,048,487 / 1,048,576 (63.45 GiB free)"
+        }
+      },
+      "performance": {
+        "baseline": {
+          "name": "llama.cpp",
+          "version": "llamacpp-rocm/b1397 (59b716523)",
+          "args": "-ngl 99 -fa on -c 73728 -np 1 --cache-reuse 0 --jinja --spec-type draft-mtp -md mtp-Qwen4-35B-A3B-Q8_0.gguf (4 streams: -c 16384 -np 4, undrafted)",
+          "differs": [
+            "llama.cpp ROCm b1397 on halo-00 123 W; Loom measured on halo-00 123 W (programs 7701bc39476b)."
+          ]
+        },
+        "baselines": {
+          "vulkan": {
+            "baseline": {
+              "name": "llama.cpp",
+              "version": "llamacpp-vulkan/b12973 (59b716523)",
+              "args": "-ngl 99 -fa on -c 73728 -np 1 --cache-reuse 0 --jinja --spec-type draft-mtp -md mtp-Qwen4-35B-A3B-Q8_0.gguf (4 streams: -c 16384 -np 4, undrafted)",
+              "differs": [
+                "llama.cpp Vulkan b12973 from bench/baselines_halo00/vulkan_b12973/ (halo-00 123 W)."
+              ]
+            },
+            "session": {
+              "date": "2026-12-03",
+              "source": "halo-00-vulkan-b12973",
+              "aggregate": "median",
+              "runs": {
+                "decode_prefill": 3,
+                "streams4": 1
+              },
+              "metrics": {
+                "decode": {
+                  "baseline": 54.02,
+                  "baseline_runs": [
+                    54.6,
+                    53.06,
+                    54.02
+                  ]
+                },
+                "decode_32k": {
+                  "baseline": 45.45,
+                  "baseline_runs": [
+                    45.45
+                  ]
+                },
+                "prefill_1k": {
+                  "baseline": 830.24,
+                  "baseline_runs": [
+                    715.39,
+                    830.24,
+                    836.9
+                  ]
+                },
+                "prefill_2k": {
+                  "baseline": 934.78,
+                  "baseline_runs": [
+                    929.84,
+                    934.78,
+                    946.24
+                  ]
+                },
+                "prefill_8k": {
+                  "baseline": 976.5,
+                  "baseline_runs": [
+                    980.98,
+                    970.78,
+                    976.5
+                  ]
+                },
+                "prefill_16k": {
+                  "baseline": 943.03,
+                  "baseline_runs": [
+                    943.03
+                  ]
+                },
+                "prefill_32k": {
+                  "baseline": 866.9,
+                  "baseline_runs": [
+                    866.9
+                  ]
+                },
+                "streams4": {
+                  "baseline": 101.02,
+                  "baseline_runs": [
+                    101.02
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "sessions": [
+          {
+            "date": "2026-12-04",
+            "source": "halo-00-main3",
+            "aggregate": "median",
+            "programs_sha256": "7701bc39476b1325f4cbaa3c9ec43afdb0d53910cbbd3103f83ec7d350d38cfd",
+            "draft_depth": 3,
+            "runs": {
+              "decode_prefill": 3,
+              "streams4": 3
+            },
+            "commands": [
+              "python3 scripts/run_qwen4_perf_vs_main.py (bench/main/11a7ec0a1c6a8c84dfa95d00f697f0cf18b73eff/{perf_vs_main,loom_cand_canonical,loom_vs_loom_raw}.json, halo-00 123 W, unprofiled N=3)"
+            ],
+            "metrics": {
+              "decode": {
+                "loom": 103.08,
+                "loom_runs": [
+                  100.05,
+                  103.08,
+                  103.48
+                ],
+                "baseline": 51.38,
+                "baseline_runs": [
+                  52.07,
+                  51.38,
+                  47.57
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "decode_32k": {
+                "loom": null,
+                "baseline": 42.35,
+                "baseline_runs": [
+                  42.35
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "prefill_1k": {
+                "loom": null,
+                "baseline": 1010.4,
+                "baseline_runs": [
+                  1020.92,
+                  1009.32,
+                  1010.4
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "prefill_2k": {
+                "loom": 3326.56,
+                "loom_runs": [
+                  3084.87,
+                  3326.56,
+                  3361.63
+                ],
+                "baseline": 1100.82,
+                "baseline_runs": [
+                  1101.4,
+                  1100.57,
+                  1100.82
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "prefill_8k": {
+                "loom": 3293.51,
+                "loom_runs": [
+                  3219.55,
+                  3293.51,
+                  3299.32
+                ],
+                "baseline": 1125.82,
+                "baseline_runs": [
+                  1134.87,
+                  1125.82,
+                  1124.38
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "prefill_16k": {
+                "loom": null,
+                "baseline": 1076.07,
+                "baseline_runs": [
+                  1076.07
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "prefill_32k": {
+                "loom": 3305.96,
+                "loom_runs": [
+                  3239.61,
+                  3306.32,
+                  3305.96
+                ],
+                "baseline": 960.17,
+                "baseline_runs": [
+                  960.17
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "streams4": {
+                "loom": null,
+                "baseline": 101.26,
+                "baseline_runs": [
+                  101.26
+                ],
+                "baseline_from": {
+                  "date": "2026-12-03",
+                  "source": "halo-00-rocm-b1397"
+                }
+              },
+              "streams4_drafted": {
+                "loom": 193.75,
+                "loom_runs": [
+                  191.11,
+                  193.75,
+                  201.2
+                ]
+              },
+              "spec_acceptance": {
+                "loom": 0.69
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

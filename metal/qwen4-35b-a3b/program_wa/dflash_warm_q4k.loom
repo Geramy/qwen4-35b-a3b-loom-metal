@@ -1,0 +1,101 @@
+// DFlash2 context-KV warm stage for Qwen3.8-Flash-Next (Q4_K_M 362 MiB drafter).
+// Tensor quant map from incoai/Qwen3.8-Flash-Next-DFlash2-GGUF (Q4_K_M):
+//   - fc.weight: [2560, 12800] Q4_K (50 superblocks x 144 B)
+//   - blk.{0..4}.attn_k.weight: [1024, 2560] Q4_K (10 superblocks x 144 B)
+//   - blk.{0,1,3}.attn_v.weight: [1024, 2560] Q4_K (10 superblocks x 144 B)
+//   - blk.{2,4}.attn_v.weight: [1024, 2560] Q6_K (10 superblocks x 210 B)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+kernel.decl @flash_next_mtp_compact() launch(%accepted: buffer, %compact: buffer, %origins: buffer)
+
+kernel.decl @flash_next_mtp_ids() launch(%epoch: buffer, %origins: buffer, %target_tokens: buffer, %tokens: buffer, %rows: buffer, %cache: buffer)
+
+kernel.decl @dflash_vocab_update() launch(%epoch: buffer, %ids: buffer, %carry: buffer)
+
+kernel.decl @dflash_warm_plan() launch(%accepted: buffer, %target_tokens: buffer, %tail_epoch: buffer, %tail_info: buffer)
+
+kernel.decl @dflash_warm_gather(%tail_count: index) launch(%tail_epoch: buffer, %tail_info: buffer, %residual: buffer, %compact: buffer)
+
+kernel.decl @dflash_rmsnorm_bf16(%max_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @dflash_ring_kv_store(%tail_count: index) launch(%layer: index, %tail_epoch: buffer, %tail_info: buffer, %k: buffer, %v: buffer, %k_norm: buffer, %carry: buffer)
+
+kernel.decl @dflash_linear_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %inputs: index, %outputs: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @dflash_linear_q6k(%live_rows: index, %outputs: index) launch(%capacity: index, %inputs: index, %outputs: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+command.def public @flash_next_dflash_warm_q4k() launch(%w_enc: buffer, %w_ctx: buffer, %target_residual: buffer, %accepted: buffer, %rows: buffer, %cache: buffer, %carry: buffer, %target_tokens: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %header_bytes = index.constant 12 : offset
+  %desc_stride = index.constant 24 : offset
+  %desc_bytes = index.scale %spans, %desc_stride : index, offset -> offset
+  %epoch_bytes = index.add %header_bytes, %desc_bytes : offset
+  %id_stride = index.constant 4 : offset
+  %id_bytes = index.scale %tokens, %id_stride : index, offset -> offset
+  %epoch = buffer.alloca<global> align(16) %epoch_bytes : buffer
+  %origins = buffer.alloca<global> align(16) %id_bytes : buffer
+  %ids = buffer.alloca<global> align(16) %id_bytes : buffer
+  kernel.launch @flash_next_mtp_compact(%accepted, %epoch, %origins) : (buffer, buffer, buffer)
+  kernel.launch @flash_next_mtp_ids(%epoch, %origins, %target_tokens, %ids, %rows, %cache) : (buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @dflash_vocab_update(%epoch, %ids, %carry) : (buffer, buffer, buffer)
+  %tail_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
+  %info_stride = index.constant 16 : offset
+  %info_bytes = index.scale %tokens, %info_stride : index, offset -> offset
+  %tail_info = buffer.alloca<global> align(16) %info_bytes : buffer
+  kernel.launch @dflash_warm_plan(%accepted, %target_tokens, %tail_epoch, %tail_info) : (buffer, buffer, buffer, buffer)
+  %tail_count = func.call readonly @flash_next_token_count(%tail_epoch, %tokens) : (buffer, index) -> (index)
+  %feat_stride = index.constant 25600 : offset
+  %hidden_stride = index.constant 5120 : offset
+  %kv_stride = index.constant 2048 : offset
+  %feat_bytes = index.scale %tokens, %feat_stride : index, offset -> offset
+  %hidden_bytes = index.scale %tokens, %hidden_stride : index, offset -> offset
+  %kv_bytes = index.scale %tokens, %kv_stride : index, offset -> offset
+  %compact_feat = buffer.alloca<global> align(256) %feat_bytes : buffer
+  %fc_out = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %enc_normed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %k_buf = buffer.alloca<global> align(256) %kv_bytes : buffer
+  %v_buf = buffer.alloca<global> align(256) %kv_bytes : buffer
+  kernel.launch @dflash_warm_gather[%tail_count](%tail_epoch, %tail_info, %target_residual, %compact_feat) : [index](buffer, buffer, buffer, buffer)
+  %w_fc = command.parameter %w_enc, "fc.weight" : view<2560x50x144xi8>
+  %w_enc_norm = command.parameter %w_enc, "enc.output_norm.weight" : view<2560xf32>
+  %d_feat = index.constant 12800 : index
+  %d_hid = index.constant 2560 : index
+  %d_kv = index.constant 1024 : index
+  kernel.launch @dflash_linear_q4k[%tail_count, %d_hid](%tokens, %d_feat, %d_hid, %tail_epoch, %compact_feat, %w_fc, %fc_out) : [index, index](index, index, index, buffer, buffer, view<2560x50x144xi8>, buffer)
+  kernel.launch @dflash_rmsnorm_bf16[%tail_count](%tokens, %tail_epoch, %fc_out, %w_enc_norm, %enc_normed) : [index](index, buffer, buffer, view<2560xf32>, buffer)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  scf.for %layer = [%c0 to %c5 step %c1] unroll {
+    %w_k = command.parameter %w_ctx, "blk.{}.attn_k.weight"[%layer] : view<1024x10x144xi8>
+    %w_kn = command.parameter %w_ctx, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %is_l2 = index.cmp eq, %layer, %c2 : index
+    %is_l4 = index.cmp eq, %layer, %c4 : index
+    %v_is_q6k = scalar.ori %is_l2, %is_l4 : i1
+    scf.if %v_is_q6k {
+      %w_v6 = command.parameter %w_ctx, "blk.{}.attn_v.weight"[%layer] : view<1024x10x210xi8>
+      command.concurrent {
+        kernel.launch @dflash_linear_q4k[%tail_count, %d_kv](%tokens, %d_hid, %d_kv, %tail_epoch, %enc_normed, %w_k, %k_buf) : [index, index](index, index, index, buffer, buffer, view<1024x10x144xi8>, buffer)
+        kernel.launch @dflash_linear_q6k[%tail_count, %d_kv](%tokens, %d_hid, %d_kv, %tail_epoch, %enc_normed, %w_v6, %v_buf) : [index, index](index, index, index, buffer, buffer, view<1024x10x210xi8>, buffer)
+      }
+    } else {
+      %w_v4 = command.parameter %w_ctx, "blk.{}.attn_v.weight"[%layer] : view<1024x10x144xi8>
+      command.concurrent {
+        kernel.launch @dflash_linear_q4k[%tail_count, %d_kv](%tokens, %d_hid, %d_kv, %tail_epoch, %enc_normed, %w_k, %k_buf) : [index, index](index, index, index, buffer, buffer, view<1024x10x144xi8>, buffer)
+        kernel.launch @dflash_linear_q4k[%tail_count, %d_kv](%tokens, %d_hid, %d_kv, %tail_epoch, %enc_normed, %w_v4, %v_buf) : [index, index](index, index, index, buffer, buffer, view<1024x10x144xi8>, buffer)
+      }
+    }
+    kernel.launch @dflash_ring_kv_store[%tail_count](%layer, %tail_epoch, %tail_info, %k_buf, %v_buf, %w_kn, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+  }
+  command.return
+}
