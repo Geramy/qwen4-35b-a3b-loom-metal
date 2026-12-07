@@ -118,7 +118,7 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
           scf.yield %short_workload_count : index
         } else {
           %wide_bounded = scf.if %is_wide_stage -> (index) {
-            %wide_wc = index.assume %live_workload_count [range(%live_workload_count, 128, %tokens)] : index
+            %wide_wc = index.assume %live_workload_count [range(%live_workload_count, 17, %tokens)] : index
             scf.yield %wide_wc : index
           } else {
             scf.yield %live_workload_count : index

@@ -29,10 +29,10 @@ Tokens per second, all streams together (per stream in brackets):
 
 | Streams | MTP off | MTP always on | Automatic (default) |
 |---|---|---|---|
-| 1 | 99.4 | **145.4** | 143.7 |
-| 2 | 159.8 (80) | **160.9 (80)** | 154.3 (77) |
-| 4 | 213.0 (53) | 200.5 (50) | **214.1 (54)** |
-| 8 | **292.8 (37)** | 77.9 (10) | 287.9 (36) |
+| 1 | 99.9 | **145.9** | 142.7 |
+| 2 | 157.7 (79) | **163.7 (82)** | 159.8 (80) |
+| 4 | **220.4 (55)** | 217.1 (54) | 217.5 (54) |
+| 8 | **300.9 (38)** | 79.0 (10) | 296.0 (37) |
 
 MTP (multi-token prediction) drafts several tokens and checks them in one step. It helps with a few streams and hurts
 with many, so the default uses it for 1 to 3 streams and turns it off from 4.
@@ -48,12 +48,20 @@ Tokens per second for one request with no cached prefix:
 
 | Prompt length (tokens) | MTP off | Automatic (default) |
 |---|---|---|
-| 450 | 3,560 | 3,060 |
-| 1,800 | 5,990 | 5,070 |
-| 3,600 | **6,590** | **5,560** |
-| 7,200 | 6,380 | 5,350 |
+| 450 | 3,560 | 3,470 |
+| 1,800 | 5,980 | 5,810 |
+| 3,600 | **6,580** | **6,380** |
+| 7,200 | 6,420 | 6,130 |
 
-With MTP, the draft head reads the prompt too, which makes prefill slower.
+With MTP, the draft head reads the prompt too, which makes prefill slightly slower.
+
+Short prompts, time to the first token:
+
+| Prompt length (tokens) | MTP off | Automatic (default) |
+|---|---|---|
+| 28 | 63 ms | 64 ms |
+| 64 | 76 ms | 78 ms |
+| 122 | 88 ms | 90 ms |
 
 ### Images
 
@@ -106,7 +114,7 @@ To measure your own machine, run `python3 metal/bench.py` while the server is up
 At temperature 0, a request gets exactly the same reply whether it runs alone or beside others. Tested at 1 to 8 streams
 with MTP off and automatic, with short and long prompts, images, and the prompt cache on and off.
 
-To make this work, each prompt is read by itself: when 8 short prompts arrive at once, the last one waits about 1.1 seconds
+To make this work, each prompt is read by itself: when 8 short prompts arrive at once, the last one waits about 0.6 seconds
 for its first token. It doesn't hold when forcing MTP on for more than 4 streams, which no preset does.
 
 ## What is where

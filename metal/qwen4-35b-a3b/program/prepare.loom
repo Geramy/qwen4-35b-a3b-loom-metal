@@ -496,7 +496,7 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
   %wide_target = view.load %wide_words[0] : view<2xi32> -> i32
   %wide_recorded = scalar.cmpi ne, %wide_target, %c0_i32 : i32
   %one_span = scalar.cmpi eq, %span_count, %c1_i32 : i32
-  %c128_i32 = scalar.constant 128 : i32
+  %c128_i32 = scalar.constant 17 : i32
   %wide_enough = scalar.cmpi uge, %token_count, %c128_i32 : i32
   %lone_wide_0 = scalar.andi %ordinary, %one_span : i1
   %lone_wide_1 = scalar.andi %lone_wide_0, %wide_enough : i1
